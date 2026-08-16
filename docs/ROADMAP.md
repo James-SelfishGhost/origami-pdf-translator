@@ -105,6 +105,25 @@ The seven-page packet completed with pinned package/model provenance, strict nor
 
 ## Milestone 2 — Contextual translation and glossary
 
+### Status — macOS text-only gate passed provisionally on 2026-08-15
+
+- Reviewed glossary: 38 entries with exact OCR provenance; 31 accepted, 2
+  candidate, and 5 rejected.
+- `z-ai/glm-5.2` completed the seven-page, 167-region packet in 147.15 seconds
+  for $0.0158245344 with no image uploads. Independent semantic review accepted
+  130 regions, revised 28, and review-blocked 9; no critical error was accepted.
+- DeepSeek V4 Flash completed only 4 pages before failing the latency gate, even
+  after the initially observed 4-token/s provider was blocked. DeepSeek V4 Pro
+  repeatedly returned HTTP 429 and completed only one page. Neither incomplete
+  route was scored as a packet.
+- The text workflow now records bounded usage, actual cost, successful-page
+  latency, endpoint price ceilings, prompt/cache identity, revisions, and strict
+  scorecards. Vision uploads remain explicitly disabled pending their separate
+  controlled benchmark.
+- Evidence is under the ignored run's `benchmarks/translation/report.json`.
+  Linux/AMD, broader books, the 9 local visual-review items, and the vision-crop
+  benchmark remain open gates.
+
 ### Work
 
 - Define the strict translation and semantic-review schemas.
@@ -281,4 +300,8 @@ This milestone requires access to the actual deployment host. Until then, its ha
 
 ## Immediate next action
 
-Build the reviewed origami glossary and contextual text-translation scorecard on the seven-page OCR packet using the provisional YomiToku path. Expand independent OCR truth on the fold-notation and dense-diagram pages while doing that review. Do not enable vision uploads, begin a web UI, scale to the full book, or claim Linux/AMD support before their dated quality, privacy, cost, and hardware gates pass.
+Resolve the 9 text-only `needs_review` regions against local source crops and
+diagram context without uploading images. Then begin Milestone 3 cleanup and
+typesetting on a fully reviewed representative page. Keep vision uploads, the web
+UI, full-book scale, and Linux/AMD claims blocked until their dated quality,
+privacy, cost, and hardware gates pass.

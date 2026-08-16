@@ -4,7 +4,8 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
@@ -23,15 +24,14 @@ from .models import (
 )
 
 OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_PROMPT_VERSION = "origami-translation-v1"
-DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-pro-0813"
+DEFAULT_PROMPT_VERSION = "origami-translation-v5"
+DEFAULT_OPENROUTER_MODEL = "z-ai/glm-5.2"
 DEFAULT_MAX_OUTPUT_TOKENS = 8192
 MAX_OUTPUT_TOKENS = 16_384
 MAX_REQUEST_ITEMS = 128
 MAX_ITEM_TEXT_UTF8_BYTES = 16 * 1024
 MAX_REQUEST_TEXT_UTF8_BYTES = 256 * 1024
-DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS = 0.01
-OPENROUTER_PRICING_SOURCE = "https://openrouter.ai/api/v1/models"
+DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS = 0.10
 
 
 class TranslationError(RuntimeError):
@@ -94,12 +94,30 @@ class ModelPricePolicy:
 
 PINNED_MODEL_PRICING: Mapping[str, ModelPricePolicy] = MappingProxyType(
     {
-        DEFAULT_OPENROUTER_MODEL: ModelPricePolicy(
-            input_usd_per_million_tokens=0.435,
-            output_usd_per_million_tokens=0.87,
-            source=OPENROUTER_PRICING_SOURCE,
+        "deepseek/deepseek-v4-flash-0731": ModelPricePolicy(
+            input_usd_per_million_tokens=0.28,
+            output_usd_per_million_tokens=0.56,
+            source=(
+                "https://openrouter.ai/api/v1/models/"
+                "deepseek/deepseek-v4-flash-0731/endpoints"
+            ),
             as_of="2026-08-15",
-        )
+        ),
+        "deepseek/deepseek-v4-pro-0813": ModelPricePolicy(
+            input_usd_per_million_tokens=1.32,
+            output_usd_per_million_tokens=3.96,
+            source=(
+                "https://openrouter.ai/api/v1/models/"
+                "deepseek/deepseek-v4-pro-0813/endpoints"
+            ),
+            as_of="2026-08-15",
+        ),
+        "z-ai/glm-5.2": ModelPricePolicy(
+            input_usd_per_million_tokens=2.31,
+            output_usd_per_million_tokens=7.26,
+            source="https://openrouter.ai/api/v1/models/z-ai/glm-5.2/endpoints",
+            as_of="2026-08-15",
+        ),
     }
 )
 
@@ -107,9 +125,39 @@ _IMAGE_DATA_RE = re.compile(
     r"data:image/(?:gif|jpeg|png|webp);base64,[A-Za-z0-9+/=_-]+",
     flags=re.IGNORECASE,
 )
+
+
+def resolve_model_price_policy(
+    model: str,
+    *,
+    allow_unpriced_model: bool,
+    price_policy: ModelPricePolicy | None,
+) -> ModelPricePolicy:
+    """Resolve the immutable pricing ceiling used for routing and estimation."""
+
+    normalized_model = model.strip().lower()
+    pinned_policy = PINNED_MODEL_PRICING.get(normalized_model)
+    if pinned_policy is not None:
+        if price_policy is not None:
+            raise TranslationConfigurationError(
+                "a custom price policy cannot override pinned model pricing"
+            )
+        return pinned_policy
+    if not allow_unpriced_model:
+        raise TranslationConfigurationError(
+            "model has no pinned price metadata; explicitly allow an unpriced "
+            "model and supply a price policy"
+        )
+    if price_policy is None:
+        raise TranslationConfigurationError(
+            "an explicitly allowed unpriced model requires a price policy"
+        )
+    return price_policy
+
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+", flags=re.IGNORECASE)
 
 ReasoningEffort = Literal["max", "xhigh", "high", "medium", "low", "minimal", "none"]
+
 
 
 class _ModelResult(BaseModel):
@@ -152,10 +200,12 @@ class OpenRouterTranslator:
         timeout: float = 60.0,
         zdr: bool = True,
         max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-        reasoning_effort: ReasoningEffort | None = "low",
+        reasoning_effort: ReasoningEffort | None = None,
         max_estimated_request_dollars: float = DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
         allow_unpriced_model: bool = False,
         price_policy: ModelPricePolicy | None = None,
+        allow_image_upload: bool = False,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         if not isinstance(model, str) or not model.strip():
             raise TranslationConfigurationError(
@@ -196,30 +246,18 @@ class OpenRouterTranslator:
             raise TranslationConfigurationError(
                 "allow_unpriced_model must be a boolean"
             )
+        if not isinstance(allow_image_upload, bool):
+            raise TranslationConfigurationError("allow_image_upload must be a boolean")
         if price_policy is not None and not isinstance(price_policy, ModelPricePolicy):
             raise TranslationConfigurationError(
                 "price_policy must be a ModelPricePolicy"
             )
 
-        normalized_model = model.strip().lower()
-        pinned_policy = PINNED_MODEL_PRICING.get(normalized_model)
-        if pinned_policy is not None:
-            if price_policy is not None:
-                raise TranslationConfigurationError(
-                    "a custom price policy cannot override pinned model pricing"
-                )
-            resolved_price_policy = pinned_policy
-        else:
-            if not allow_unpriced_model:
-                raise TranslationConfigurationError(
-                    "model has no pinned price metadata; explicitly allow an unpriced "
-                    "model and supply a price policy"
-                )
-            if price_policy is None:
-                raise TranslationConfigurationError(
-                    "an explicitly allowed unpriced model requires a price policy"
-                )
-            resolved_price_policy = price_policy
+        resolved_price_policy = resolve_model_price_policy(
+            model,
+            allow_unpriced_model=allow_unpriced_model,
+            price_policy=price_policy,
+        )
 
         self.model = model
         self.prompt_version = prompt_version
@@ -232,6 +270,8 @@ class OpenRouterTranslator:
         self.reasoning_effort = reasoning_effort
         self.max_estimated_request_dollars = float(max_estimated_request_dollars)
         self.price_policy = resolved_price_policy
+        self._monotonic = monotonic or time.perf_counter
+        self.allow_image_upload = allow_image_upload
 
     def __enter__(self) -> Self:
         return self
@@ -243,12 +283,15 @@ class OpenRouterTranslator:
         if self._owns_client:
             self._client.close()
 
+    def estimate_request_cost(self, request: TranslationRequest) -> float:
+        """Return the exact conservative estimate used before dispatch."""
+
+        _, estimated_cost = self._prepare_request(request)
+        return estimated_cost
+
     def translate(self, request: TranslationRequest) -> TranslationBatchResult:
-        self._validate_item_limits(request)
-        request_text = self._request_text(request)
-        self._validate_request_text_limit(request_text)
-        payload = self._request_payload(request, request_text)
-        self._enforce_budget(payload)
+        started_at = self._monotonic()
+        payload_bytes, _ = self._prepare_request(request)
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -257,7 +300,7 @@ class OpenRouterTranslator:
             response = self._client.post(
                 OPENROUTER_CHAT_COMPLETIONS_URL,
                 headers=headers,
-                json=payload,
+                content=payload_bytes,
                 timeout=self._timeout,
             )
         except httpx.HTTPError as exc:
@@ -288,6 +331,7 @@ class OpenRouterTranslator:
         results = self._validate_and_order_results(request, model_batch, provenance)
         usage = self._usage(body)
         cost = self._cost(body, usage)
+        latency_seconds = max(0.0, self._monotonic() - started_at)
         try:
             return TranslationBatchResult(
                 requested_region_ids=[item.region_id for item in request.items],
@@ -297,6 +341,7 @@ class OpenRouterTranslator:
                 provenance=provenance,
                 usage=usage,
                 cost=cost,
+                latency_seconds=latency_seconds,
             )
         except ValidationError as exc:
             raise TranslationSchemaError(
@@ -304,7 +349,22 @@ class OpenRouterTranslator:
             ) from None
 
     def _request_text(self, request: TranslationRequest) -> str:
-        request_content = request.model_dump(mode="json", exclude={"image_data_urls"})
+        request_content = request.model_dump(
+            mode="json", exclude={"image_data_urls", "glossary"}
+        )
+        request_content["glossary"] = [
+            {
+                "source_term": entry.source_term,
+                "normalized_variants": entry.normalized_variants,
+                "english": entry.english,
+                **(
+                    {"part_of_speech": entry.part_of_speech}
+                    if entry.part_of_speech is not None
+                    else {}
+                ),
+            }
+            for entry in request.glossary
+        ]
         return json.dumps(
             request_content,
             ensure_ascii=False,
@@ -333,17 +393,28 @@ class OpenRouterTranslator:
                     "role": "system",
                     "content": (
                         "Translate Japanese origami instructions into concise, faithful English. "
-                        "Return exactly one result for each supplied region_id. Preserve "
-                        "measurements, labels, fold direction, layer counts, and sequence. Use "
-                        "only accepted glossary entries as binding. Report ambiguity instead of "
-                        "guessing; any ambiguity or low confidence must set needs_review=true. "
-                        "Return only the requested JSON schema. "
+                        "Return exactly one result for each supplied region_id. Every item has a "
+                        "preserve_tokens list: copy each listed string verbatim into english, and "
+                        "never spell a numeric preserve token as a word. Preserve fold direction, "
+                        "layer counts, and sequence. Use only accepted glossary entries as binding. "
+                        "In glossary_terms, report only the exact Japanese source_term or "
+                        "normalized_variant used; never report an English glossary rendering. "
+                        "Report ambiguity instead of guessing; any ambiguity or low confidence "
+                        "must set needs_review=true. Return only the requested JSON schema. "
                         f"Prompt version: {self.prompt_version}."
                     ),
                 },
                 {"role": "user", "content": user_content},
             ],
-            "provider": {"zdr": self.zdr, "require_parameters": True},
+            "provider": {
+                "zdr": self.zdr,
+                "require_parameters": True,
+                "sort": "throughput",
+                "max_price": {
+                    "prompt": self.price_policy.input_usd_per_million_tokens,
+                    "completion": self.price_policy.output_usd_per_million_tokens,
+                },
+            },
             "max_tokens": self.max_tokens,
             "response_format": {
                 "type": "json_schema",
@@ -384,27 +455,43 @@ class OpenRouterTranslator:
                 f"{MAX_REQUEST_TEXT_UTF8_BYTES}-byte limit"
             )
 
-    def _enforce_budget(self, payload: Mapping[str, object]) -> None:
-        serialized = json.dumps(
+    def _prepare_request(self, request: TranslationRequest) -> tuple[bytes, float]:
+        if request.image_data_urls and not self.allow_image_upload:
+            raise TranslationConfigurationError(
+                "image uploads are disabled until a controlled vision benchmark "
+                "approves the route and source packet"
+            )
+        self._validate_item_limits(request)
+        request_text = self._request_text(request)
+        self._validate_request_text_limit(request_text)
+        payload = self._request_payload(request, request_text)
+        payload_bytes = self._serialized_payload(payload)
+        estimated_cost = self._estimated_payload_cost(payload_bytes)
+        if estimated_cost > self.max_estimated_request_dollars:
+            raise TranslationConfigurationError(
+                "estimated OpenRouter request cost "
+                f"${estimated_cost:.6f} exceeds the configured "
+                f"${self.max_estimated_request_dollars:.6f} ceiling "
+                f"({len(payload_bytes)} input tokens upper-bound, "
+                f"{self.max_tokens} output tokens)"
+            )
+        return payload_bytes, estimated_cost
+
+    def _serialized_payload(self, payload: Mapping[str, object]) -> bytes:
+        return json.dumps(
             payload,
             ensure_ascii=False,
             allow_nan=False,
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8")
-        input_token_upper_bound = len(serialized)
-        estimated_cost = (
+
+    def _estimated_payload_cost(self, payload_bytes: bytes) -> float:
+        input_token_upper_bound = len(payload_bytes)
+        return (
             input_token_upper_bound * self.price_policy.input_usd_per_million_tokens
             + self.max_tokens * self.price_policy.output_usd_per_million_tokens
         ) / 1_000_000
-        if estimated_cost > self.max_estimated_request_dollars:
-            raise TranslationConfigurationError(
-                "estimated OpenRouter request cost "
-                f"${estimated_cost:.6f} exceeds the configured "
-                f"${self.max_estimated_request_dollars:.6f} ceiling "
-                f"({input_token_upper_bound} input tokens upper-bound, "
-                f"{self.max_tokens} output tokens)"
-            )
 
     def _response_json(self, response: httpx.Response) -> object:
         try:
@@ -500,6 +587,11 @@ class OpenRouterTranslator:
                 + ", ".join(details)
             )
 
+        allowed_glossary_terms = {
+            term
+            for entry in request.glossary
+            for term in (entry.source_term, *entry.normalized_variants)
+        }
         validated: list[TranslationResult] = []
         for region_id, item in requested.items():
             result = returned[region_id]
@@ -510,6 +602,15 @@ class OpenRouterTranslator:
                 raise TranslationSchemaError(
                     f"Structured translation omitted preserve tokens for region {region_id}: "
                     f"{absent_tokens}"
+                )
+            unknown_glossary_terms = sorted(
+                set(result.glossary_terms) - allowed_glossary_terms
+            )
+            if unknown_glossary_terms:
+                raise TranslationSchemaError(
+                    "Structured translation reported glossary terms not present in "
+                    f"the accepted request glossary for region {region_id}: "
+                    f"{unknown_glossary_terms}"
                 )
             try:
                 result_data = result.model_dump()

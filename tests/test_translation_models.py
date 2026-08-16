@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from origami_pdf.translation import (
     GlossaryEntry,
+    GlossarySource,
     TranslationArtifact,
     TranslationBatchResult,
     TranslationContext,
@@ -36,6 +37,13 @@ def request_for_key(
                 source_term="谷折り",
                 english=english_term,
                 status="accepted",
+                sources=[
+                    GlossarySource(
+                        page_index=0,
+                        region_id="p1-r1",
+                        evidence_text="谷折り",
+                    )
+                ],
             )
         ],
     )
@@ -216,7 +224,7 @@ def test_translation_artifact_requires_both_source_identities() -> None:
         result=batch,
     )
     payload = artifact.model_dump(mode="json")
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 1
     assert payload["document_id"] == "a" * 64
     assert payload["source_image_sha256"] == "b" * 64
     for required_identity in ("document_id", "source_image_sha256"):

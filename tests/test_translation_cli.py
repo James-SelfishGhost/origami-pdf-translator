@@ -9,7 +9,11 @@ from typer.testing import CliRunner
 
 from origami_pdf import cli
 from origami_pdf.ocr import BackendMetadata, OCRPage, write_ocr_page
-from origami_pdf.translation import DEFAULT_OPENROUTER_MODEL, ModelPricePolicy
+from origami_pdf.translation import (
+    DEFAULT_OPENROUTER_MODEL,
+    ModelPricePolicy,
+    TranslationSchemaError,
+)
 
 DOCUMENT_ID = "a" * 64
 SOURCE_IMAGE_SHA256 = "b" * 64
@@ -64,7 +68,9 @@ def test_translate_cli_allows_external_output_only_with_acknowledgement(
         artifact = SimpleNamespace(
             model=kwargs["model"],
             zdr=kwargs["zdr"],
-            result=SimpleNamespace(results=[object()], cost=0.0003),
+            result=SimpleNamespace(
+                results=[SimpleNamespace(needs_review=False)], cost=0.0003
+            ),
         )
         return artifact, False
 
@@ -97,7 +103,9 @@ def test_translate_cli_passes_explicit_unpriced_policy_and_budget(
         artifact = SimpleNamespace(
             model=kwargs["model"],
             zdr=kwargs["zdr"],
-            result=SimpleNamespace(results=[object()], cost=0.0004),
+            result=SimpleNamespace(
+                results=[SimpleNamespace(needs_review=True)], cost=0.0004
+            ),
         )
         return artifact, False
 
@@ -132,7 +140,9 @@ def test_translate_cli_passes_explicit_unpriced_policy_and_budget(
     assert isinstance(policy, ModelPricePolicy)
     assert policy.input_usd_per_million_tokens == 0.5
     assert policy.output_usd_per_million_tokens == 1.25
-    assert json.loads(result.output)["cost"] == 0.0004
+    payload = json.loads(result.output)
+    assert payload["cost"] == 0.0004
+    assert payload["needs_review"] == 1
 
 
 def test_translate_cli_default_model_has_pinned_budget_policy(
@@ -147,7 +157,9 @@ def test_translate_cli_default_model_has_pinned_budget_policy(
         artifact = SimpleNamespace(
             model=kwargs["model"],
             zdr=kwargs["zdr"],
-            result=SimpleNamespace(results=[object()], cost=0.0003),
+            result=SimpleNamespace(
+                results=[SimpleNamespace(needs_review=False)], cost=0.0003
+            ),
         )
         return artifact, False
 
@@ -191,6 +203,108 @@ def test_translate_cli_rejects_unpriced_model_before_workflow(
     assert result.exit_code != 0
     assert "no pinned price metadata" in result.output
     assert called is False
+
+
+
+def test_translate_packet_cli_rejects_external_output_without_acknowledgement(
+    tmp_path: Path,
+) -> None:
+    ocr_path = _ocr_artifact(tmp_path)
+    glossary = tmp_path / "glossary.json"
+    glossary.write_text("{}", encoding="utf-8")
+    result = RUNNER.invoke(
+        cli.app,
+        [
+            "translate-packet",
+            str(ocr_path),
+            "--glossary",
+            str(glossary),
+            "--output-dir",
+            str(tmp_path / "outside"),
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "--allow-external-output" in result.output
+
+
+def test_translate_packet_cli_reports_cost_cache_and_review_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ocr_path = _ocr_artifact(tmp_path)
+    glossary = tmp_path / "glossary.json"
+    glossary.write_text("{}", encoding="utf-8")
+    output_dir = tmp_path / "outside"
+    captured: dict[str, object] = {}
+
+    def fake_translate(paths: list[Path], **kwargs: object) -> SimpleNamespace:
+        captured["paths"] = paths
+        captured.update(kwargs)
+        return SimpleNamespace(
+            model=kwargs["model"],
+            zdr=kwargs["zdr"],
+            pages=[
+                SimpleNamespace(needs_review=2),
+                SimpleNamespace(needs_review=0),
+            ],
+            cache_hits=1,
+            estimated_cost=0.002,
+            actual_cost=0.001,
+        )
+
+    monkeypatch.setattr(cli, "read_glossary", lambda _: object())
+    monkeypatch.setattr(cli, "translate_ocr_packet", fake_translate)
+    result = RUNNER.invoke(
+        cli.app,
+        [
+            "translate-packet",
+            str(ocr_path),
+            "--glossary",
+            str(glossary),
+            "--output-dir",
+            str(output_dir),
+            "--allow-external-output",
+            "--max-estimated-run-dollars",
+            "0.02",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["pages"] == 2
+    assert payload["cache_hits"] == 1
+    assert payload["needs_review"] == 2
+    assert payload["actual_cost"] == 0.001
+    assert captured["max_estimated_run_dollars"] == 0.02
+
+def test_translate_packet_cli_reports_provider_failures_as_runtime_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ocr_path = _ocr_artifact(tmp_path)
+    glossary = tmp_path / "glossary.json"
+    glossary.write_text("{}", encoding="utf-8")
+
+    def fail_translation(*_: object, **__: object) -> None:
+        raise TranslationSchemaError("structured response omitted region")
+
+    monkeypatch.setattr(cli, "read_glossary", lambda _: object())
+    monkeypatch.setattr(cli, "translate_ocr_packet", fail_translation)
+    result = RUNNER.invoke(
+        cli.app,
+        [
+            "translate-packet",
+            str(ocr_path),
+            "--glossary",
+            str(glossary),
+            "--output-dir",
+            str(tmp_path / "outside"),
+            "--allow-external-output",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "Error: structured response omitted region" in result.output
+    assert "Invalid value for OCR_JSONS" not in result.output
 
 
 def test_apply_revisions_cli_rejects_external_output_without_acknowledgement(

@@ -13,10 +13,19 @@ from .workflow import TranslationArtifact
 
 class TranslationRevisionEntry(StrictModel):
     region_id: Annotated[str, Field(min_length=1)]
-    english: Annotated[str, Field(min_length=1)]
+    english: Annotated[str, Field(min_length=1)] | None = None
+    disposition: Literal["revised", "needs_review"] = "revised"
     severity: Literal["info", "warning", "error", "critical"]
     category: Annotated[str, Field(min_length=1)] = "translation"
     rationale: Annotated[str, Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def validate_disposition(self) -> TranslationRevisionEntry:
+        if self.disposition == "revised" and self.english is None:
+            raise ValueError("revised entries require corrected English")
+        if self.disposition == "revised" and self.severity == "critical":
+            raise ValueError("critical findings must remain needs_review")
+        return self
 
 
 class TranslationRevisionFile(StrictModel):
@@ -86,22 +95,40 @@ def apply_translation_revisions(
             results.append(result.model_copy(update={"review": review}))
             continue
 
-        absent_tokens = [
-            token for token in result.preserve_tokens if token not in entry.english
-        ]
-        if absent_tokens:
-            raise ValueError(
-                f"revision omitted preserve tokens for region {result.region_id}: "
-                f"{absent_tokens}"
-            )
+        if entry.english is not None:
+            absent_tokens = [
+                token for token in result.preserve_tokens if token not in entry.english
+            ]
+            if absent_tokens:
+                raise ValueError(
+                    f"revision omitted preserve tokens for region {result.region_id}: "
+                    f"{absent_tokens}"
+                )
         finding = ReviewerFinding(
             region_id=result.region_id,
             severity=entry.severity,
             category=entry.category,
             message=entry.rationale,
             suggested_english=entry.english,
-            requires_human_review=False,
+            requires_human_review=entry.disposition == "needs_review",
         )
+        if entry.disposition == "needs_review":
+            review = TranslationReview(
+                status="needs_review",
+                model=revision.reviewer_model,
+                provider=revision.reviewer_provider,
+                findings=[finding],
+            )
+            results.append(
+                result.model_copy(
+                    update={
+                        "needs_review": True,
+                        "review_reason": entry.rationale,
+                        "review": review,
+                    }
+                )
+            )
+            continue
         review = TranslationReview(
             status="revised",
             model=revision.reviewer_model,

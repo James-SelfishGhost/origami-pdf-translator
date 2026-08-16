@@ -32,12 +32,17 @@ from .rendering import ProofAuditError, render_page_proof
 from .run import RunContext, SourceChangedError, create_run
 from .translation import (
     DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
+    DEFAULT_MAX_ESTIMATED_RUN_DOLLARS,
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_OPENROUTER_MODEL,
     PINNED_MODEL_PRICING,
+    TRANSLATION_PACKET_MANIFEST_NAME,
     ModelPricePolicy,
     TranslationArtifact,
+    TranslationError,
     apply_translation_revisions,
+    read_glossary,
+    translate_ocr_packet,
     translate_ocr_page,
 )
 
@@ -433,6 +438,50 @@ def _translation_output_is_inside_run(ocr_json: Path, output: Path) -> bool:
     page = read_ocr_page(ocr_json)
     return _output_is_inside_document_run(ocr_json, page.document_id, output)
 
+def _translation_packet_output_is_inside_run(
+    ocr_jsons: list[Path], output_dir: Path
+) -> bool:
+    if not ocr_jsons:
+        return False
+    page = read_ocr_page(ocr_jsons[0])
+    return _output_is_inside_document_run(ocr_jsons[0], page.document_id, output_dir)
+
+
+def _translation_price_policy(
+    *,
+    model: str,
+    allow_unpriced_model: bool,
+    input_price_per_million_tokens: float | None,
+    output_price_per_million_tokens: float | None,
+) -> ModelPricePolicy | None:
+    supplied_prices = (
+        input_price_per_million_tokens,
+        output_price_per_million_tokens,
+    )
+    if (supplied_prices[0] is None) != (supplied_prices[1] is None):
+        raise ValueError(
+            "both --input-price-per-million-tokens and "
+            "--output-price-per-million-tokens are required together"
+        )
+    model_has_pinned_price = model.strip().lower() in PINNED_MODEL_PRICING
+    if not model_has_pinned_price and not allow_unpriced_model:
+        raise ValueError(
+            "model has no pinned price metadata; pass --allow-unpriced-model "
+            "and supply both token prices"
+        )
+    if not model_has_pinned_price and supplied_prices[0] is None:
+        raise ValueError(
+            "an explicitly allowed unpriced model requires both token prices"
+        )
+    if model_has_pinned_price and supplied_prices[0] is not None:
+        raise ValueError("custom prices cannot override pinned model pricing")
+    if supplied_prices[0] is None or supplied_prices[1] is None:
+        return None
+    return ModelPricePolicy(
+        input_usd_per_million_tokens=supplied_prices[0],
+        output_usd_per_million_tokens=supplied_prices[1],
+    )
+
 
 @app.command("translate-page")
 def translate_page_command(
@@ -508,34 +557,11 @@ def translate_page_command(
                 "--output must be inside the OCR artifact's content-addressed run; "
                 "pass --allow-external-output to acknowledge an external destination"
             )
-        supplied_prices = (
-            input_price_per_million_tokens,
-            output_price_per_million_tokens,
-        )
-        if (supplied_prices[0] is None) != (supplied_prices[1] is None):
-            raise ValueError(
-                "both --input-price-per-million-tokens and "
-                "--output-price-per-million-tokens are required together"
-            )
-        model_has_pinned_price = model.strip().lower() in PINNED_MODEL_PRICING
-        if not model_has_pinned_price and not allow_unpriced_model:
-            raise ValueError(
-                "model has no pinned price metadata; pass --allow-unpriced-model "
-                "and supply both token prices"
-            )
-        if not model_has_pinned_price and supplied_prices[0] is None:
-            raise ValueError(
-                "an explicitly allowed unpriced model requires both token prices"
-            )
-        if model_has_pinned_price and supplied_prices[0] is not None:
-            raise ValueError("custom prices cannot override pinned model pricing")
-        price_policy = (
-            None
-            if supplied_prices[0] is None or supplied_prices[1] is None
-            else ModelPricePolicy(
-                input_usd_per_million_tokens=supplied_prices[0],
-                output_usd_per_million_tokens=supplied_prices[1],
-            )
+        price_policy = _translation_price_policy(
+            model=model,
+            allow_unpriced_model=allow_unpriced_model,
+            input_price_per_million_tokens=input_price_per_million_tokens,
+            output_price_per_million_tokens=output_price_per_million_tokens,
         )
         artifact, cache_hit = translate_ocr_page(
             ocr_json,
@@ -552,14 +578,154 @@ def translate_page_command(
                 "model": artifact.model,
                 "zdr": artifact.zdr,
                 "regions": len(artifact.result.results),
+                "needs_review": sum(
+                    result.needs_review for result in artifact.result.results
+                ),
                 "cache_hit": cache_hit,
                 "cost": artifact.result.cost,
                 "output": str(output),
             }
         )
+    except TranslationError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from error
     except (OSError, ValueError, RuntimeError) as error:
         raise _command_error(error, "OCR_JSON") from error
 
+
+
+@app.command("translate-packet")
+def translate_packet_command(
+    ocr_jsons: Annotated[
+        list[Path],
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            help="Ordered normalized OCR page artifacts.",
+        ),
+    ],
+    glossary_json: Annotated[
+        Path,
+        typer.Option(
+            "--glossary",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+        ),
+    ],
+    output_dir: Annotated[Path, typer.Option("--output-dir")],
+    model: Annotated[
+        str,
+        typer.Option(
+            "--model",
+            help="Explicit OpenRouter text model; default is the pinned budget route.",
+        ),
+    ] = DEFAULT_OPENROUTER_MODEL,
+    zdr: Annotated[
+        bool,
+        typer.Option(
+            "--zdr/--no-zdr",
+            help="Require ZDR by default; --no-zdr explicitly allows retained routing.",
+        ),
+    ] = True,
+    max_output_tokens: Annotated[
+        int,
+        typer.Option(
+            "--max-output-tokens",
+            help="Maximum completion tokens included in every request estimate.",
+        ),
+    ] = DEFAULT_MAX_OUTPUT_TOKENS,
+    max_estimated_request_dollars: Annotated[
+        float,
+        typer.Option(
+            "--max-estimated-request-dollars",
+            help="Reject any request whose conservative estimate exceeds this ceiling.",
+        ),
+    ] = DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
+    max_estimated_run_dollars: Annotated[
+        float,
+        typer.Option(
+            "--max-estimated-run-dollars",
+            help="Reject all cache misses before dispatch when their estimate exceeds this total.",
+        ),
+    ] = DEFAULT_MAX_ESTIMATED_RUN_DOLLARS,
+    allow_unpriced_model: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unpriced-model",
+            help="Acknowledge a model without pinned pricing; explicit prices are also required.",
+        ),
+    ] = False,
+    input_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--input-price-per-million-tokens",
+            help="Input price for an explicitly allowed unpriced model.",
+        ),
+    ] = None,
+    output_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--output-price-per-million-tokens",
+            help="Output price for an explicitly allowed unpriced model.",
+        ),
+    ] = None,
+    allow_external_output: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-output",
+            help="Acknowledge writing outside the OCR artifacts' content-addressed run.",
+        ),
+    ] = False,
+) -> None:
+    """Translate ordered OCR pages as a cached, contextual text-only packet."""
+
+    try:
+        if not allow_external_output and not _translation_packet_output_is_inside_run(
+            ocr_jsons, output_dir
+        ):
+            raise ValueError(
+                "--output-dir must be inside the OCR artifact's content-addressed run; "
+                "pass --allow-external-output to acknowledge an external destination"
+            )
+        price_policy = _translation_price_policy(
+            model=model,
+            allow_unpriced_model=allow_unpriced_model,
+            input_price_per_million_tokens=input_price_per_million_tokens,
+            output_price_per_million_tokens=output_price_per_million_tokens,
+        )
+        manifest = translate_ocr_packet(
+            ocr_jsons,
+            output_dir=output_dir,
+            glossary=read_glossary(glossary_json),
+            model=model,
+            zdr=zdr,
+            max_output_tokens=max_output_tokens,
+            max_estimated_request_dollars=max_estimated_request_dollars,
+            max_estimated_run_dollars=max_estimated_run_dollars,
+            allow_unpriced_model=allow_unpriced_model,
+            price_policy=price_policy,
+        )
+        _echo_json(
+            {
+                "model": manifest.model,
+                "zdr": manifest.zdr,
+                "pages": len(manifest.pages),
+                "cache_hits": manifest.cache_hits,
+                "needs_review": sum(page.needs_review for page in manifest.pages),
+                "estimated_cost": manifest.estimated_cost,
+                "actual_cost": manifest.actual_cost,
+                "manifest": str(output_dir / TRANSLATION_PACKET_MANIFEST_NAME),
+            }
+        )
+    except TranslationError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "OCR_JSONS") from error
 
 @app.command("apply-revisions")
 def apply_revisions_command(

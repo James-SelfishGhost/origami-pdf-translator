@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -9,11 +10,13 @@ from pydantic import ValidationError
 from origami_pdf.translation import (
     DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
     DEFAULT_OPENROUTER_MODEL,
+    DEFAULT_PROMPT_VERSION,
     MAX_ITEM_TEXT_UTF8_BYTES,
     MAX_OUTPUT_TOKENS,
     MAX_REQUEST_ITEMS,
     PINNED_MODEL_PRICING,
     GlossaryEntry,
+    GlossarySource,
     ModelPricePolicy,
     OpenRouterTranslator,
     TranslationConfigurationError,
@@ -33,12 +36,34 @@ IMAGE_DATA_URL = f"data:image/png;base64,{IMAGE_BODY}"
 
 def test_default_model_has_immutable_dated_price_metadata() -> None:
     policy = PINNED_MODEL_PRICING[MODEL]
-    assert policy.input_usd_per_million_tokens == 0.435
-    assert policy.output_usd_per_million_tokens == 0.87
+    assert policy.input_usd_per_million_tokens == 2.31
+    assert policy.output_usd_per_million_tokens == 7.26
     assert policy.as_of == "2026-08-15"
-    assert policy.source == "https://openrouter.ai/api/v1/models"
+    assert policy.source.endswith("/z-ai/glm-5.2/endpoints")
     with pytest.raises(TypeError):
         PINNED_MODEL_PRICING[MODEL] = policy  # type: ignore[index]
+
+def test_default_prompt_version_tracks_milestone_two_contract() -> None:
+    assert DEFAULT_PROMPT_VERSION == "origami-translation-v5"
+
+def test_benchmark_models_have_dated_pinned_price_metadata() -> None:
+    assert set(PINNED_MODEL_PRICING) == {
+        "deepseek/deepseek-v4-flash-0731",
+        "deepseek/deepseek-v4-pro-0813",
+        "z-ai/glm-5.2",
+    }
+    flash = PINNED_MODEL_PRICING["deepseek/deepseek-v4-flash-0731"]
+    glm = PINNED_MODEL_PRICING["z-ai/glm-5.2"]
+    assert (
+        flash.input_usd_per_million_tokens,
+        flash.output_usd_per_million_tokens,
+    ) == (0.28, 0.56)
+    assert (
+        glm.input_usd_per_million_tokens,
+        glm.output_usd_per_million_tokens,
+    ) == (2.31, 7.26)
+    assert all(policy.as_of == "2026-08-15" for policy in PINNED_MODEL_PRICING.values())
+    assert "~deepseek/deepseek-v4-flash-latest" not in PINNED_MODEL_PRICING
 
 
 def make_request(*, two_items: bool = False, image: bool = False) -> TranslationRequest:
@@ -76,8 +101,13 @@ def make_request(*, two_items: bool = False, image: bool = False) -> Translation
                 normalized_variants=["谷折"],
                 english="valley fold",
                 part_of_speech="noun",
-                source_region_id="p000-r0004",
-                source_page_index=0,
+                sources=[
+                    GlossarySource(
+                        page_index=0,
+                        region_id="p000-r0004",
+                        evidence_text="谷折り",
+                    )
+                ],
                 status="accepted",
             )
         ],
@@ -93,7 +123,7 @@ def model_result(
     return {
         "region_id": region_id,
         "english": english,
-        "glossary_terms": ["valley fold"] if region_id == "p001-r0001" else [],
+        "glossary_terms": ["谷折り"] if region_id == "p001-r0001" else [],
         "confidence": "high",
         "ambiguities": [],
         "needs_review": False,
@@ -101,7 +131,7 @@ def model_result(
     }
 
 
-def openrouter_response(results: list[dict[str, object]]) -> dict[str, object]:
+def openrouter_response(results: list[dict[str, object]]) -> dict[str, Any]:
     return {
         "id": "gen-123",
         "object": "chat.completion",
@@ -135,6 +165,7 @@ def test_request_enforces_zdr_strict_schema_and_local_images(
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
     captured: dict[str, object] = {}
+    clock = iter((10.0, 10.25))
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
@@ -145,17 +176,26 @@ def test_request_enforces_zdr_strict_schema_and_local_images(
     translator = OpenRouterTranslator(
         model=MODEL,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
+        allow_image_upload=True,
+        monotonic=lambda: next(clock),
     )
-    translator.translate(make_request(image=True))
+    result = translator.translate(make_request(image=True))
 
     assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
     assert captured["authorization"] == f"Bearer {API_KEY}"
+    assert result.latency_seconds == 0.25
     payload = captured["payload"]
     assert isinstance(payload, dict)
     assert payload["model"] == MODEL
-    assert payload["provider"] == {"zdr": True, "require_parameters": True}
+    assert payload["provider"] == {
+        "zdr": True,
+        "require_parameters": True,
+        "sort": "throughput",
+        "max_price": {"prompt": 2.31, "completion": 7.26},
+    }
     assert payload["temperature"] == 0.0
     assert payload["stream"] is False
+    assert "reasoning" not in payload
     assert "plugins" not in payload
     assert "tools" not in payload
     response_format = payload["response_format"]
@@ -174,10 +214,40 @@ def test_request_enforces_zdr_strict_schema_and_local_images(
     assert prompt_request["context"]["page_index"] == 0
     assert prompt_request["context"]["step_number"] == "3"
     assert "image_data_urls" not in prompt_request
+    assert set(prompt_request["glossary"][0]) == {
+        "english",
+        "normalized_variants",
+        "part_of_speech",
+        "source_term",
+    }
+    assert "sources" not in prompt_request["glossary"][0]
+    assert "status" not in prompt_request["glossary"][0]
+    assert "notes" not in prompt_request["glossary"][0]
     result_schema = schema["$defs"]["_ModelResult"]
     assert "source_text" not in result_schema["properties"]
     assert "preserve_tokens" not in result_schema["properties"]
     assert "Echo source_text" not in payload["messages"][0]["content"]
+
+
+def test_image_request_requires_explicit_benchmark_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    called = False
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json=openrouter_response([model_result()]))
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(TranslationConfigurationError, match="image uploads"):
+        translator.translate(make_request(image=True))
+    assert called is False
 
 
 def test_request_can_disable_zdr(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -197,7 +267,12 @@ def test_request_can_disable_zdr(monkeypatch: pytest.MonkeyPatch) -> None:
 
     payload = captured["payload"]
     assert isinstance(payload, dict)
-    assert payload["provider"] == {"zdr": False, "require_parameters": True}
+    assert payload["provider"] == {
+        "zdr": False,
+        "require_parameters": True,
+        "sort": "throughput",
+        "max_price": {"prompt": 2.31, "completion": 7.26},
+    }
 
 
 def test_success_retains_allowlisted_provenance_usage_and_cost(
@@ -245,6 +320,58 @@ def test_success_retains_allowlisted_provenance_usage_and_cost(
     }
     assert "response_metadata" not in persisted
 
+
+
+def test_estimate_uses_the_exact_dispatched_payload_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(200, json=openrouter_response([model_result()]))
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        max_tokens=257,
+        max_estimated_request_dollars=1.0,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    request = make_request()
+    estimate = translator.estimate_request_cost(request)
+    translator.translate(request)
+
+    serialized = json.dumps(
+        captured["payload"],
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    policy = PINNED_MODEL_PRICING[MODEL]
+    assert estimate == (
+        len(serialized) * policy.input_usd_per_million_tokens
+        + 257 * policy.output_usd_per_million_tokens
+    ) / 1_000_000
+
+
+def test_unaccepted_glossary_term_from_model_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        result = model_result()
+        result["glossary_terms"] = ["valley fold"]
+        return httpx.Response(200, json=openrouter_response([result]))
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(TranslationSchemaError, match="not present"):
+        translator.translate(make_request())
 
 def test_malformed_structured_json_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
@@ -353,6 +480,7 @@ def test_http_error_is_precise_and_redacts_secret_and_image(
     translator = OpenRouterTranslator(
         model=MODEL,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
+        allow_image_upload=True,
     )
     with pytest.raises(TranslationHTTPError) as caught:
         translator.translate(make_request(image=True))

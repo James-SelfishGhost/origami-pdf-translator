@@ -137,6 +137,31 @@ Recommended routing:
 
 The Batch API currently rejects images and files, so page-aware vision review cannot be moved into that cheaper path unchanged.
 
+### Text-model packet benchmark — 2026-08-15
+
+The seven-page YomiToku packet contains 167 regions. All routes received the same
+accepted glossary, neighboring-page policy, strict response schema, 8,192-token
+output allowance, and no images or hidden reasoning tokens.
+
+- `z-ai/glm-5.2` through StreamLake completed in 147.15 seconds. It used 18,204
+  prompt and 13,788 completion tokens and cost $0.0158245344. Independent review
+  accepted 130 regions, revised 28, and blocked 9 OCR-corrupted or
+  diagram-dependent regions.
+- `deepseek/deepseek-v4-flash-0731` completed 4/7 pages and 82/167 regions for
+  $0.004746213 in retained artifacts. One recorded page took 275.66 seconds.
+  Blocking the initially observed 4-token/s provider did not make the full packet
+  pass the latency gate.
+- `deepseek/deepseek-v4-pro-0813` repeatedly returned HTTP 429 and completed only
+  the 3-region cover page. The retained page cost $0.00985248 and took 57.10
+  seconds. It was not editorially scored as a packet.
+
+Endpoint prices differ materially within one model slug. On 2026-08-15 the
+maximum listed input/output prices per million tokens were $0.28/$0.56 for Flash,
+$1.32/$3.96 for V4 Pro, and $2.31/$7.26 for GLM 5.2. The adapter now estimates
+against those maxima, asks OpenRouter to sort eligible providers by throughput,
+and sends the same maxima as `provider.max_price`. This favors usable latency
+without silently removing the configured request and packet ceilings.
+
 ## Translation quality strategy
 
 A single Japanese-to-English call per text box will produce fluent but inconsistent instructions. The translation unit should be an ordered page or logical step group.

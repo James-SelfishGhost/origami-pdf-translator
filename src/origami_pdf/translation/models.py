@@ -20,13 +20,18 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
 
+class GlossarySource(StrictModel):
+    page_index: Annotated[int, Field(ge=0)]
+    region_id: RegionId
+    evidence_text: NonEmptyString
+
+
 class GlossaryEntry(StrictModel):
     source_term: NonEmptyString
     normalized_variants: list[NonEmptyString] = Field(default_factory=list)
     english: NonEmptyString
     part_of_speech: NonEmptyString | None = None
-    source_region_id: RegionId | None = None
-    source_page_index: Annotated[int, Field(ge=0)] | None = None
+    sources: list[GlossarySource] = Field(default_factory=list)
     status: Literal["candidate", "accepted", "rejected"]
     notes: str | None = None
 
@@ -36,6 +41,12 @@ class GlossaryEntry(StrictModel):
         if len(variants) != len(set(variants)):
             raise ValueError("normalized glossary variants must be unique")
         return variants
+
+    @model_validator(mode="after")
+    def accepted_entries_have_sources(self) -> GlossaryEntry:
+        if self.status == "accepted" and not self.sources:
+            raise ValueError("accepted glossary entries require at least one source")
+        return self
 
 
 class TranslationContext(StrictModel):
@@ -91,10 +102,12 @@ class TranslationRequest(StrictModel):
         return urls
 
     @model_validator(mode="after")
-    def region_ids_are_unique(self) -> TranslationRequest:
+    def request_is_consistent(self) -> TranslationRequest:
         region_ids = [item.region_id for item in self.items]
         if len(region_ids) != len(set(region_ids)):
             raise ValueError("translation request region IDs must be unique")
+        if any(entry.status != "accepted" for entry in self.glossary):
+            raise ValueError("translation request glossary entries must be accepted")
         return self
 
 
@@ -172,6 +185,7 @@ class TranslationBatchResult(StrictModel):
     provenance: TranslatorProvenance
     usage: UsageMetadata | None = None
     cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    latency_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
 
     @model_validator(mode="after")
     def results_match_request_one_to_one(self) -> TranslationBatchResult:

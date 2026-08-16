@@ -2,7 +2,17 @@ from pathlib import Path
 
 import pytest
 
-from origami_pdf.translation import apply_translation_revisions
+from origami_pdf.translation import (
+    TranslationArtifact,
+    TranslationBatchResult,
+    TranslationResult,
+    TranslatorProvenance,
+    apply_translation_revisions,
+)
+from origami_pdf.translation.revisions import (
+    TranslationRevisionEntry,
+    TranslationRevisionFile,
+)
 
 
 def test_revision_application_rejects_translation_artifact_output_collision_before_read(
@@ -56,4 +66,86 @@ def test_revision_application_detects_symlink_output_collision(tmp_path: Path) -
             artifact_path,
             revision_path,
             output_path,
+        )
+
+
+def test_needs_review_revision_remains_blocked_without_replacing_english(
+    tmp_path: Path,
+) -> None:
+    provenance = TranslatorProvenance(
+        requested_model="provider/model",
+        resolved_model="provider/model-version",
+        provider="provider",
+        prompt_version="v1",
+    )
+    result = TranslationResult(
+        region_id="r1",
+        source_text="Aまで折る",
+        english="Fold to A.",
+        glossary_terms=[],
+        preserve_tokens=["A"],
+        confidence="high",
+        ambiguities=[],
+        needs_review=False,
+        review_reason=None,
+        translator=provenance,
+    )
+    artifact = TranslationArtifact(
+        document_id="a" * 64,
+        source_image_sha256="b" * 64,
+        request_sha256="c" * 64,
+        zdr=True,
+        model="provider/model",
+        prompt_version="v1",
+        page_index=0,
+        source_region_ids=["r1"],
+        result=TranslationBatchResult(
+            requested_region_ids=["r1"],
+            results=[result],
+            provenance=provenance,
+        ),
+    )
+    revision = TranslationRevisionFile(
+        source_request_sha256=artifact.request_sha256,
+        reviewer_model="reviewer/model",
+        accepted_region_ids=[],
+        revisions=[
+            TranslationRevisionEntry(
+                region_id="r1",
+                disposition="needs_review",
+                severity="critical",
+                category="reference_point",
+                rationale="The OCR does not identify which point is A.",
+            )
+        ],
+    )
+    artifact_path = tmp_path / "translation.json"
+    revision_path = tmp_path / "revision.json"
+    output_path = tmp_path / "reviewed.json"
+    artifact_path.write_text(artifact.model_dump_json(), encoding="utf-8")
+    revision_path.write_text(revision.model_dump_json(), encoding="utf-8")
+
+    reviewed = apply_translation_revisions(
+        artifact_path,
+        revision_path,
+        output_path,
+    )
+
+    reviewed_result = reviewed.result.results[0]
+    assert reviewed_result.english == result.english
+    assert reviewed_result.needs_review is True
+    assert reviewed_result.review_reason == revision.revisions[0].rationale
+    assert reviewed_result.review is not None
+    assert reviewed_result.review.status == "needs_review"
+    assert reviewed_result.review.findings[0].requires_human_review is True
+
+
+def test_critical_revision_cannot_be_auto_accepted() -> None:
+    with pytest.raises(ValueError, match="critical findings"):
+        TranslationRevisionEntry(
+            region_id="r1",
+            english="Fold to A.",
+            disposition="revised",
+            severity="critical",
+            rationale="Fold direction changed.",
         )

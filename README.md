@@ -95,15 +95,36 @@ uv run origami-pdf benchmark-ocr \
 
 The command persists strict raw outputs, a machine report, a human scorecard, side-by-side overlays, and pairwise disagreement records under a configuration-addressed directory inside the source run. Accuracy fields remain `null` unless `--truth-dir` contains a reviewed `pXXXX.json` for every selected page.
 
-The OCR command prints its normalized JSON path. Translate that artifact without uploading a page image. Keep the output under the same printed `runs/<document-id>/` directory:
+The OCR command prints its normalized JSON path. A reviewed glossary artifact can
+drive either one text-only page request or an ordered packet. Keep every output
+under the same `runs/<document-id>/` directory:
 
 ```bash
 uv run origami-pdf translate-page <ocr-json-path> \
   --output <same-run-translation-json-path> \
   --no-zdr
+
+uv run origami-pdf translate-packet <ocr-json-path>... \
+  --glossary <same-run-reviewed-glossary-json> \
+  --output-dir <same-run-translation-packet-directory> \
+  --no-zdr
 ```
 
-The default text model is pinned to `deepseek/deepseek-v4-pro-0813`, uses low reasoning effort, and has a conservative `$0.01` pre-request ceiling. Its current route requires the explicit `--no-zdr` acknowledgement shown above. Unknown model overrides are rejected unless both their input and output prices are supplied explicitly. No page image is uploaded.
+Packet translation supplies context only from genuinely adjacent selected pages,
+content-hash caches each page, and conservatively checks the sum of every cache
+miss before the first billable call. `z-ai/glm-5.2` is now the provisional
+text-only default for this sample: it completed all seven pages for $0.0158245344,
+while DeepSeek V4 Flash failed the latency gate and V4 Pro repeatedly hit HTTP
+429 before completing the packet. This is representative-packet evidence, not a
+production-quality claim.
+
+Translation disables hidden reasoning tokens and requires strict structured
+output. Provider routing prefers throughput but is bounded by the maximum
+per-token endpoint prices pinned on 2026-08-15. The default conservative ceilings
+are $0.10 per request and $0.50 per packet; lower values remain configurable.
+The tested route requires the `--no-zdr` acknowledgement shown above. Unknown
+model overrides require explicit input and output prices. No page image is
+uploaded.
 
 Review corrections are a separate, provenance-bearing JSON artifact. It must partition every source region into either `accepted_region_ids` or `revisions`, and its `source_request_sha256` must match the translation:
 
@@ -112,6 +133,12 @@ uv run origami-pdf apply-revisions \
   <translation-json-path> <revision-json-path> \
   --output <same-run-reviewed-translation-json-path>
 ```
+
+The independent semantic scorecard covers every requested region once across
+source meaning, fold direction/type, reference points, layer and repetition
+counts, measurements and labels, glossary consistency, concise English, and safe
+region length. Any critical fold, reference, count, or measurement error forces
+`needs_review`; a separate revision artifact is still required before rendering.
 
 Build the first proof. It intentionally exits nonzero after persisting the proof and audit because raster Japanese-residue OCR has not run yet:
 
@@ -135,7 +162,11 @@ uv run origami-pdf render-page-proof \
 
 The final command succeeds only when every blocking gate passes. Translation results are content-hash cached, so an identical successful request makes no additional billable call.
 
-Image input is deliberately not exposed by the CLI. Before page images are sent to any model, the project will benchmark current budget and premium vision models on the same rights-cleared page set for fidelity, latency, and measured cost.
+Image input is deliberately absent from the CLI and rejected by the adapter
+unless an explicit development-only approval flag is set. Before that gate is
+opened in a workflow, the project will benchmark current vision models on the
+same rights-cleared page set for fidelity, latency, and measured cost; approved
+uploads will be limited to ambiguous source crops.
 
 Z.ai now lists GLM 5.3 upstream, but OpenRouter’s live catalog still listed GLM 5.2—not GLM 5.3—on 2026-08-15. Model slugs, capabilities, and prices are rechecked rather than guessed.
 

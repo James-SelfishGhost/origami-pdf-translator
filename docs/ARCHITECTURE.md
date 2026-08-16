@@ -113,13 +113,33 @@ The adapter returns text, polygons, confidence, orientation, reading-order hints
 
 ### 5.7 Translation is page/step contextual
 
-Each prompt includes an ordered group of regions, neighboring text, glossary, and optional page/crops. The model returns one result per stable region ID. Rendering never relies on a model to emit coordinates.
+Each text-only prompt includes ordered regions, compact accepted glossary
+bindings, and text from genuinely adjacent selected pages. Full glossary review
+provenance remains in the local cache key but is not repeated in the provider
+payload. The model returns one result per stable region ID; rendering never
+relies on model-generated coordinates.
 
-Use an explicit OpenRouter model chosen by benchmark. Do not use a moving “auto” route for production runs because reproducibility matters. Require ZDR routing where available and store the resolved model/provider.
+Use an explicit OpenRouter model chosen by benchmark. The 2026-08-15 text-only
+packet provisionally selected `z-ai/glm-5.2` for this sample; DeepSeek V4 Flash
+failed the latency gate and V4 Pro failed the provider-rate gate. Do not use a
+moving “auto” route because reproducibility matters. Require ZDR routing where
+available and record requested/resolved model and provider.
+
+Disable hidden reasoning tokens for translation. Route by throughput within
+dated maximum endpoint prices, include those prices in cache identity, preflight
+the conservative sum of every cache miss, and enforce measured response cost
+after each page. Persist a valid response before reporting a missing-cost or
+ceiling failure so retry cannot duplicate that billable work.
 
 ### 5.8 Review verifies, it does not merely rewrite
 
-The review pass receives the source, draft, glossary, and visual context. It checks fold semantics and returns findings tied to region IDs. It may propose corrected English, but it must identify what changed and why.
+The review pass receives the source, draft, accepted glossary, and page context.
+Its strict scorecard covers all requested region IDs exactly once across source
+meaning, fold direction/type, reference points, layers/repetition/symmetry,
+measurements/labels, terminology consistency, concise English, and safe region
+length. Critical fold, reference, count, or measurement failures cannot be
+accepted or revised; they remain `needs_review`. Corrections stay in a separate
+request-hash-bound revision artifact with reviewer rationale.
 
 Escalate when:
 
@@ -247,8 +267,16 @@ There is no implicit “skipped” state.
 runs/<document-id>/
   manifest.json
   config.snapshot.toml
+  glossary/
+    accepted.json
+  benchmarks/
+    ocr/<dpi>dpi/<config-id>/
+    translation/<model-id>/
+      pXXXX.translation.json
+      packet.translation-manifest.json
+      scorecards/
   pages/
-    p001/
+    pXXXX/
       source.png
       render-reference.png
       ocr/<backend>.json
@@ -260,9 +288,6 @@ runs/<document-id>/
       cleaned.png
       typeset-preview.png
       audit.json
-  glossary/
-    extracted.json
-    accepted.yaml
   output/
     translated.pdf
     audit.json
