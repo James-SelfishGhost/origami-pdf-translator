@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "origami-pdf"
+version = "0.1.0"
+description = "A portable, inspectable pipeline for translating origami PDFs"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "pydantic>=2.10",
+  "typer>=0.15",
+  "pypdf>=5",
+  "pypdfium2>=4.30",
+  "pillow>=11",
+  "httpx>=0.28",
+  "reportlab>=4.2",
+  "numpy>=2.0",
+  "python-dotenv>=1.1",
+]
+
+[project.scripts]
+origami-pdf = "origami_pdf.cli:app"
+
+[project.optional-dependencies]
+ocr-yomitoku = [
+    "yomitoku>=0.14.0",
+]
+
+[dependency-groups]
+dev = [
+  "pyright>=1.1.411",
+  "pytest>=8",
+  "pytest-cov>=6",
+  "ruff>=0.16.3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/origami_pdf"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["RUF012"]

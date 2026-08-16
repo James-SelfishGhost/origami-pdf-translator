@@ -1,0 +1,117 @@
+# Portability
+
+## Support contract
+
+Origami PDF Translator targets **Python 3.12 managed by `uv`** on two platform families:
+
+| Profile | Architecture | Hardware | Current verification state |
+|---|---|---|---|
+| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | Available for execution now |
+| Deployment | Linux on x86_64 | Ryzen CPU and an AMD GPU expected to have 12+ GB VRAM | Exact CPU, GPU, distribution, driver, and runtime remain to be verified on the target host |
+
+The portable core is CPU-first. PDF inspection, page rendering, manifests, deterministic cleanup, vector typesetting, assembly, and audits must work without CUDA, Metal/MPS, ROCm, or an accelerator-specific Python wheel. CUDA is never a project requirement.
+
+Apple Metal/MPS and AMD ROCm are optional acceleration paths, not compatibility baselines. An accelerated run is acceptable only after the selected adapter, package build, model weights, operating system, driver, and device have been verified together.
+
+## Backend behavior
+
+Optional OCR and inpainting integrations are adapters with lazy imports. Each adapter must report one of these outcomes explicitly:
+
+- **CPU:** run the documented CPU path;
+- **accelerated:** run a backend that passed a capability probe for this environment;
+- **CPU fallback:** use CPU only when that fallback is documented and explicitly allowed by configuration; or
+- **unavailable:** stop that adapter with an actionable error while leaving other compatible adapters usable.
+
+An adapter must not infer compatibility from the operating system or GPU vendor alone. It must not silently install or select CUDA wheels, reuse an Apple-only path on Linux, or treat a failed ROCm/MPS probe as proof that an incompatible package will work on CPU.
+
+YomiToku, PaddleOCR, and LaMa/IOPaint remain benchmark candidates. Their compatibility with the eventual AMD GPU and ROCm stack is **unverified**. The project makes no claim that any of them supports that device until the exact hardware and package combination passes a representative-page smoke run. A deterministic fixture backend is for tests only and is not a production fallback.
+
+YomiToku's official README documents Linux, macOS, and Windows; a CPU-oriented lite mode (including an ONNX detector option); and CUDA 11.8 or newer for its documented GPU path. It does not document MPS, ROCm, or AMD GPU support. This is evidence for evaluating a portable CPU candidate, not evidence that the project adapter or the target AMD host has passed verification.
+
+## Environment detection
+
+At run start, record enough information to explain backend selection and reproduce failures:
+
+- operating system, release, kernel, and machine architecture;
+- Python and `uv` versions plus the resolved lockfile state;
+- CPU model and available memory;
+- GPU/device identity and reported memory, when discoverable;
+- selected execution backend (`cpu`, `mps`, or `rocm`) and capability-probe result;
+- accelerator runtime, driver, and adapter/package versions when acceleration is enabled; and
+- model or weight identifier, source, license, version, and checksum.
+
+Detection is observational. It must not modify drivers, install system runtimes, download weights, or convert an unavailable accelerator into an implicit dependency-resolution attempt. Logs and manifests must distinguish “not requested,” “not detected,” “unsupported,” and “probe failed.”
+
+## Deployment profiles
+
+### macOS Apple Silicon: M5 Pro, 64 GB
+
+This is the current development and executable verification profile.
+
+- Run the compatibility suite and representative-page smoke path on CPU first.
+- Probe Metal/MPS only for adapters that document an Apple backend and have a verified package/model combination.
+- Compare accelerated output with the CPU result for contract-level equivalence; do not accept speed as evidence of OCR or rendering quality.
+- Record unified-memory pressure and peak process memory for model-backed stages. Available system memory is not equivalent to dedicated model memory.
+
+A component that lacks a verified MPS path remains valid only if its CPU path works or the component reports itself unavailable and another configured adapter can satisfy the stage.
+
+### Linux x86_64: Ryzen CPU and AMD GPU with 12+ GB VRAM
+
+This is the deployment target and a later physical-hardware verification gate. The exact processor, GPU model, Linux distribution, kernel, AMD driver, ROCm version, and device support status are not yet known.
+
+- Verify the complete portable core on CPU with accelerator extras absent.
+- Establish the exact hardware and operating-system identifiers before selecting any ROCm packages.
+- Treat ROCm enablement as host provisioning outside the core Python environment. Use AMD's compatibility matrix for the identified distribution and GPU; the project does not prescribe an unverified driver/runtime or OCR-wheel installation command.
+- Enable an adapter's ROCm path only after its own dependency stack and model pass capability, memory, and representative-page checks on that host.
+- If no candidate supports the device, retain CPU execution or mark the optional adapter unavailable. Never substitute a CUDA build.
+
+The Linux profile is not considered verified merely because Linux unit tests pass in a generic CI runner. It requires the named CPU smoke path on the target architecture and, separately, an on-device probe for any claimed AMD acceleration.
+
+## Model-memory boundaries
+
+“12+ GB VRAM” is a planning estimate, not proof that a model fits. Weights, precision, activations, temporary workspaces, image dimensions, batch size, and runtime reservations all contribute to peak memory. Unified memory on Apple Silicon and dedicated VRAM on an AMD GPU are not directly interchangeable.
+
+For every model-backed adapter:
+
+1. record the exact weights and precision;
+2. begin with bounded page/crop sizes and concurrency;
+3. measure peak host and device memory on representative pages;
+4. fail clearly on unsupported or out-of-memory configurations; and
+5. use CPU fallback only when that behavior is configured and produces the same persisted data contract.
+
+Do not select a model solely from its published parameter count or a nominal VRAM figure.
+
+## Reproducibility requirements
+
+A result is reproducible only when its run manifest captures:
+
+- source and stage-artifact hashes;
+- the committed `uv.lock` state and Python version;
+- configuration and schema versions;
+- operating-system, architecture, and hardware identity;
+- package, OCR/runtime, model-weight, and font versions/checksums;
+- requested and actually selected execution backend;
+- capability-probe results, warnings, fallbacks, and unavailable adapters; and
+- deterministic settings or seeds where the selected library exposes them.
+
+Cross-platform results need contract equivalence rather than assumed byte identity: the same source regions, dispositions, page geometry, searchable text, and audit outcomes must be preserved. Any meaningful OCR, cleanup, or layout difference is benchmark evidence and must remain inspectable.
+
+## Verification matrix
+
+The same core contract tests and smoke scenarios must cover both profiles:
+
+1. CPU-only inspection and rendering with optional accelerator packages absent;
+2. immutable source bytes and stable manifests/artifact hashes;
+3. explicit unavailable-backend and configured CPU-fallback behavior;
+4. representative-page OCR through a backend actually verified for the profile;
+5. deterministic cleanup, searchable vector typesetting, assembly, and audit; and
+6. restart/resume without repeating completed work.
+
+Only the macOS M5 Pro profile can be executed in the current development environment. Linux x86_64 CPU behavior and any AMD/ROCm acceleration remain acceptance gates to run on the eventual target hardware. Until those runs are recorded, documentation and release notes must label Linux/ROCm support as unverified rather than inferred.
+
+## Evidence boundary
+
+- [YomiToku official README](https://github.com/kotaro-kinoshita/yomitoku) — documented operating systems, CUDA requirement for its GPU path, and CPU lite/ONNX options.
+- [AMD ROCm compatibility matrix](https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html) — device and operating-system compatibility must be checked for the exact deployment host.
+
+No cited source establishes that YomiToku, PaddleOCR, LaMa/IOPaint, or this project currently accelerates on the unknown target AMD GPU. That remains a hardware-gated benchmark question.

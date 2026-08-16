@@ -1,0 +1,586 @@
+"""Command-line entry points for local PDF inspection and rendering."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Annotated, Any
+
+import typer
+
+from .config import PipelineConfig
+from .manifest import DocumentManifest, RenderManifest, atomic_write_json
+from .ocr import PaddleOCRBackend, YomiTokuBackend, read_ocr_page, write_ocr_page
+from .pdf import (
+    PDFError,
+    PDFPreflight,
+    parse_page_selection,
+    preflight_pdf,
+    render_pdf_pages,
+)
+from .rendering import ProofAuditError, render_page_proof
+from .run import RunContext, SourceChangedError, create_run
+from .translation import (
+    DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_OPENROUTER_MODEL,
+    PINNED_MODEL_PRICING,
+    ModelPricePolicy,
+    TranslationArtifact,
+    apply_translation_revisions,
+    translate_ocr_page,
+)
+
+app = typer.Typer(
+    name="origami-pdf",
+    help="Inspect and render immutable source PDFs.",
+    no_args_is_help=True,
+    pretty_exceptions_enable=False,
+)
+
+SourceArgument = Annotated[
+    Path,
+    typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+]
+RunRootOption = Annotated[
+    Path, typer.Option("--run-root", help="Artifact root directory.")
+]
+JsonOption = Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")]
+
+
+def _prepare(
+    source: Path, config: PipelineConfig
+) -> tuple[RunContext, PDFPreflight, DocumentManifest]:
+    context = create_run(source, config.run_root)
+    preflight = preflight_pdf(context.source_copy)
+    manifest = DocumentManifest(
+        document_id=context.document_id,
+        source_label=context.source_path.name,
+        source_sha256=context.source_sha256,
+        page_count=preflight.page_count,
+        pages=preflight.pages,
+    )
+    atomic_write_json(context.run_dir / "manifest.json", manifest)
+    return context, preflight, manifest
+
+
+def _echo_json(payload: dict[str, Any]) -> None:
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def _command_error(error: Exception, parameter: str) -> typer.BadParameter:
+    return typer.BadParameter(str(error), param_hint=parameter)
+
+
+@app.command("inspect")
+def inspect_command(
+    source: SourceArgument,
+    run_root: RunRootOption = Path("runs"),
+    json_output: JsonOption = False,
+) -> None:
+    """Hash, snapshot, and inspect a source PDF without changing it."""
+
+    try:
+        config = PipelineConfig(run_root=run_root)
+        context, preflight, manifest = _prepare(source, config)
+    except (OSError, ValueError, PDFError, SourceChangedError, RuntimeError) as error:
+        raise _command_error(error, "SOURCE") from error
+
+    if json_output:
+        _echo_json(
+            {
+                "manifest": manifest.model_dump(mode="json"),
+                "profiles": [
+                    profile.model_dump(mode="json") for profile in preflight.profiles
+                ],
+                "run_directory": str(context.run_dir),
+            }
+        )
+        return
+
+    typer.echo(f"Document: {context.document_id}")
+    typer.echo(f"Pages: {preflight.page_count}")
+    typer.echo(f"Run: {context.run_dir}")
+    for page, profile in zip(preflight.pages, preflight.profiles, strict=True):
+        typer.echo(
+            f"  Page {page.page_index + 1}: {page.width_pt:g} x {page.height_pt:g} pt, "
+            f"rotation {page.rotation}, {profile.content_type}, "
+            f"text {profile.text_character_count} chars, images {profile.image_count}"
+        )
+
+
+@app.command("render")
+def render_command(
+    source: SourceArgument,
+    run_root: RunRootOption = Path("runs"),
+    pages: Annotated[
+        str | None,
+        typer.Option("--pages", help="1-based pages, for example: 1,3-5."),
+    ] = None,
+    dpi: Annotated[int, typer.Option("--dpi", min=1, help="Raster resolution.")] = 300,
+    json_output: JsonOption = False,
+) -> None:
+    """Create deterministic canonical page images for selected pages."""
+
+    try:
+        config = PipelineConfig(run_root=run_root, dpi=dpi)
+        context, preflight, _ = _prepare(source, config)
+        selected = parse_page_selection(pages, preflight.page_count)
+        artifacts = render_pdf_pages(
+            context.source_copy,
+            context.run_dir,
+            selected,
+            config.dpi,
+        )
+        render_manifest = RenderManifest(
+            document_id=context.document_id,
+            source_sha256=context.source_sha256,
+            dpi=config.dpi,
+            pages=artifacts,
+        )
+        render_manifest_path = context.run_dir / f"render-{config.dpi}dpi.json"
+        atomic_write_json(render_manifest_path, render_manifest)
+    except (OSError, ValueError, PDFError, SourceChangedError, RuntimeError) as error:
+        parameter = (
+            "--pages"
+            if isinstance(error, ValueError) and pages is not None
+            else "SOURCE"
+        )
+        raise _command_error(error, parameter) from error
+
+    if json_output:
+        _echo_json(
+            {
+                "render_manifest": render_manifest.model_dump(mode="json"),
+                "render_manifest_path": str(render_manifest_path),
+                "run_directory": str(context.run_dir),
+            }
+        )
+        return
+
+    typer.echo(f"Document: {context.document_id}")
+    typer.echo(f"Rendered {len(artifacts)} page(s) at {config.dpi} DPI")
+    for artifact in artifacts:
+        typer.echo(
+            f"  Page {artifact.page_index + 1}: {artifact.width_px} x "
+            f"{artifact.height_px} px -> {artifact.source_image}"
+        )
+    typer.echo(f"Run: {context.run_dir}")
+
+
+@app.command("ocr")
+def ocr_command(
+    source: SourceArgument,
+    run_root: RunRootOption = Path("runs"),
+    pages: Annotated[
+        str | None,
+        typer.Option("--pages", help="1-based pages, for example: 1,3-5."),
+    ] = None,
+    dpi: Annotated[int, typer.Option("--dpi", min=1)] = 300,
+    backend: Annotated[str, typer.Option("--backend")] = "yomitoku",
+    device: Annotated[str, typer.Option("--device")] = "cpu",
+    lite: Annotated[
+        bool,
+        typer.Option("--lite/--full", help="Use YomiToku's CPU-oriented lite models."),
+    ] = True,
+) -> None:
+    """Render selected pages and run a normalized local OCR backend."""
+
+    try:
+        config = PipelineConfig(run_root=run_root, dpi=dpi)
+        context, preflight, _ = _prepare(source, config)
+        selected = parse_page_selection(pages, preflight.page_count)
+        artifacts = render_pdf_pages(
+            context.source_copy,
+            context.run_dir,
+            selected,
+            config.dpi,
+        )
+        if backend == "yomitoku":
+            configs = (
+                {
+                    "ocr": {
+                        "text_recognizer": {
+                            "model_name": "parseq-tiny-dynw-v4",
+                            "dynamic_width": True,
+                            "batch_bucketing": True,
+                            "device": device,
+                        },
+                        "text_detector": {
+                            "device": device,
+                            "infer_onnx": device == "cpu",
+                        },
+                    }
+                }
+                if lite
+                else None
+            )
+            ocr_backend = YomiTokuBackend(device=device, configs=configs)
+        elif backend == "paddle":
+            if not lite:
+                raise ValueError("--full applies only to the YomiToku backend")
+            ocr_backend = PaddleOCRBackend(device=device)
+        else:
+            raise ValueError("backend must be 'yomitoku' or 'paddle'")
+
+        started = time.perf_counter()
+        outputs: list[dict[str, object]] = []
+        for artifact in artifacts:
+            image_path = context.run_dir / artifact.source_image
+            page = ocr_backend.recognize(
+                image_path,
+                artifact.page_index,
+                document_id=context.document_id,
+            )
+            if page.source_image_sha256 != artifact.sha256:
+                raise ValueError(
+                    "OCR source image SHA-256 does not match the rendered page artifact"
+                )
+            output_path = (
+                context.run_dir
+                / "pages"
+                / f"p{artifact.page_index + 1:04d}"
+                / "ocr"
+                / f"{backend}.json"
+            )
+            write_ocr_page(output_path, page)
+            outputs.append(
+                {
+                    "page": artifact.page_index + 1,
+                    "regions": len(page.regions),
+                    "output": str(output_path),
+                }
+            )
+        _echo_json(
+            {
+                "backend": ocr_backend.metadata.model_dump(mode="json"),
+                "elapsed_seconds": time.perf_counter() - started,
+                "pages": outputs,
+            }
+        )
+    except (OSError, ValueError, PDFError, SourceChangedError, RuntimeError) as error:
+        raise _command_error(error, "--backend") from error
+
+
+def _output_is_inside_document_run(
+    input_json: Path,
+    document_id: str,
+    output: Path,
+) -> bool:
+    resolved_input = Path(input_json).expanduser().resolve(strict=True)
+    run_ancestor = next(
+        (parent for parent in resolved_input.parents if parent.name == document_id),
+        None,
+    )
+    if run_ancestor is None:
+        return False
+    resolved_output = Path(output).expanduser().resolve(strict=False)
+    return resolved_output.is_relative_to(run_ancestor)
+
+
+def _translation_output_is_inside_run(ocr_json: Path, output: Path) -> bool:
+    page = read_ocr_page(ocr_json)
+    return _output_is_inside_document_run(ocr_json, page.document_id, output)
+
+
+@app.command("translate-page")
+def translate_page_command(
+    ocr_json: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    output: Annotated[Path, typer.Option("--output")],
+    model: Annotated[
+        str,
+        typer.Option(
+            "--model",
+            help="Explicit OpenRouter text model; default is the pinned budget route.",
+        ),
+    ] = DEFAULT_OPENROUTER_MODEL,
+    zdr: Annotated[
+        bool,
+        typer.Option(
+            "--zdr/--no-zdr",
+            help="Require ZDR by default; --no-zdr explicitly allows retained routing.",
+        ),
+    ] = True,
+    max_output_tokens: Annotated[
+        int,
+        typer.Option(
+            "--max-output-tokens",
+            help="Maximum completion tokens included in the pre-request budget.",
+        ),
+    ] = DEFAULT_MAX_OUTPUT_TOKENS,
+    max_estimated_request_dollars: Annotated[
+        float,
+        typer.Option(
+            "--max-estimated-request-dollars",
+            help="Reject requests whose conservative estimate exceeds this ceiling.",
+        ),
+    ] = DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
+    allow_unpriced_model: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unpriced-model",
+            help="Acknowledge a model without pinned pricing; explicit prices are also required.",
+        ),
+    ] = False,
+    input_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--input-price-per-million-tokens",
+            help="Input price for an explicitly allowed unpriced model.",
+        ),
+    ] = None,
+    output_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--output-price-per-million-tokens",
+            help="Output price for an explicitly allowed unpriced model.",
+        ),
+    ] = None,
+    allow_external_output: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-output",
+            help="Acknowledge writing outside the OCR artifact's content-addressed run.",
+        ),
+    ] = False,
+) -> None:
+    """Translate normalized OCR as text only; no page image is uploaded."""
+
+    try:
+        if not allow_external_output and not _translation_output_is_inside_run(
+            ocr_json, output
+        ):
+            raise ValueError(
+                "--output must be inside the OCR artifact's content-addressed run; "
+                "pass --allow-external-output to acknowledge an external destination"
+            )
+        supplied_prices = (
+            input_price_per_million_tokens,
+            output_price_per_million_tokens,
+        )
+        if (supplied_prices[0] is None) != (supplied_prices[1] is None):
+            raise ValueError(
+                "both --input-price-per-million-tokens and "
+                "--output-price-per-million-tokens are required together"
+            )
+        model_has_pinned_price = model.strip().lower() in PINNED_MODEL_PRICING
+        if not model_has_pinned_price and not allow_unpriced_model:
+            raise ValueError(
+                "model has no pinned price metadata; pass --allow-unpriced-model "
+                "and supply both token prices"
+            )
+        if not model_has_pinned_price and supplied_prices[0] is None:
+            raise ValueError(
+                "an explicitly allowed unpriced model requires both token prices"
+            )
+        if model_has_pinned_price and supplied_prices[0] is not None:
+            raise ValueError("custom prices cannot override pinned model pricing")
+        price_policy = (
+            None
+            if supplied_prices[0] is None or supplied_prices[1] is None
+            else ModelPricePolicy(
+                input_usd_per_million_tokens=supplied_prices[0],
+                output_usd_per_million_tokens=supplied_prices[1],
+            )
+        )
+        artifact, cache_hit = translate_ocr_page(
+            ocr_json,
+            output_path=output,
+            model=model,
+            zdr=zdr,
+            max_output_tokens=max_output_tokens,
+            max_estimated_request_dollars=max_estimated_request_dollars,
+            allow_unpriced_model=allow_unpriced_model,
+            price_policy=price_policy,
+        )
+        _echo_json(
+            {
+                "model": artifact.model,
+                "zdr": artifact.zdr,
+                "regions": len(artifact.result.results),
+                "cache_hit": cache_hit,
+                "cost": artifact.result.cost,
+                "output": str(output),
+            }
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "OCR_JSON") from error
+
+
+@app.command("apply-revisions")
+def apply_revisions_command(
+    translation_json: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    revision_json: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    output: Annotated[Path, typer.Option("--output")],
+    allow_external_output: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-output",
+            help="Acknowledge writing outside the translation artifact's run.",
+        ),
+    ] = False,
+) -> None:
+    """Apply an explicit review artifact without modifying either input."""
+
+    try:
+        translation = TranslationArtifact.model_validate_json(
+            translation_json.read_text(encoding="utf-8")
+        )
+        if not allow_external_output and not _output_is_inside_document_run(
+            translation_json,
+            translation.document_id,
+            output,
+        ):
+            raise ValueError(
+                "--output must be inside the translation artifact's "
+                "content-addressed run; pass --allow-external-output to "
+                "acknowledge an external destination"
+            )
+        reviewed = apply_translation_revisions(
+            translation_json,
+            revision_json,
+            output,
+        )
+        _echo_json(
+            {
+                "regions": len(reviewed.result.results),
+                "reviewed": sum(
+                    result.review is not None for result in reviewed.result.results
+                ),
+                "output": str(output),
+            }
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "REVISION_JSON") from error
+
+
+@app.command("render-page-proof")
+def render_page_proof_command(
+    source_pdf: SourceArgument,
+    source_image: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    ocr_json: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    translation_json: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            help="Proof PDF path; defaults inside the content-addressed run bundle.",
+        ),
+    ] = None,
+    run_root: RunRootOption = Path("runs"),
+    post_clean_ocr_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--post-clean-ocr",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            help="Normalized OCR JSON produced from a raster of the final proof PDF.",
+        ),
+    ] = None,
+    allow_external_output: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-output",
+            help="Acknowledge that --output is outside the generated proof bundle.",
+        ),
+    ] = False,
+) -> None:
+    """Build a cleaned, vector-typeset, structurally audited one-page proof."""
+
+    try:
+        context = create_run(source_pdf, run_root)
+        page_index = read_ocr_page(ocr_json).page_index
+        bundle = context.run_dir / "proofs" / f"page-{page_index + 1:04d}"
+        destination = output or bundle / "proof.pdf"
+        destination_resolved = destination.expanduser().resolve()
+        bundle_resolved = bundle.expanduser().resolve()
+        if not bundle_resolved.is_relative_to(context.run_dir.resolve()):
+            raise RuntimeError(
+                "generated proof bundle resolves outside its content-addressed run"
+            )
+        if (
+            not destination_resolved.is_relative_to(bundle_resolved)
+            and not allow_external_output
+        ):
+            raise ValueError(
+                "external proof output requires --allow-external-output; "
+                f"default bundle is {bundle}"
+            )
+        artifact_path = bundle / "audit.json"
+        artifact = render_page_proof(
+            context.source_copy,
+            source_image,
+            ocr_json,
+            translation_json,
+            destination,
+            artifact_json=artifact_path,
+            bundle_dir=bundle,
+            post_clean_ocr_json=post_clean_ocr_json,
+        )
+    except ProofAuditError as error:
+        _echo_json(
+            {
+                "audit_status": error.artifact.audit.status,
+                "checks": [
+                    {
+                        "name": check.name,
+                        "status": check.status,
+                        "blocking": check.blocking,
+                        "message": check.message,
+                    }
+                    for check in error.artifact.audit.checks
+                ],
+                "output": error.artifact.output_pdf,
+                "output_sha256": error.artifact.output_pdf_sha256,
+                "artifact": str(error.artifact_path),
+            }
+        )
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "TRANSLATION_JSON") from error
+
+    _echo_json(
+        {
+            "page": artifact.page_index + 1,
+            "placements": len(artifact.placements),
+            "audit_status": artifact.audit.status,
+            "checks": [
+                {
+                    "name": check.name,
+                    "status": check.status,
+                    "blocking": check.blocking,
+                    "message": check.message,
+                }
+                for check in artifact.audit.checks
+            ],
+            "output": artifact.output_pdf,
+            "output_sha256": artifact.output_pdf_sha256,
+            "artifact": str(artifact_path),
+            "bundle": str(bundle),
+        }
+    )
+
+
+if __name__ == "__main__":
+    app()

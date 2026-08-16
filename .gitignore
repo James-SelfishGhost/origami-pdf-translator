@@ -1,0 +1,36 @@
+# Operating-system metadata
+.DS_Store
+
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Secrets and local configuration
+.env
+.env.*
+
+# Generated and private pipeline artifacts
+runs/
+scans/
+test_documents/
+output/
+outputs/
+*.generated.pdf
+*.translated.pdf
+*.cleaned.png
+*.preview.png
+*.source.pdf
+*.residue-ocr.json
+translation.*.json
+revision.*.json
+*.proof.pdf
+*.reviewed.pdf

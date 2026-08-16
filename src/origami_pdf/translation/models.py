@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import re
+from typing import Annotated, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+NonEmptyString = Annotated[str, Field(min_length=1)]
+RegionId = Annotated[str, Field(min_length=1, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")]
+_BASE64_PAYLOAD_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+
+class GlossaryEntry(StrictModel):
+    source_term: NonEmptyString
+    normalized_variants: list[NonEmptyString] = Field(default_factory=list)
+    english: NonEmptyString
+    part_of_speech: NonEmptyString | None = None
+    source_region_id: RegionId | None = None
+    source_page_index: Annotated[int, Field(ge=0)] | None = None
+    status: Literal["candidate", "accepted", "rejected"]
+    notes: str | None = None
+
+    @field_validator("normalized_variants")
+    @classmethod
+    def variants_are_unique(cls, variants: list[str]) -> list[str]:
+        if len(variants) != len(set(variants)):
+            raise ValueError("normalized glossary variants must be unique")
+        return variants
+
+
+class TranslationContext(StrictModel):
+    page_index: Annotated[int, Field(ge=0)]
+    step_number: NonEmptyString | None = None
+    page_title: NonEmptyString | None = None
+    preceding_text: list[NonEmptyString] = Field(default_factory=list)
+    following_text: list[NonEmptyString] = Field(default_factory=list)
+    notes: str | None = None
+
+
+class TranslationItem(StrictModel):
+    region_id: RegionId
+    source_text: NonEmptyString
+    preserve_tokens: list[NonEmptyString] = Field(default_factory=list)
+    reading_order: Annotated[int, Field(ge=0)] | None = None
+    ocr_confidence: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
+
+    @field_validator("preserve_tokens")
+    @classmethod
+    def preserve_tokens_are_unique(cls, tokens: list[str]) -> list[str]:
+        if len(tokens) != len(set(tokens)):
+            raise ValueError("preserve tokens must be unique")
+        return tokens
+
+
+class TranslationRequest(StrictModel):
+    items: Annotated[list[TranslationItem], Field(min_length=1)]
+    context: TranslationContext
+    glossary: list[GlossaryEntry] = Field(default_factory=list)
+    image_data_urls: list[NonEmptyString] = Field(default_factory=list, repr=False)
+
+    @field_validator("image_data_urls")
+    @classmethod
+    def images_are_local_data_urls(cls, urls: list[str]) -> list[str]:
+        for url in urls:
+            header, separator, encoded = url.partition(",")
+            if separator != "," or header not in {
+                "data:image/gif;base64",
+                "data:image/jpeg;base64",
+                "data:image/png;base64",
+                "data:image/webp;base64",
+            }:
+                raise ValueError(
+                    "images must be base64 data URLs for GIF, JPEG, PNG, or WebP"
+                )
+            if (
+                not encoded
+                or len(encoded) % 4 != 0
+                or _BASE64_PAYLOAD_RE.fullmatch(encoded) is None
+            ):
+                raise ValueError("image data URL contains invalid base64")
+        return urls
+
+    @model_validator(mode="after")
+    def region_ids_are_unique(self) -> TranslationRequest:
+        region_ids = [item.region_id for item in self.items]
+        if len(region_ids) != len(set(region_ids)):
+            raise ValueError("translation request region IDs must be unique")
+        return self
+
+
+class TranslationAmbiguity(StrictModel):
+    description: NonEmptyString
+    options: list[NonEmptyString] = Field(default_factory=list)
+    blocking: bool
+
+
+class TranslatorProvenance(StrictModel):
+    requested_model: NonEmptyString
+    resolved_model: NonEmptyString
+    provider: NonEmptyString | None
+    prompt_version: NonEmptyString
+
+
+class ReviewerFinding(StrictModel):
+    region_id: RegionId
+    severity: Literal["info", "warning", "error", "critical"]
+    category: NonEmptyString
+    message: NonEmptyString
+    suggested_english: NonEmptyString | None = None
+    requires_human_review: bool
+
+
+class TranslationReview(StrictModel):
+    status: Literal["accepted", "revised", "needs_review"]
+    model: NonEmptyString
+    provider: NonEmptyString | None = None
+    findings: list[ReviewerFinding] = Field(default_factory=list)
+
+
+class TranslationResult(StrictModel):
+    region_id: RegionId
+    source_text: NonEmptyString
+    english: NonEmptyString
+    glossary_terms: list[NonEmptyString]
+    preserve_tokens: list[NonEmptyString]
+    confidence: Literal["high", "medium", "low"]
+    ambiguities: list[TranslationAmbiguity]
+    needs_review: bool
+    review_reason: NonEmptyString | None
+    translator: TranslatorProvenance
+    review: TranslationReview | None = None
+
+    @model_validator(mode="after")
+    def review_state_is_consistent(self) -> TranslationResult:
+        if self.needs_review and self.review_reason is None:
+            raise ValueError("review_reason is required when needs_review is true")
+        if not self.needs_review and self.review_reason is not None:
+            raise ValueError("review_reason must be null when needs_review is false")
+        if self.ambiguities and not self.needs_review:
+            raise ValueError("results with ambiguities must require review")
+        if self.confidence == "low" and not self.needs_review:
+            raise ValueError("low-confidence results must require review")
+        if len(self.glossary_terms) != len(set(self.glossary_terms)):
+            raise ValueError("glossary terms must be unique")
+        if len(self.preserve_tokens) != len(set(self.preserve_tokens)):
+            raise ValueError("preserve tokens must be unique")
+        return self
+
+
+class UsageMetadata(StrictModel):
+    prompt_tokens: Annotated[int, Field(ge=0)] | None = None
+    completion_tokens: Annotated[int, Field(ge=0)] | None = None
+    total_tokens: Annotated[int, Field(ge=0)] | None = None
+    cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+
+
+class TranslationBatchResult(StrictModel):
+    requested_region_ids: Annotated[list[RegionId], Field(min_length=1)]
+    results: Annotated[list[TranslationResult], Field(min_length=1)]
+    response_id: str | None = None
+    created: int | None = None
+    provenance: TranslatorProvenance
+    usage: UsageMetadata | None = None
+    cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+
+    @model_validator(mode="after")
+    def results_match_request_one_to_one(self) -> TranslationBatchResult:
+        requested = self.requested_region_ids
+        returned = [result.region_id for result in self.results]
+        if len(requested) != len(set(requested)):
+            raise ValueError("requested region IDs must be unique")
+        if len(returned) != len(set(returned)):
+            raise ValueError("translation result region IDs must be unique")
+        missing = sorted(set(requested) - set(returned))
+        extra = sorted(set(returned) - set(requested))
+        if missing or extra:
+            details: list[str] = []
+            if missing:
+                details.append(f"missing={missing}")
+            if extra:
+                details.append(f"extra={extra}")
+            raise ValueError(
+                "translation results do not match request: " + ", ".join(details)
+            )
+        for result in self.results:
+            if result.translator != self.provenance:
+                raise ValueError(
+                    f"translator provenance mismatch for region {result.region_id}"
+                )
+        return self
+
+
+class ReviewerBatchResult(StrictModel):
+    requested_region_ids: Annotated[list[RegionId], Field(min_length=1)]
+    status: Literal["accepted", "revised", "needs_review"]
+    model: NonEmptyString
+    provider: NonEmptyString | None = None
+    findings: list[ReviewerFinding]
+
+    @model_validator(mode="after")
+    def findings_reference_requested_regions(self) -> ReviewerBatchResult:
+        if len(self.requested_region_ids) != len(set(self.requested_region_ids)):
+            raise ValueError("requested region IDs must be unique")
+        unknown = sorted(
+            {finding.region_id for finding in self.findings}
+            - set(self.requested_region_ids)
+        )
+        if unknown:
+            raise ValueError(f"review findings contain unknown region IDs: {unknown}")
+        return self

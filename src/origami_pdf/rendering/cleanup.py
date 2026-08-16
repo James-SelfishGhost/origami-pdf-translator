@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import os
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+from .models import SourcePolygon, coerce_source_polygon
+
+
+class CleanupError(ValueError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupConfig:
+    feather_margin_px: int = 3
+    sample_margin_px: int = 12
+
+    def __post_init__(self) -> None:
+        if self.feather_margin_px < 0:
+            raise ValueError("feather_margin_px must be non-negative")
+        if self.sample_margin_px < 1:
+            raise ValueError("sample_margin_px must be at least 1")
+
+
+def clean_page(
+    source: str | Path,
+    regions: Iterable[SourcePolygon | Any],
+    output: str | Path,
+    *,
+    config: CleanupConfig | None = None,
+) -> Path:
+    """Replace approved polygons with deterministic colors sampled from nearby pixels.
+
+    Feathering is constrained to the inside of each hard polygon. Consequently every
+    decoded pixel outside the union of the approved polygon masks is copied unchanged.
+    PNG is required so the cleanup stage cannot silently invalidate that guarantee.
+    """
+
+    source_path = Path(source)
+    output_path = Path(output)
+    if source_path.resolve() == output_path.resolve():
+        raise CleanupError("cleanup output must not overwrite the source image")
+    if output_path.suffix.lower() != ".png":
+        raise CleanupError("cleanup output must be PNG to preserve untouched pixels")
+    cleanup_config = config or CleanupConfig()
+    normalized_regions = [coerce_source_polygon(region) for region in regions]
+    _validate_region_ids(normalized_regions)
+
+    try:
+        with Image.open(source_path) as opened:
+            opened.load()
+            if opened.mode not in {"L", "RGB", "RGBA"}:
+                raise CleanupError(
+                    f"unsupported source image mode {opened.mode!r}; expected L, RGB, or RGBA"
+                )
+            image = opened.copy()
+    except CleanupError:
+        raise
+    except Exception as error:
+        raise CleanupError(
+            f"cannot read source image {source_path}: {error}"
+        ) from error
+
+    masks = [_polygon_mask(image.size, region) for region in normalized_regions]
+    _reject_overlapping_masks(masks, normalized_regions)
+    approved_union = Image.new("L", image.size, 0)
+    for mask in masks:
+        approved_union = ImageChops.lighter(approved_union, mask)
+
+    result = image.copy()
+    source_pixels = np.asarray(image)
+    for region, hard_mask in zip(normalized_regions, masks, strict=True):
+        sampled_color = _sample_background(
+            source_pixels,
+            hard_mask,
+            approved_union,
+            cleanup_config.sample_margin_px,
+            region.region_id,
+        )
+        fill = Image.new(image.mode, image.size, sampled_color)
+        blend_mask = _inside_feathered_mask(hard_mask, cleanup_config.feather_margin_px)
+        result = Image.composite(fill, result, blend_mask)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _save_png_atomic(result, output_path)
+    return output_path
+
+
+def _polygon_mask(size: tuple[int, int], region: SourcePolygon) -> Image.Image:
+    width, height = size
+    coordinates = [
+        (round(point.x * (width - 1)), round(point.y * (height - 1)))
+        for point in region.polygon.points
+    ]
+    mask = Image.new("L", size, 0)
+    ImageDraw.Draw(mask).polygon(coordinates, fill=255)
+    bounds = mask.getbbox()
+    if bounds is None or bounds[2] - bounds[0] < 2 or bounds[3] - bounds[1] < 2:
+        raise CleanupError(
+            f"region {region.region_id!r} collapses below two pixels at this resolution"
+        )
+    return mask
+
+
+def _reject_overlapping_masks(
+    masks: list[Image.Image], regions: list[SourcePolygon]
+) -> None:
+    for first_index, first in enumerate(masks):
+        for second_index in range(first_index + 1, len(masks)):
+            overlap = ImageChops.multiply(first, masks[second_index])
+            if overlap.getbbox() is not None:
+                raise CleanupError(
+                    "cleanup regions overlap: "
+                    f"{regions[first_index].region_id!r} and "
+                    f"{regions[second_index].region_id!r}"
+                )
+
+
+def _sample_background(
+    source_pixels: np.ndarray,
+    hard_mask: Image.Image,
+    approved_union: Image.Image,
+    sample_margin_px: int,
+    region_id: str,
+) -> int | tuple[int, ...]:
+    filter_size = sample_margin_px * 2 + 1
+    expanded = hard_mask.filter(ImageFilter.MaxFilter(filter_size))
+    sampling_mask = ImageChops.subtract(expanded, approved_union)
+    selected = np.asarray(sampling_mask, dtype=np.uint8) > 0
+    samples = source_pixels[selected]
+    if samples.size == 0:
+        raise CleanupError(
+            f"region {region_id!r} has no unmasked neighboring pixels to sample"
+        )
+    median = np.median(samples, axis=0)
+    if np.ndim(median) == 0:
+        return round(float(median))
+    return tuple(round(float(channel)) for channel in median)
+
+
+def _inside_feathered_mask(hard_mask: Image.Image, margin_px: int) -> Image.Image:
+    if margin_px == 0:
+        return hard_mask
+    blurred = hard_mask.filter(ImageFilter.GaussianBlur(radius=margin_px))
+    return ImageChops.multiply(blurred, hard_mask)
+
+
+def _save_png_atomic(image: Image.Image, output_path: Path) -> None:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            dir=output_path.parent,
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+        image.save(temporary_path, format="PNG")
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _validate_region_ids(regions: list[SourcePolygon]) -> None:
+    seen: set[tuple[int, str]] = set()
+    for region in regions:
+        key = (region.page_index, region.region_id)
+        if key in seen:
+            raise CleanupError(
+                f"duplicate cleanup region {region.region_id!r} on page {region.page_index}"
+            )
+        seen.add(key)

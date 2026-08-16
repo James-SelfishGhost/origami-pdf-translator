@@ -1,0 +1,205 @@
+# Research: Japanese Scan-to-English PDF Translation
+
+**Research date:** 2026-08-15
+
+**Scope:** Japanese scanned origami books, English output, page fidelity, local Python implementation, optional OpenRouter models
+
+## Executive conclusion
+
+No reviewed project directly satisfies all requirements for the local sample.
+
+The most reliable route is a staged image-document pipeline:
+
+1. preserve or render each page at source quality;
+2. benchmark Japanese-specialized OCR against a broad document OCR engine;
+3. translate ordered regions with origami terminology and page context;
+4. independently review fidelity;
+5. remove only source glyphs, not whole diagram areas;
+6. typeset searchable English in constrained regions; and
+7. re-OCR and visually compare the finished pages.
+
+Start with a CLI and persisted page artifacts. A local review UI is valuable later, but it cannot compensate for weak OCR, destructive masks, or untraceable translation.
+
+## Local sample findings
+
+File: `test_documents/Real Origami_ Art Paper - Fukui Hisao.pdf`
+
+Observed facts:
+
+- 114 pages.
+- 21,969,431 bytes (about 21 MB).
+- Metadata contains only an empty producer value.
+- The repository reader reports incomplete text extraction on all 114 pages.
+- Page 1 has one raster image and zero extractable characters.
+- Visual inspection covered the cover and representative early, middle, and late instruction pages.
+
+Representative content includes:
+
+- a cover made from photographs and Japanese title text;
+- fold-notation reference pages with many small labels;
+- model introductions with white text on colored bands and paragraph prose;
+- dense numbered diagrams with nearby Japanese action labels;
+- photographs embedded among vector-like line drawings;
+- pre-existing Latin letters, measurements, page numbers, arrows, dotted crease lines, and symbols.
+
+The sample is not a born-digital text PDF. A translator that only replaces PDF text objects will have nothing useful to replace.
+
+### Consequences
+
+- OCR recall for tiny annotations matters as much as paragraph accuracy.
+- Region coordinates and reading order are essential. Plain extracted text is insufficient.
+- Text removal must distinguish glyphs from arrows and fold lines.
+- English labels often need concise domain terminology to fit without covering diagrams.
+- The early fold-reference pages are valuable glossary material and should be processed before model chapters.
+- Final QA must examine the rendered page, not only the translation JSON.
+
+## Candidate tools
+
+| Tool | What it provides | Fit for this project | Important limits / license | Decision |
+|---|---|---|---|---|
+| **YomiToku** | Japanese-specific OCR, layout analysis, reading-order estimation, tables, JSON/Markdown/searchable-PDF output; supports vertical text and 7,000+ Japanese characters | Strong primary OCR candidate for printed Japanese instructional pages; lightweight CPU mode is relevant on Apple Silicon | Software/models are governed by CC BY-NC-SA plus a restrictive commercial-use guideline. Suitable here only while the project remains personal and non-commercial | Benchmark as primary OCR candidate |
+| **PaddleOCR / PP-StructureV3** | Apache-2.0 OCR and document layout stack; Japanese support; fine-grained coordinates; broad PDF/image parsing | Strong secondary OCR/layout candidate and commercially permissive fallback | Larger and more complex stack. General document benchmarks do not establish accuracy on this specific book | Benchmark against YomiToku |
+| **PP-DocTranslation** | PP-StructureV3 parsing plus LLM translation; glossary/few-shot hooks; accepts OpenAI-compatible model services | Useful baseline for OCR, reading order, and terminology-aware translation; OpenRouter may fit through its configurable OpenAI-compatible base URL | Documented translation result is structured Markdown, with optional DOCX export—not a repaired page-faithful English scan. It does not solve glyph removal or diagram-safe typesetting | Evaluate as a baseline/component, not final renderer |
+| **manga-ocr** | Apache-2.0 Japanese recognizer robust to vertical/horizontal text, furigana, image backgrounds, fonts, and low-quality scans | Useful fallback recognizer for difficult cropped labels | It is a recognizer, not a detector/layout engine, and its own documentation warns it may hallucinate text on blank images | Optional crop-level fallback only |
+| **OCRmyPDF / Tesseract** | Mature scanned-PDF handling, repair, deskew, and searchable OCR layer | Good ingest/preflight baseline and possible output packaging aid | Tesseract may misorder complex layouts and does not infer paragraphs/headings; it does not translate or remove source text | Keep as a diagnostic/baseline, not core OCR |
+| **PDFMathTranslate / BabelDOC** | Layout-preserving PDF translation, many model backends, CLI/UI, document intermediate representation | Useful architectural reference for separation of parsing, translation, and rendering | Scientific-document focus; the project paper identifies weak scanned-PDF OCR, while BabelDOC’s OCR workaround is described as suitable only for black text on white backgrounds. Both codebases are AGPL-3.0 | Do not fork as the initial foundation |
+| **manga-image-translator** | End-to-end image text detection, OCR, translation, LaMa-style inpainting, rendering, glossary, CLI/web modes | Closest open-source reference for the complete image replacement flow | Manga-specific detectors/renderers and a large configuration surface; GPL-3.0. Dense instructional pages differ from speech balloons | Study algorithms and behavior; do not copy code casually |
+| **IOPaint** | Apache-2.0 batch image inpainting with LaMa and Apple Silicon support | Practical optional backend where flat/texture reconstruction cannot erase glyphs cleanly | Model weights may have separate licenses; generative inpainting can damage fold lines and must be masked/audited tightly | Optional escalation backend |
+
+## Existing project analysis
+
+### PDFMathTranslate and BabelDOC
+
+PDFMathTranslate is a strong solution for scientific PDFs with native text. Its architecture—layout parsing, translation middleware, caching, and re-rendering—is relevant. Its paper also states that the then-current version could not handle scanned PDFs without adequate OCR. The paper’s comparison notes OCR in a community fork, and current repositories continue to evolve, so this is not a claim that all later versions lack OCR.
+
+BabelDOC now detects heavily scanned files and has an OCR workaround. Its own option description limits that workaround to black text on white backgrounds and covers original text with white rectangles. The sample has colored title bands, small text next to diagrams, and mixed photographic/line-art regions, so a rectangle-based workaround cannot be the main strategy.
+
+### PaddleOCR PP-DocTranslation
+
+PP-DocTranslation is the most relevant newly available baseline. It:
+
+- uses PP-StructureV3 for page parsing;
+- includes Japanese/vertical-document layout models;
+- returns page structure, coordinates, OCR, Markdown, and images;
+- accepts custom translation instructions, output rules, and glossary examples; and
+- supports a configurable OpenAI-compatible LLM service.
+
+However, the documented translated artifact is Markdown; the visual parse endpoint can export DOCX. Neither output replaces source Japanese within the scanned page while preserving the original diagram composition. It may substantially reduce the amount of parsing and translation code needed, but it does not remove the custom cleanup/typesetting requirement.
+
+### Japanese OCR choice
+
+YomiToku is purpose-trained for Japanese documents and exposes document layout plus OCR. This is a better task match than manga-only recognition or generic Tesseract. PaddleOCR is still essential as a comparison because:
+
+- it is Apache-2.0;
+- current models explicitly support Japanese and vertical text;
+- PP-StructureV3 exposes detailed coordinates; and
+- the best result may be an ensemble or per-region fallback.
+
+Do not select by project popularity or published aggregate benchmark. Score the representative pages in `docs/ROADMAP.md` for character error, missed regions, reading order, and box quality.
+
+## OpenRouter findings
+
+OpenRouter’s current documentation supports the project’s needed model operations:
+
+- Python SDK and direct `/api/v1/chat/completions` access;
+- local image input as base64 data URLs for vision-capable models;
+- multiple images in one request, subject to model/provider limits;
+- strict JSON-schema response formats on compatible endpoints;
+- programmatic model discovery instead of hard-coded “best model” assumptions;
+- per-request Zero Data Retention routing with `provider.zdr: true`; and
+- a text-only asynchronous Batch API with a 24-hour window and typically 50% token pricing.
+
+Recommended routing:
+
+- use text-only batches for high-confidence OCR regions after a model has been benchmarked;
+- use synchronous multimodal calls for low-confidence OCR, ambiguous labels, or diagram-dependent instructions;
+- require structured-output-capable endpoints and validate again locally;
+- pin an explicit model slug and record the resolved provider for reproducibility;
+- select the production model from project evaluations, not a dated recommendation in documentation; and
+- enable ZDR and avoid unrelated plugins/tools for copyrighted/private scans.
+
+The Batch API currently rejects images and files, so page-aware vision review cannot be moved into that cheaper path unchanged.
+
+## Translation quality strategy
+
+A single Japanese-to-English call per text box will produce fluent but inconsistent instructions. The translation unit should be an ordered page or logical step group.
+
+Each request should include:
+
+- stable region IDs and source OCR;
+- OCR alternatives/confidence;
+- preceding/following instructions;
+- the current origami glossary;
+- page title/model name;
+- a page image or selected crops when visual context matters;
+- explicit rules to preserve numbers, measurements, labels, and fold direction; and
+- a strict response schema with uncertainty and review fields.
+
+A second pass should verify semantic fidelity, not rewrite for style. It should specifically compare:
+
+- fold direction and fold type;
+- reference point or edge;
+- layer count;
+- repeat/symmetry instructions;
+- ordering words such as “then,” “open,” “return,” and “turn over”; and
+- the translation’s fit with the diagram.
+
+Model agreement is not proof. Disagreement, low OCR confidence, glossary conflict, and diagram/text mismatch must enter a human review queue.
+
+## Rendering findings
+
+The source page must remain the visual ground truth. The safest output strategy is:
+
+1. extract the full-page image losslessly when possible;
+2. otherwise render at a controlled resolution and preserve the original separately;
+3. create glyph-level or line-level masks from OCR geometry;
+4. reconstruct simple flat/ruled backgrounds deterministically;
+5. use constrained inpainting only for complex regions;
+6. render English as vector text over the cleaned background; and
+7. assemble pages without changing page boxes.
+
+Do not cover every OCR paragraph with an opaque rectangle. That would erase arrows, leader lines, fold geometry, or background texture on many sample pages.
+
+## QA findings
+
+“No Japanese left” needs two complementary checks:
+
+1. scan all accepted translation strings and extracted PDF text for Hiragana, Katakana, half-width Katakana, and CJK ideographs; and
+2. re-render and re-OCR every output page, then report Japanese-script detections with coordinates and crops.
+
+The second check catches Japanese that remains in page pixels. It will still have false negatives, so a page contact sheet and targeted human review remain required.
+
+Visual integrity should compare source and output outside the union of approved source-text masks and English replacement regions. Changes to step numbers, arrows, or fold lines outside those regions are failures.
+
+## Legal and license constraints
+
+- Keep the project for private, authorized material unless rights are separately resolved.
+- Do not assume possession of a scan permits distribution of a translation.
+- YomiToku’s stated non-commercial terms affect both the software and delivery/use of outputs; reassess before any commercial or third-party workflow.
+- AGPL/GPL projects can be executed as external tools, but copying or tightly integrating their code changes distribution obligations. Review before reuse.
+- Model weights can carry terms different from their host repository. Record the exact weight source and license.
+
+This section identifies engineering constraints and is not legal advice.
+
+## Sources
+
+Primary sources reviewed:
+
+1. [YomiToku repository and English documentation](https://github.com/kotaro-kinoshita/yomitoku)
+2. [YomiToku commercial-use guideline](https://github.com/kotaro-kinoshita/yomitoku/blob/main/docs/commercial_use_guideline.en.md)
+3. [PaddleOCR repository](https://github.com/PaddlePaddle/PaddleOCR)
+4. [PP-DocTranslation documentation](https://www.paddleocr.ai/latest/en/version3.x/pipeline_usage/PP-DocTranslation.html)
+5. [manga-ocr repository](https://github.com/kha-white/manga-ocr)
+6. [OCRmyPDF introduction and limitations](https://ocrmypdf.readthedocs.io/en/latest/introduction.html)
+7. [PDFMathTranslate repository](https://github.com/PDFMathTranslate/PDFMathTranslate)
+8. [PDFMathTranslate paper](https://arxiv.org/html/2507.03009v2)
+9. [BabelDOC repository](https://github.com/funstory-ai/BabelDOC)
+10. [manga-image-translator repository](https://github.com/zyddnys/manga-image-translator)
+11. [IOPaint repository](https://github.com/Sanster/IOPaint)
+12. [OpenRouter quickstart](https://openrouter.ai/docs/quickstart)
+13. [OpenRouter image-input documentation](https://openrouter.ai/docs/guides/overview/multimodal/image-understanding)
+14. [OpenRouter structured-output documentation](https://openrouter.ai/docs/guides/features/structured-outputs)
+15. [OpenRouter Batch API](https://openrouter.ai/docs/batch-quickstart)
+16. [OpenRouter Zero Data Retention](https://openrouter.ai/docs/guides/features/zdr)
+
+All web claims above are bounded to the documentation reviewed on the research date. APIs, models, and licenses must be rechecked before implementation or release.
