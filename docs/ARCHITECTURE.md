@@ -109,9 +109,7 @@ Initial candidates:
 - PaddleOCR/PP-StructureV3 for a permissively licensed broad document stack; and
 - manga-ocr only as a crop-level fallback for difficult recognized regions.
 
-The adapter returns text, polygons, confidence, orientation, reading-order hints, and backend metadata. The production default is chosen from representative-page evidence.
-
-Candidate status is platform-specific. YomiToku documents a CPU lite/ONNX route and a CUDA GPU route, but not MPS or ROCm. No current evidence establishes that YomiToku, PaddleOCR, or another candidate accelerates on the unknown target AMD GPU. Lazy imports and capability probes must preserve the CPU baseline or return an explicit unavailable-backend error.
+The adapter returns text, polygons, confidence, orientation, reading-order hints, backend/runtime versions, effective profile toggles, and a stable post-load cache snapshot with byte-computed model checksums. The snapshot is reproducibility evidence, not a pre-download authenticity guarantee. The 2026-08-15 representative macOS CPU gate selected YomiToku lite as the provisional primary backend for this sample. PaddleOCR remains comparison evidence rather than a full-page fallback because its isolated seven-page run peaked at 42.36 GiB RSS. Candidate status remains platform-specific: neither backend has passed Linux, MPS, ROCm, or AMD GPU verification. Lazy imports and capability probes must preserve the CPU baseline or return an explicit unavailable-backend error.
 
 ### 5.7 Translation is page/step contextual
 
@@ -412,7 +410,7 @@ Cross-platform acceptance requires equivalent persisted contracts and audit outc
 
 ## 14. Open decisions resolved by benchmark
 
-- YomiToku versus PaddleOCR default.
+- Whether Linux CPU retains YomiToku as the default and whether any bounded crop-level fallback improves tiny-label recall enough to justify its cost.
 - Whether OCR ensembles improve recall enough to justify complexity.
 - Direct page-image extraction versus controlled PDFium render for each input profile.
 - Flat fill/OpenCV/LaMa thresholds for colored and ruled backgrounds.

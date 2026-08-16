@@ -44,7 +44,7 @@ flowchart LR
     J --> K[Reviewable English PDF]
 ```
 
-The portable core targets Python 3.12 managed with `uv`. OCR candidates such as YomiToku and PaddleOCR sit behind lazy adapters; OpenRouter is behind a structured translation adapter; cleanup is deterministic by default; and English is added as a vector PDF overlay. CPU execution is the compatibility baseline. No production OCR, model, or acceleration stack is selected until the bakeoffs in `docs/ROADMAP.md` pass.
+The portable core targets Python 3.12 managed with `uv`. OCR backends sit behind lazy adapters; OpenRouter is behind a structured translation adapter; cleanup is deterministic by default; and English is added as a vector PDF overlay. The representative macOS CPU bakeoff selected YomiToku lite as the provisional primary OCR path for this sample. That does not establish Linux/AMD support or make PaddleOCR an accepted full-page fallback.
 
 ## Runtime and portability
 
@@ -60,11 +60,15 @@ See [`docs/PORTABILITY.md`](docs/PORTABILITY.md) for deployment profiles, enviro
 
 ## Quick start
 
-Install the CPU-oriented YomiToku extra:
+Install the provisional YomiToku lite OCR extra. Install both extras only to reproduce the comparison:
 
 ```bash
 uv sync --extra ocr-yomitoku
+# or both candidates for the bakeoff (uv sync removes extras it is not given):
+uv sync --extra ocr-yomitoku --extra ocr-paddle
 ```
+
+Installing an extra only makes the package importable. Both backends may download model weights on first real use; the adapter records package/runtime versions, profile toggles, cache-relative model identities, licenses, file sizes, and byte-computed SHA-256 checksums from a stable post-load cache snapshot. YomiToku also records its generated ONNX runtime file. This is reproducibility evidence, not a pre-download authenticity guarantee. The 2026-08-15 macOS CPU bakeoff selected YomiToku lite for this sample; package availability on this Mac is not evidence that either backend works on the untested Linux host.
 
 Create `.env` in the project root. It is ignored by Git:
 
@@ -79,6 +83,17 @@ uv run origami-pdf inspect "test_documents/Real Origami_ Art Paper - Fukui Hisao
 uv run origami-pdf ocr "test_documents/Real Origami_ Art Paper - Fukui Hisao.pdf" \
   --pages 9 --dpi 300 --backend yomitoku --device cpu --lite
 ```
+
+Reproduce the unscored seven-page comparison with identical rendered pages:
+
+```bash
+uv run origami-pdf benchmark-ocr \
+  "test_documents/Real Origami_ Art Paper - Fukui Hisao.pdf" \
+  --pages 1,9,10,13,74,81,112 \
+  --backends yomitoku,paddle --dpi 300 --device cpu --lite
+```
+
+The command persists strict raw outputs, a machine report, a human scorecard, side-by-side overlays, and pairwise disagreement records under a configuration-addressed directory inside the source run. Accuracy fields remain `null` unless `--truth-dir` contains a reviewed `pXXXX.json` for every selected page.
 
 The OCR command prints its normalized JSON path. Translate that artifact without uploading a page image. Keep the output under the same printed `runs/<document-id>/` directory:
 
@@ -145,7 +160,7 @@ The project should reuse proven components and ideas while owning the origami-sp
 
 ## Current status
 
-The first executable page-faithful slice is complete on macOS CPU. Sample page 9 passed immutable preflight/rendering, YomiToku OCR, budget text translation, independent review application, deterministic Japanese cleanup, vector English typesetting, final-PDF pixel comparison, searchable-text checks, complete region dispositions, and post-clean raster OCR with no detected Japanese. PaddleOCR quality and the Linux/AMD deployment profile remain unverified until their documented benchmark and hardware gates pass.
+The first executable page-faithful slice and initial OCR bakeoff are complete on macOS CPU. Sample page 9 passed translation, independent review application, deterministic cleanup, vector English typesetting, final-PDF pixel comparison, searchable-text checks, complete dispositions, and post-clean raster OCR with no detected Japanese. Across representative PDFs 1, 9, 10, 13, 74, 81, and 112, YomiToku lite processed 167 regions in 10.81 seconds versus PaddleOCR’s 180 regions in 165.51 seconds. The visually reviewed page-9 truth packet measured YomiToku at 0.0000 CER and PaddleOCR at 0.0522 CER; the YomiToku-seeded truth polygons make polygon metrics on that page non-independent. Isolated seven-page runs peaked at 3.19 GiB RSS for YomiToku and 42.36 GiB for PaddleOCR. YomiToku lite is therefore the provisional sample default. Linux/AMD and broader reviewed-truth gates remain open.
 
 ## Privacy and rights
 

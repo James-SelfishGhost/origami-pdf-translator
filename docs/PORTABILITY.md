@@ -24,9 +24,11 @@ Optional OCR and inpainting integrations are adapters with lazy imports. Each ad
 
 An adapter must not infer compatibility from the operating system or GPU vendor alone. It must not silently install or select CUDA wheels, reuse an Apple-only path on Linux, or treat a failed ROCm/MPS probe as proof that an incompatible package will work on CPU.
 
-YomiToku, PaddleOCR, and LaMa/IOPaint remain benchmark candidates. Their compatibility with the eventual AMD GPU and ROCm stack is **unverified**. The project makes no claim that any of them supports that device until the exact hardware and package combination passes a representative-page smoke run. A deterministic fixture backend is for tests only and is not a production fallback.
+YomiToku lite is the provisional OCR default for the current sample on macOS CPU; PaddleOCR and LaMa/IOPaint remain benchmark candidates. Their compatibility with the eventual AMD GPU and ROCm stack is **unverified**. The project makes no claim that any of them supports that device until the exact hardware and package combination passes a representative-page smoke run. A deterministic fixture backend is for tests only and is not a production fallback.
 
 YomiToku's official README documents Linux, macOS, and Windows; a CPU-oriented lite mode (including an ONNX detector option); and CUDA 11.8 or newer for its documented GPU path. It does not document MPS, ROCm, or AMD GPU support. This is evidence for evaluating a portable CPU candidate, not evidence that the project adapter or the target AMD host has passed verification.
+
+Both OCR candidates install as pinned optional extras (`uv sync --extra ocr-yomitoku`, `uv sync --extra ocr-paddle`). PyPI publishes `paddlepaddle==3.3.1` CPython 3.12 wheels for macOS arm64 and manylinux x86_64, and `paddleocr[doc-parser]==3.7.0` is pure Python. On the seven-page M5 Pro CPU packet, YomiToku lite completed OCR in 10.81 seconds and peaked at 3.19 GiB isolated RSS; PaddleOCR took 165.51 seconds and peaked at 42.36 GiB. This selects YomiToku only for the current Mac/sample gate. A resolvable Linux wheel does not prove practical memory use, OCR quality, or AMD/ROCm compatibility. Every real run records effective profile toggles, runtime package versions, and byte-computed checksums from a stable post-load model-cache snapshot. These are reproducibility records, not a pre-download authenticity guarantee.
 
 ## Environment detection
 

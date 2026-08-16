@@ -10,9 +10,17 @@ from PIL import Image
 from ..run import sha256_file
 from ._normalize import RawRegion, build_page, orientation, value
 from .base import IncompatibleBackendError, UnavailableBackendError
-from .models import BackendMetadata, OCRPage, normalize_box
+from .models import BackendMetadata, MetadataValue, ModelWeight, OCRPage, normalize_box
+from .weights import (
+    YOMITOKU_MODEL_LICENSE,
+    huggingface_revision,
+    huggingface_weight,
+    installed_package_versions,
+    local_model_weight,
+    yomitoku_repo_configs,
+)
 
-YOMITOKU_INSTALL_GUIDANCE = "uv pip install yomitoku"
+YOMITOKU_INSTALL_GUIDANCE = "uv sync --extra ocr-yomitoku"
 
 
 class YomiTokuBackend:
@@ -32,12 +40,31 @@ class YomiTokuBackend:
             name="yomitoku",
             version=None,
             device=device,
-            details={"adapter": "DocumentAnalyzer"},
+            details=self._config_details(),
         )
 
     @property
     def metadata(self) -> BackendMetadata:
         return self._metadata
+
+    def _config_details(self) -> dict[str, MetadataValue]:
+        details: dict[str, MetadataValue] = {
+            "adapter": "DocumentAnalyzer",
+            "normalization_version": "3",
+        }
+
+        def visit(node: object, prefix: str) -> None:
+            if isinstance(node, dict):
+                for key, child in sorted(node.items(), key=lambda item: str(item[0])):
+                    child_prefix = f"{prefix}.{key}" if prefix else str(key)
+                    visit(child, child_prefix)
+            elif node is None or isinstance(node, (str, int, float, bool)):
+                details[f"config.{prefix}"] = node
+            else:
+                details[f"config.{prefix}"] = str(node)
+
+        visit(self._configs, "")
+        return details
 
     def _load(self) -> None:
         if self._analyzer is not None:
@@ -60,14 +87,8 @@ class YomiTokuBackend:
             version = importlib_metadata.version("yomitoku")
         except importlib_metadata.PackageNotFoundError:
             version = getattr(yomitoku, "__version__", None)
-        self._metadata = BackendMetadata(
-            name="yomitoku",
-            version=str(version) if version is not None else None,
-            device=self._device,
-            details={"adapter": "DocumentAnalyzer"},
-        )
         try:
-            self._analyzer = analyzer_type(
+            analyzer = analyzer_type(
                 configs=self._configs,
                 device=self._device,
                 visualize=False,
@@ -77,7 +98,79 @@ class YomiTokuBackend:
                 "Installed YomiToku has an incompatible DocumentAnalyzer constructor. "
                 f"Install a current compatible release with: {YOMITOKU_INSTALL_GUIDANCE}"
             ) from error
+        details, weights = self._collect_weights(analyzer)
+        metadata = BackendMetadata(
+            name="yomitoku",
+            version=str(version) if version is not None else None,
+            device=self._device,
+            details=details,
+            weights=weights,
+        )
+        self._analyzer = analyzer
         self._cv2 = cv2
+        self._metadata = metadata
+
+    def _collect_weights(
+        self, analyzer: object
+    ) -> tuple[dict[str, MetadataValue], tuple[ModelWeight, ...]]:
+        """Resolve the analyzer's post-load cache snapshot; misses stay explicit."""
+
+        details = self._config_details()
+        details["provenance_scope"] = "post-load-cache-snapshot"
+        details.update(
+            installed_package_versions(
+                ("yomitoku", "onnxruntime", "torch", "transformers", "opencv-python")
+            )
+        )
+        repos = yomitoku_repo_configs(analyzer)
+        if not repos:
+            details["weights_unresolved"] = (
+                "analyzer exposes no hf_hub_repo model configs"
+            )
+            return details, ()
+        resolved: list[ModelWeight] = []
+        missing: list[str] = []
+        revisions = {
+            repo_id: huggingface_revision(repo_id) for repo_id in set(repos.values())
+        }
+        for module_path, repo_id in sorted(repos.items()):
+            revision = revisions[repo_id]
+            weight = huggingface_weight(
+                repo_id,
+                name=module_path,
+                license=YOMITOKU_MODEL_LICENSE,
+                revision=revision,
+            )
+            if huggingface_revision(repo_id) != revision:
+                raise RuntimeError(
+                    f"Hugging Face revision changed while recording {repo_id!r}"
+                )
+            if weight is None:
+                missing.append(repo_id)
+            else:
+                resolved.append(weight)
+        detector = getattr(analyzer, "text_detector", None)
+        detector_repo = repos.get("text_detector")
+        if detector_repo and getattr(detector, "infer_onnx", False):
+            constants = importlib.import_module("yomitoku.constants")
+            onnx_path = (
+                Path(constants.ROOT_DIR)
+                / "onnx"
+                / f"{detector_repo.rsplit('/', 1)[-1]}.onnx"
+            )
+            runtime_weight = local_model_weight(
+                onnx_path,
+                name="text_detector.runtime_onnx",
+                source="yomitoku-generated-onnx",
+                license=YOMITOKU_MODEL_LICENSE,
+            )
+            if runtime_weight is None:
+                missing.append(str(onnx_path.name))
+            else:
+                resolved.append(runtime_weight)
+        if missing:
+            details["weights_missing"] = ", ".join(missing)
+        return details, tuple(resolved)
 
     def recognize(self, image: Path, page_index: int, *, document_id: str) -> OCRPage:
         if page_index < 0:
@@ -135,6 +228,16 @@ class YomiTokuBackend:
                         ),
                     )
                 )
+        tables = _result_sequence(results, "tables", optional=True)
+        for table_index, table in enumerate(tables):
+            raw_regions.extend(
+                _table_cell_regions(
+                    table,
+                    table_index=table_index,
+                    width_px=width_px,
+                    height_px=height_px,
+                )
+            )
 
         return build_page(
             page_index=page_index,
@@ -199,6 +302,50 @@ def _paragraph_region(
         provider_suborder=provider_suborder,
         kind=_kind(value(paragraph, "role")),
     )
+
+
+def _table_cell_regions(
+    table: object,
+    *,
+    table_index: int,
+    width_px: int,
+    height_px: int,
+) -> list[RawRegion]:
+    """Normalize documented table cells so their text is never dropped."""
+
+    table_order = _nonnegative_order(value(table, "order"))
+    cells = _result_sequence(table, "cells", location=f"table {table_index}")
+    regions: list[RawRegion] = []
+    for cell_index, cell in enumerate(cells):
+        box = value(cell, "box")
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            raise IncompatibleBackendError(
+                f"YomiToku table {table_index} cell {cell_index} has no valid "
+                "[x1, y1, x2, y2] box. "
+                f"Reinstall a current release with: {YOMITOKU_INSTALL_GUIDANCE}"
+            )
+        contents = value(cell, "contents")
+        if contents is not None and not isinstance(contents, str):
+            raise IncompatibleBackendError(
+                f"YomiToku table {table_index} cell {cell_index} contents are "
+                "not text. "
+                f"Reinstall a current release with: {YOMITOKU_INSTALL_GUIDANCE}"
+            )
+        if not contents or not contents.strip():
+            continue
+        regions.append(
+            RawRegion(
+                polygon=normalize_box(box, width_px=width_px, height_px=height_px),
+                text=contents,
+                # The documented cell schema has row/col geometry but no
+                # direction field, so orientation stays unknown.
+                orientation="unknown",
+                provider_order=table_order,
+                provider_suborder=cell_index,
+                kind="table_cell",
+            )
+        )
+    return regions
 
 
 def _nonnegative_order(order: object) -> int | None:

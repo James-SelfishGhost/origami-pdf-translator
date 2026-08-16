@@ -9,6 +9,17 @@ from pydantic import TypeAdapter
 from .models import OCRPage
 
 _OCR_PAGES = TypeAdapter(tuple[OCRPage, ...])
+_MAX_OCR_JSON_BYTES = 64 * 1024 * 1024
+
+
+def _read_bounded(path: Path) -> bytes:
+    with Path(path).open("rb") as stream:
+        payload = stream.read(_MAX_OCR_JSON_BYTES + 1)
+    if len(payload) > _MAX_OCR_JSON_BYTES:
+        raise ValueError(
+            f"OCR artifact exceeds {_MAX_OCR_JSON_BYTES} byte input limit: {path}"
+        )
+    return payload
 
 
 def _atomic_json(path: Path, payload: str) -> None:
@@ -44,7 +55,7 @@ def write_ocr_page(path: Path, page: OCRPage) -> None:
 def read_ocr_page(path: Path) -> OCRPage:
     """Read and strictly validate one normalized page artifact."""
 
-    return OCRPage.model_validate_json(Path(path).read_text(encoding="utf-8"))
+    return OCRPage.model_validate_json(_read_bounded(Path(path)))
 
 
 def write_ocr_pages(path: Path, pages: tuple[OCRPage, ...] | list[OCRPage]) -> None:
@@ -63,7 +74,7 @@ def write_ocr_pages(path: Path, pages: tuple[OCRPage, ...] | list[OCRPage]) -> N
 def read_ocr_pages(path: Path) -> tuple[OCRPage, ...]:
     """Read and strictly validate a normalized multi-page artifact."""
 
-    pages = _OCR_PAGES.validate_json(Path(path).read_bytes())
+    pages = _OCR_PAGES.validate_json(_read_bounded(Path(path)))
     indices = [page.page_index for page in pages]
     if indices != sorted(indices) or len(indices) != len(set(indices)):
         raise ValueError("OCR pages must have unique page indexes in ascending order")

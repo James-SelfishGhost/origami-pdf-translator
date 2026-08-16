@@ -20,19 +20,19 @@ For an authorized Japanese scanned origami PDF, the tool produces:
 
 ## Representative sample set
 
-Start with pages that exercise different failure modes in the local 114-page sample. Confirm exact page numbers during the inspect command because viewer page labels and PDF indexes can differ.
+The initial seven-page packet uses one-based PDF indices, not printed folios:
 
-The initial set should contain at least:
+1. **PDF 1 — cover:** Japanese over photographs and colored panels.
+2. **PDF 9 — prose/reference:** paragraph OCR, reading order, date, author name, and a Memo inset.
+3. **PDF 10 — fold notation:** small labels, glossary terms, colored crease lines, and arrow symbols.
+4. **PDF 13 — photo-assisted instructions:** a prose column plus a 14-image caption grid.
+5. **PDF 74 — dense diagram instructions:** tiny annotations around arrows, crease lines, Latin landmarks, and a vertical title tab.
+6. **PDF 81 — colored model introduction:** knockout text, tinted body prose, measurements, and diagram labels.
+7. **PDF 112 — late-book dense instructions:** two numbering systems, repeated terminology, sparse labels, and a vertical title tab.
 
-1. **Cover** — Japanese over photographs and colored panels.
-2. **Prose/reference page** — paragraph OCR and reading order.
-3. **Fold-notation page** — many small labels and glossary terms.
-4. **Dense instruction page** — small annotations next to arrows/crease lines.
-5. **Colored model-introduction page** — light text on a dark band plus body prose.
-6. **Photo-assisted instruction page** — labels around photographs.
-7. **Late-book dense page** — checks consistency after many repeated terms.
+The printed folio is one less than the PDF index from PDF 10 onward. The scan is approximately 125–144 native dpi (mean 135.4 dpi); the 300 dpi benchmark raster is an intentional upsample for model input consistency, not new source detail.
 
-Use roughly 6–10 pages for the bakeoff, not the whole book. Keep the complete book for the later full-run milestone.
+Use this packet for the bakeoff, not the whole book. Keep the complete book for the later full-run milestone.
 
 ## Platform verification strategy
 
@@ -98,6 +98,10 @@ Only the current Mac can be executed during the initial milestones. Linux CPU an
 - Raw and normalized results are reproducible from pinned versions/configuration.
 - Missing or incompatible optional dependencies produce an explicit unavailable result or a configured, documented CPU fallback; they never trigger silent accelerator-wheel selection.
 - Results identify the exact tested platform/backend. No MPS, ROCm, or AMD GPU support is inferred from a CPU result.
+
+### Status — macOS CPU gate passed provisionally on 2026-08-15
+
+The seven-page packet completed with pinned package/model provenance, strict normalized outputs, deterministic overlays, and 109 inspectable disagreements. YomiToku lite was about 15 times faster than PaddleOCR and used 3.19 GiB rather than 42.36 GiB isolated maximum RSS. The reviewed page-9 text scored 0.0000 versus 0.0522 CER. YomiToku lite is the provisional sample default; PaddleOCR is not an acceptable full-page portable fallback at its measured memory footprint. Extend independently drawn truth beyond page 9 and run the same gate on Linux before treating this as a production OCR selection.
 
 ## Milestone 2 — Contextual translation and glossary
 
@@ -277,4 +281,4 @@ This milestone requires access to the actual deployment host. Until then, its ha
 
 ## Immediate next action
 
-Complete the YomiToku-versus-PaddleOCR bakeoff on the representative page set, then extend the passing page-9 proof to that set and measure OCR quality, translation review burden, layout fit, latency, and actual cost. Do not claim Linux/AMD support before Milestone 7 runs on the exact target host, and do not begin a web UI or full-book translation before the representative packet passes every blocking audit.
+Build the reviewed origami glossary and contextual text-translation scorecard on the seven-page OCR packet using the provisional YomiToku path. Expand independent OCR truth on the fold-notation and dense-diagram pages while doing that review. Do not enable vision uploads, begin a web UI, scale to the full book, or claim Linux/AMD support before their dated quality, privacy, cost, and hardware gates pass.

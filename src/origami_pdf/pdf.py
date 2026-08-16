@@ -408,11 +408,31 @@ def render_pdf_pages(
                 if extracted is None:
                     reference = _render_reference(pdfium_page, dpi, page_box.user_unit)
                     try:
-                        if reference.size != expected_size:
+                        width_delta = abs(reference.width - expected_size[0])
+                        height_delta = abs(reference.height - expected_size[1])
+                        if width_delta > 1 or height_delta > 1:
                             raise PDFError(
                                 f"page {page_index + 1} rendered at "
                                 f"{reference.width} x {reference.height} pixels; "
-                                f"expected {expected_size[0]} x {expected_size[1]}"
+                                f"expected within one pixel of "
+                                f"{expected_size[0]} x {expected_size[1]}"
+                            )
+                        rendered_pixels = reference.width * reference.height
+                        if rendered_pixels > MAX_PAGE_PIXELS:
+                            raise PDFError(
+                                f"page {page_index + 1} rendered size "
+                                f"{rendered_pixels} pixels exceeds limit "
+                                f"{MAX_PAGE_PIXELS}"
+                            )
+                        if (
+                            actual_total_pixels
+                            + rendered_pixels
+                            + remaining_expected_pixels
+                            > MAX_TOTAL_PIXELS
+                        ):
+                            raise PDFError(
+                                "render selection exceeds decoded pixel limit "
+                                f"{MAX_TOTAL_PIXELS}"
                             )
                         data = _png_bytes(reference)
                         width_px, height_px = reference.size

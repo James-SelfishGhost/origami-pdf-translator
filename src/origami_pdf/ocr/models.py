@@ -17,6 +17,26 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
+class ModelWeightFile(_StrictModel):
+    """One file inside a model-weight cache, with exact size and digest."""
+
+    relpath: str = Field(min_length=1)
+    size_bytes: int = Field(ge=0)
+    sha256: Sha256
+
+
+class ModelWeight(_StrictModel):
+    """Post-load model-cache or concrete runtime-file provenance."""
+
+    name: str = Field(min_length=1)
+    repo_id: str | None = None
+    revision: str | None = None
+    source: str = Field(min_length=1)
+    license: str | None = None
+    cache_path: str = Field(min_length=1)
+    files: tuple[ModelWeightFile, ...] = Field(min_length=1)
+
+
 class BackendMetadata(_StrictModel):
     """Identifies the implementation that produced an OCR artifact."""
 
@@ -24,6 +44,7 @@ class BackendMetadata(_StrictModel):
     version: str | None = None
     device: str = Field(default="cpu", min_length=1)
     details: dict[str, MetadataValue] = Field(default_factory=dict)
+    weights: tuple[ModelWeight, ...] = ()
 
 
 def _signed_area(polygon: Polygon) -> float:
@@ -118,16 +139,18 @@ class OCRRegion(_StrictModel):
     region_id: str = Field(min_length=1)
     page_index: int = Field(ge=0)
     polygon: Polygon
-    text: str
+    text: str = Field(max_length=20_000)
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     orientation: Orientation = "unknown"
     reading_order: int = Field(ge=0)
-    kind: str = Field(default="text", min_length=1)
+    kind: str = Field(default="text", min_length=1, max_length=128)
     backend: BackendMetadata
 
     @field_validator("polygon")
     @classmethod
     def validate_polygon(cls, polygon: Polygon) -> Polygon:
+        if len(polygon) > 64:
+            raise ValueError("polygon may contain at most 64 points")
         return canonicalize_polygon(polygon)
 
 
@@ -137,7 +160,7 @@ class OCRPage(_StrictModel):
     page_index: int = Field(ge=0)
     width_px: int = Field(gt=0)
     height_px: int = Field(gt=0)
-    regions: tuple[OCRRegion, ...] = ()
+    regions: tuple[OCRRegion, ...] = Field(default=(), max_length=1_024)
     backend: BackendMetadata
 
     @model_validator(mode="after")

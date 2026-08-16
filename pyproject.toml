@@ -27,6 +27,14 @@ origami-pdf = "origami_pdf.cli:app"
 ocr-yomitoku = [
     "yomitoku>=0.14.0",
 ]
+ocr-paddle = [
+    "paddlepaddle==3.3.1",
+    "paddleocr[doc-parser]==3.7.0",
+    # paddlex hard-pins opencv-contrib-python==4.10.0.84, which shares the cv2/
+    # package with yomitoku's opencv-python. Pin the same OpenCV build so the
+    # file overlap is benign when both extras are installed together.
+    "opencv-python==4.10.0.84",
+]
 
 [dependency-groups]
 dev = [

@@ -5,9 +5,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+import origami_pdf.ocr.artifacts as artifacts_module
 from origami_pdf.ocr import (
     BackendMetadata,
     FixtureOCRBackend,
+    ModelWeight,
+    ModelWeightFile,
     OCRBackend,
     OCRPage,
     OCRRegion,
@@ -116,6 +119,37 @@ def test_models_are_strict_and_page_invariants_are_enforced() -> None:
         )
 
 
+def test_ocr_models_and_artifact_reads_are_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    oversized_region = region().model_dump(mode="python")
+    oversized_region["text"] = "x" * 20_001
+    with pytest.raises(ValidationError, match="text"):
+        OCRRegion.model_validate(oversized_region)
+
+    oversized_polygon = region().model_dump(mode="python")
+    oversized_polygon["polygon"] = tuple((0.1, 0.2) for _ in range(65))
+    with pytest.raises(ValidationError, match="64 points"):
+        OCRRegion.model_validate(oversized_polygon)
+
+    oversized_page = page().model_dump(mode="python")
+    oversized_page["regions"] = tuple(
+        {
+            **region(reading_order=index).model_dump(mode="python"),
+            "region_id": f"region-{index}",
+        }
+        for index in range(1_025)
+    )
+    with pytest.raises(ValidationError, match="1024"):
+        OCRPage.model_validate(oversized_page)
+
+    artifact = tmp_path / "oversized.json"
+    artifact.write_bytes(b"0123456789")
+    monkeypatch.setattr(artifacts_module, "_MAX_OCR_JSON_BYTES", 8)
+    with pytest.raises(ValueError, match="byte input limit"):
+        artifacts_module.read_ocr_page(artifact)
+
+
 def test_fixture_backend_and_artifacts_are_deterministic(tmp_path: Path) -> None:
     artifact = tmp_path / "ocr" / "pages.json"
     expected = page()
@@ -143,3 +177,40 @@ def test_fixture_backend_and_artifacts_are_deterministic(tmp_path: Path) -> None
         backend.recognize(second_image, 0, document_id=DOCUMENT_ID)
     with pytest.raises(KeyError, match="available page indexes: 0"):
         backend.recognize(first_image, 1, document_id=DOCUMENT_ID)
+
+
+def test_model_weight_provenance_is_strict_and_backward_compatible() -> None:
+    weight_file = ModelWeightFile(
+        relpath="model.safetensors",
+        size_bytes=7,
+        sha256="a" * 64,
+    )
+    weight = ModelWeight(
+        name="text_detector",
+        repo_id="acme/det",
+        revision="cafe" * 10,
+        source="huggingface",
+        license="CC-BY-NC-SA-4.0",
+        cache_path="~/.cache/huggingface/hub/models--acme--det",
+        files=(weight_file,),
+    )
+    metadata = BackendMetadata(name="test", version="1", device="cpu", weights=(weight,))
+    assert metadata.weights[0].files[0].size_bytes == 7
+
+    # Artifacts written before weight provenance existed still validate.
+    legacy = BackendMetadata.model_validate(
+        {"name": "test", "version": "1", "device": "cpu", "details": {}}
+    )
+    assert legacy.weights == ()
+
+    with pytest.raises(ValidationError):
+        ModelWeightFile(relpath="model.safetensors", size_bytes=7, sha256="not-hex")
+    with pytest.raises(ValidationError):
+        ModelWeight(
+            name="empty",
+            source="huggingface",
+            cache_path="~/cache",
+            files=(),
+        )
+    with pytest.raises(ValidationError):
+        weight.name = "mutated"  # type: ignore[misc]

@@ -97,6 +97,23 @@ YomiToku is purpose-trained for Japanese documents and exposes document layout p
 
 Do not select by project popularity or published aggregate benchmark. Score the representative pages in `docs/ROADMAP.md` for character error, missed regions, reading order, and box quality.
 
+Both candidates are installable as optional extras: `uv sync --extra ocr-yomitoku` and `uv sync --extra ocr-paddle` (pinned to `paddlepaddle==3.3.1` plus `paddleocr[doc-parser]==3.7.0`, current Python 3.12–compatible releases per public PyPI metadata). Installation only establishes package availability; both stacks may download model weights on first real use. The adapters now record the resolved packages, profile toggles, model cache identities, licenses, sizes, and SHA-256 checksums.
+
+### Representative OCR bakeoff — 2026-08-15
+
+The first macOS Apple Silicon CPU comparison used one-based PDFs 1, 9, 10, 13, 74, 81, and 112 at 300 dpi. Both backends used the same rendered page artifacts. YomiToku used its lite profile; PaddleOCR used an OCR-only Japanese server-model profile with document orientation, unwarping, formula, table, chart, seal, region, and textline-orientation models disabled.
+
+| Backend | Regions | OCR runtime | Isolated wall time | Isolated max RSS |
+|---|---:|---:|---:|---:|
+| YomiToku 0.14.0 lite | 167 | 10.81 s | 17.06 s | 3.19 GiB |
+| PaddleOCR 3.7.0 / PaddlePaddle 3.3.1 | 180 | 165.51 s | 175.38 s | 42.36 GiB |
+
+The manually reviewed page-9 transcription contained ten regions. YomiToku scored 0.0000 CER, 1.0000 region recall, 0.0000 false-region rate, and 1.0000 reading-order accuracy. PaddleOCR scored 0.0522 CER, 0.8000 recall, 0.1111 false-region rate, and 1.0000 reading-order accuracy. The truth polygons were seeded from YomiToku and accepted by visual review, so YomiToku’s 1.0000 polygon IoU and PaddleOCR’s 0.7553 polygon IoU are not an independent geometry comparison.
+
+The seven-page disagreement artifact contains 109 records: 70 overlapping regions with differing text and 39 backend-only regions. Overlay review showed that PaddleOCR’s line polygons recover useful fine labels and step numbers, especially on PDFs 10 and 74, while YomiToku more naturally groups prose and instructional blocks. Both still miss or disagree on tiny labels. The full-page Paddle profile is about 15 times slower and its measured memory footprint is unsuitable as the portable CPU fallback.
+
+**Decision:** use YomiToku lite as the provisional primary OCR backend for this sample and platform. Keep PaddleOCR as comparison evidence and a possible future crop-level fallback only after a bounded-memory crop benchmark. Expand independently drawn truth beyond page 9 before calling OCR quality production-ready. Linux x86_64 CPU and AMD/ROCm remain hardware gates.
+
 ## OpenRouter findings
 
 OpenRouter’s current documentation supports the project’s needed model operations:

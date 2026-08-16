@@ -11,7 +11,16 @@ import typer
 
 from .config import PipelineConfig
 from .manifest import DocumentManifest, RenderManifest, atomic_write_json
-from .ocr import PaddleOCRBackend, YomiTokuBackend, read_ocr_page, write_ocr_page
+from .ocr import (
+    OCRBackend,
+    OCRBackendError,
+    PaddleOCRBackend,
+    YomiTokuBackend,
+    load_truth_pages,
+    read_ocr_page,
+    run_ocr_benchmark,
+    write_ocr_page,
+)
 from .pdf import (
     PDFError,
     PDFPreflight,
@@ -169,6 +178,39 @@ def render_command(
     typer.echo(f"Run: {context.run_dir}")
 
 
+_YOMITOKU_LITE_RECOGNIZER = "parseq-tiny-dynw-v4"
+
+
+def _build_ocr_backend(
+    backend: str, *, device: str, lite: bool
+) -> YomiTokuBackend | PaddleOCRBackend:
+    """Construct one supported local OCR backend by CLI name."""
+
+    if backend == "yomitoku":
+        configs = (
+            {
+                "ocr": {
+                    "text_recognizer": {
+                        "model_name": _YOMITOKU_LITE_RECOGNIZER,
+                        "dynamic_width": True,
+                        "batch_bucketing": True,
+                        "device": device,
+                    },
+                    "text_detector": {
+                        "device": device,
+                        "infer_onnx": device == "cpu",
+                    },
+                }
+            }
+            if lite
+            else None
+        )
+        return YomiTokuBackend(device=device, configs=configs)
+    if backend == "paddle":
+        return PaddleOCRBackend(device=device)
+    raise ValueError("backend must be 'yomitoku' or 'paddle'")
+
+
 @app.command("ocr")
 def ocr_command(
     source: SourceArgument,
@@ -197,32 +239,9 @@ def ocr_command(
             selected,
             config.dpi,
         )
-        if backend == "yomitoku":
-            configs = (
-                {
-                    "ocr": {
-                        "text_recognizer": {
-                            "model_name": "parseq-tiny-dynw-v4",
-                            "dynamic_width": True,
-                            "batch_bucketing": True,
-                            "device": device,
-                        },
-                        "text_detector": {
-                            "device": device,
-                            "infer_onnx": device == "cpu",
-                        },
-                    }
-                }
-                if lite
-                else None
-            )
-            ocr_backend = YomiTokuBackend(device=device, configs=configs)
-        elif backend == "paddle":
-            if not lite:
-                raise ValueError("--full applies only to the YomiToku backend")
-            ocr_backend = PaddleOCRBackend(device=device)
-        else:
-            raise ValueError("backend must be 'yomitoku' or 'paddle'")
+        if backend == "paddle" and not lite:
+            raise ValueError("--full applies only to the YomiToku backend")
+        ocr_backend = _build_ocr_backend(backend, device=device, lite=lite)
 
         started = time.perf_counter()
         outputs: list[dict[str, object]] = []
@@ -261,6 +280,137 @@ def ocr_command(
         )
     except (OSError, ValueError, PDFError, SourceChangedError, RuntimeError) as error:
         raise _command_error(error, "--backend") from error
+
+
+def _parse_backend_labels(specification: str) -> tuple[str, ...]:
+    labels = tuple(term.strip() for term in specification.split(","))
+    if any(not label for label in labels):
+        raise ValueError("backend list may not contain empty entries")
+    if len(set(labels)) != len(labels):
+        raise ValueError("backend list must not repeat a backend")
+    if len(labels) < 2:
+        raise ValueError("benchmarking requires at least two distinct backends")
+    unsupported = [label for label in labels if label not in ("yomitoku", "paddle")]
+    if unsupported:
+        raise ValueError(
+            "unsupported backend(s): "
+            + ", ".join(unsupported)
+            + "; supported backends are 'yomitoku' and 'paddle'"
+        )
+    return labels
+
+
+def _backend_config_details(
+    label: str, *, device: str, lite: bool
+) -> dict[str, str | bool]:
+    """Record the requested tier before lazy adapter loading.
+
+    Runtime and reading-order comparisons need this context. PaddleOCR uses
+    the adapter's OCR-only Japanese profile; YomiToku defaults to its
+    CPU-oriented lite profile.
+    """
+
+    if label == "yomitoku":
+        if not lite:
+            return {"config_tier": "full"}
+        return {
+            "config_tier": "lite",
+            "text_recognizer_model": _YOMITOKU_LITE_RECOGNIZER,
+            "dynamic_width": True,
+            "batch_bucketing": True,
+            "detector_infer_onnx": device == "cpu",
+        }
+    return {"config_tier": "ocr-only-japanese-server"}
+
+
+@app.command("benchmark-ocr")
+def benchmark_ocr_command(
+    source: SourceArgument,
+    pages: Annotated[
+        str,
+        typer.Option("--pages", help="Required 1-based pages, for example: 1,3-5."),
+    ],
+    run_root: RunRootOption = Path("runs"),
+    backends: Annotated[
+        str,
+        typer.Option("--backends", help="Comma-separated distinct backends."),
+    ] = "yomitoku,paddle",
+    dpi: Annotated[int, typer.Option("--dpi", min=1)] = 300,
+    device: Annotated[str, typer.Option("--device")] = "cpu",
+    lite: Annotated[
+        bool,
+        typer.Option("--lite/--full", help="Use YomiToku's CPU-oriented lite models."),
+    ] = True,
+    truth_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--truth-dir",
+            exists=True,
+            file_okay=False,
+            readable=True,
+            help="Directory of strict pXXXX.json truth pages.",
+        ),
+    ] = None,
+) -> None:
+    """Benchmark OCR backends over identical rendered pages; no winner is chosen."""
+
+    try:
+        labels = _parse_backend_labels(backends)
+    except ValueError as error:
+        raise _command_error(error, "--backends") from error
+    try:
+        config = PipelineConfig(run_root=run_root, dpi=dpi)
+        context, preflight, _ = _prepare(source, config)
+        selected = parse_page_selection(pages, preflight.page_count)
+        artifacts = render_pdf_pages(
+            context.source_copy,
+            context.run_dir,
+            selected,
+            config.dpi,
+        )
+        truth = None
+        if truth_dir is not None:
+            try:
+                truth = load_truth_pages(
+                    truth_dir, artifacts, document_id=context.document_id
+                )
+            except (OSError, ValueError) as error:
+                raise _command_error(error, "--truth-dir") from error
+        constructed: dict[str, OCRBackend] = {}
+        construction_seconds: dict[str, float] = {}
+        for label in labels:
+            construction_started = time.perf_counter()
+            constructed[label] = _build_ocr_backend(label, device=device, lite=lite)
+            construction_seconds[label] = time.perf_counter() - construction_started
+        result = run_ocr_benchmark(
+            constructed,
+            artifacts,
+            run_dir=context.run_dir,
+            document_id=context.document_id,
+            dpi=config.dpi,
+            truth=truth,
+            backend_details={
+                label: _backend_config_details(label, device=device, lite=lite)
+                for label in labels
+            },
+            constructor_seconds=construction_seconds,
+        )
+    except OCRBackendError as error:
+        raise _command_error(error, "--backends") from error
+    except (OSError, ValueError, PDFError, SourceChangedError, RuntimeError) as error:
+        parameter = "--pages" if isinstance(error, ValueError) else "SOURCE"
+        raise _command_error(error, parameter) from error
+
+    typer.echo(f"Document: {context.document_id}")
+    typer.echo(f"Run: {context.run_dir}")
+    typer.echo(f"Benchmark: {result.benchmark_dir}")
+    typer.echo("")
+    typer.echo(result.report.human_summary())
+    typer.echo("")
+    typer.echo(f"Report JSON: {result.report_json_path}")
+    typer.echo(f"Summary: {result.report_summary_path}")
+    typer.echo(f"Disagreements: {result.disagreements_path}")
+    typer.echo(f"Overlays: {result.benchmark_dir / 'overlays'}")
 
 
 def _output_is_inside_document_run(

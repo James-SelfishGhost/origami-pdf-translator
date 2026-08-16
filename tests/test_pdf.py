@@ -142,6 +142,26 @@ def test_pdfium_renders_selected_pages_deterministically(
     ]
 
 
+def test_pdfium_fractional_scale_rounding_allows_one_pixel(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "fractional-scale.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=486, height=718)
+    with source.open("wb") as stream:
+        writer.write(stream)
+
+    artifact = render_pdf_pages(
+        source,
+        tmp_path / "fractional-run",
+        [0],
+        dpi=300,
+    )[0]
+
+    assert abs(artifact.width_px - 2025) <= 1
+    assert abs(artifact.height_px - 2992) <= 1
+
+
 def test_user_unit_scales_physical_pixels(
     non_default_user_unit_pdf: Path, tmp_path: Path
 ) -> None:

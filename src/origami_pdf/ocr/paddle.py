@@ -8,11 +8,48 @@ from typing import Any, Protocol, runtime_checkable
 from PIL import Image
 
 from ..run import sha256_file
-from ._normalize import RawRegion, build_page, confidence, orientation, value
+from ._normalize import RawRegion, build_page, confidence, value
 from .base import IncompatibleBackendError, UnavailableBackendError
-from .models import BackendMetadata, OCRPage, normalize_box, normalize_polygon
+from .models import (
+    BackendMetadata,
+    MetadataValue,
+    ModelWeight,
+    OCRPage,
+    normalize_box,
+    normalize_polygon,
+)
+from .weights import (
+    installed_package_versions,
+    paddlex_submodels,
+    paddlex_text_recognition_model,
+    paddlex_weight,
+)
 
-PADDLE_INSTALL_GUIDANCE = 'uv pip install paddlepaddle "paddleocr[doc-parser]"'
+PADDLE_INSTALL_GUIDANCE = "uv sync --extra ocr-paddle"
+
+# OCR-only Japanese benchmark profile. A default PP-StructureV3 eagerly
+# downloads and loads formula/table/chart/seal/region models that do not feed
+# this adapter's text output (13 model directories, 247.78 s for the initial
+# page-9 CPU run). Layout plus text detection/recognition feed
+# parsing_res_list and overall_ocr_res. Paddle's textline-orientation output is
+# a 0/1 rotation class for 0/180 degrees, not horizontal/vertical direction,
+# so it stays disabled and every Paddle text direction remains unknown.
+# Callers may override any option for an explicitly recorded configuration.
+DEFAULT_PIPELINE_OPTIONS: dict[str, bool | str] = {
+    "lang": "japan",
+    "use_doc_orientation_classify": False,
+    "use_doc_unwarping": False,
+    "use_formula_recognition": False,
+    "use_table_recognition": False,
+    "use_chart_recognition": False,
+    "use_seal_recognition": False,
+    "use_region_detection": False,
+    "use_textline_orientation": False,
+}
+
+_NON_TEXT_LAYOUT_KINDS = frozenset(
+    {"image", "figure", "chart", "table", "seal", "formula"}
+)
 
 
 @runtime_checkable
@@ -20,19 +57,47 @@ class _ArrayLike(Protocol):
     def tolist(self) -> object: ...
 
 
+def _is_dependency_error(error: BaseException) -> bool:
+    """True when an exception chain contains a paddlex DependencyError."""
+
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ == "DependencyError":
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class PaddleOCRBackend:
     """Lazy adapter for PaddleOCR's public PP-StructureV3 JSON result."""
 
     def __init__(self, *, device: str = "cpu", **pipeline_options: Any) -> None:
         self._device = device
-        self._pipeline_options = dict(pipeline_options)
+        self._pipeline_options = {**DEFAULT_PIPELINE_OPTIONS, **pipeline_options}
         self._pipeline: Any = None
         self._metadata = BackendMetadata(
             name="paddleocr-ppstructurev3",
             version=None,
             device=device,
-            details={"adapter": "PPStructureV3"},
+            details=self._option_details(),
         )
+
+    def _option_details(self) -> dict[str, MetadataValue]:
+        """Record the adapter and every effective pipeline toggle/tier."""
+
+        details: dict[str, MetadataValue] = {
+            "adapter": "PPStructureV3",
+            "normalization_version": "4",
+        }
+        for option, setting in sorted(self._pipeline_options.items()):
+            details[f"option.{option}"] = (
+                setting
+                if isinstance(setting, (str, int, float, bool)) or setting is None
+                else str(setting)
+            )
+        return details
 
     @property
     def metadata(self) -> BackendMetadata:
@@ -58,21 +123,75 @@ class PaddleOCRBackend:
             version = importlib_metadata.version("paddleocr")
         except importlib_metadata.PackageNotFoundError:
             version = getattr(paddleocr, "__version__", None)
-        self._metadata = BackendMetadata(
-            name="paddleocr-ppstructurev3",
-            version=str(version) if version is not None else None,
-            device=self._device,
-            details={"adapter": "PPStructureV3"},
-        )
         try:
             self._pipeline = pipeline_type(
                 device=self._device, **self._pipeline_options
             )
-        except TypeError as error:
+        except (TypeError, ValueError) as error:
+            # The public constructor rejects unknown or invalid arguments
+            # with ValueError ("Unknown argument: ...") and signature
+            # mismatches with TypeError.
             raise IncompatibleBackendError(
-                "Installed PaddleOCR has an incompatible PPStructureV3 constructor. "
-                f"Install a current compatible release with: {PADDLE_INSTALL_GUIDANCE}"
+                "Installed PaddleOCR rejected the PPStructureV3 constructor "
+                f"options: {error}. Install a current compatible release "
+                f"with: {PADDLE_INSTALL_GUIDANCE}"
             ) from error
+        except RuntimeError as error:
+            if _is_dependency_error(error):
+                # paddleocr maps a missing PaddlePaddle runtime (paddlex
+                # DependencyError) to RuntimeError during pipeline creation.
+                raise UnavailableBackendError(
+                    "PaddleOCR is installed but a required runtime dependency "
+                    "such as PaddlePaddle is missing. "
+                    f"Install it with: {PADDLE_INSTALL_GUIDANCE}"
+                ) from error
+            raise
+        details, weights = self._collect_weights()
+        self._metadata = BackendMetadata(
+            name="paddleocr-ppstructurev3",
+            version=str(version) if version is not None else None,
+            device=self._device,
+            details=details,
+            weights=weights,
+        )
+
+    def _collect_weights(
+        self,
+    ) -> tuple[dict[str, MetadataValue], tuple[ModelWeight, ...]]:
+        """Resolve configured submodel caches; misses stay explicit."""
+
+        details = self._option_details()
+        details.update(
+            installed_package_versions(
+                ("paddleocr", "paddlepaddle", "paddlex", "opencv-python")
+            )
+        )
+        config = getattr(self._pipeline, "_merged_paddlex_config", None)
+        if not isinstance(config, dict):
+            details["weights_unresolved"] = (
+                "pipeline exposes no merged PaddleX config with model names"
+            )
+            return details, ()
+        details["resolved.text_recognition_model"] = paddlex_text_recognition_model(
+            config
+        )
+        submodels = paddlex_submodels(config)
+        if not submodels:
+            details["weights_unresolved"] = (
+                "pipeline exposes no merged PaddleX config with model names"
+            )
+            return details, ()
+        resolved: list[ModelWeight] = []
+        missing: list[str] = []
+        for model_name, model_dir in sorted(submodels.items()):
+            weight = paddlex_weight(model_name, model_dir)
+            if weight is None:
+                missing.append(model_name)
+            else:
+                resolved.append(weight)
+        if missing:
+            details["weights_missing"] = ", ".join(missing)
+        return details, tuple(resolved)
 
     def recognize(self, image: Path, page_index: int, *, document_id: str) -> OCRPage:
         if page_index < 0:
@@ -87,10 +206,11 @@ class PaddleOCRBackend:
 
         try:
             predictions = self._pipeline.predict(input=str(image))
-        except TypeError as error:
+        except (TypeError, ValueError) as error:
             raise IncompatibleBackendError(
-                "Installed PaddleOCR has an incompatible PPStructureV3.predict API. "
-                f"Install a current compatible release with: {PADDLE_INSTALL_GUIDANCE}"
+                "Installed PaddleOCR rejected the PPStructureV3.predict "
+                f"options: {error}. Install a current compatible release "
+                f"with: {PADDLE_INSTALL_GUIDANCE}"
             ) from error
         prediction = _one_prediction(predictions)
         payload = getattr(prediction, "json", None)
@@ -196,19 +316,27 @@ def _parsing_regions(
             continue
         order = value(block, "block_order")
         label = value(block, "block_label", "text")
+        kind = (
+            label.strip().lower().replace(" ", "_")
+            if isinstance(label, str) and label.strip()
+            else "text"
+        )
+        # PP-Structure may attach page-wide OCR text to an image/figure block.
+        # Treating that block as a text region suppresses every precise
+        # overall_ocr_res polygon and makes safe glyph masking impossible.
+        if kind in _NON_TEXT_LAYOUT_KINDS:
+            continue
         regions.append(
             RawRegion(
                 polygon=_polygon_or_box(
                     bbox, width_px=width_px, height_px=height_px, field="block_bbox"
                 ),
                 text=content,
-                orientation=orientation(value(block, "direction")),
+                # The documented parsing_res_list block schema has no
+                # direction field, so orientation stays unknown.
+                orientation="unknown",
                 provider_order=order if isinstance(order, int) and order >= 0 else None,
-                kind=(
-                    label.strip().lower().replace(" ", "_")
-                    if isinstance(label, str) and label.strip()
-                    else "text"
-                ),
+                kind=kind,
             )
         )
     return regions
@@ -223,12 +351,6 @@ def _ocr_regions(raw_ocr: object, *, width_px: int, height_px: int) -> list[RawR
     polygons = _sequence(raw_ocr.get("rec_polys"), "rec_polys")
     texts = _sequence(raw_ocr.get("rec_texts"), "rec_texts")
     scores = _sequence(raw_ocr.get("rec_scores"), "rec_scores")
-    angles_value = raw_ocr.get("textline_orientation_angles", [])
-    angles = (
-        _sequence(angles_value, "textline_orientation_angles")
-        if angles_value is not None
-        else []
-    )
     if not (len(polygons) == len(texts) == len(scores)):
         raise IncompatibleBackendError(
             "PaddleOCR rec_polys, rec_texts, and rec_scores lengths differ. "
@@ -241,14 +363,8 @@ def _ocr_regions(raw_ocr: object, *, width_px: int, height_px: int) -> list[RawR
     ):
         if not isinstance(text, str):
             raise IncompatibleBackendError(f"PaddleOCR rec_texts[{index}] is not text")
-        angle = angles[index] if index < len(angles) else None
-        text_orientation = (
-            "vertical"
-            if angle in {90, 270, -90, -270}
-            else "horizontal"
-            if angle in {0, 180, -180}
-            else "unknown"
-        )
+        if not text.strip():
+            continue
         regions.append(
             RawRegion(
                 polygon=_polygon_or_box(
@@ -256,7 +372,9 @@ def _ocr_regions(raw_ocr: object, *, width_px: int, height_px: int) -> list[RawR
                 ),
                 text=text,
                 confidence=confidence(score),
-                orientation=text_orientation,
+                # Paddle exposes only a 0/1 rotation class for 0/180 degrees,
+                # not horizontal-versus-vertical writing direction.
+                orientation="unknown",
             )
         )
     return regions

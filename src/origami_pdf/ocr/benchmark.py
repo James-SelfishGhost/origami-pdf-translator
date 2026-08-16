@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .base import OCRBackend
-from .models import BackendMetadata, OCRPage, Polygon
+from .models import BackendMetadata, OCRPage, OCRRegion, Polygon
 
 
 class BackendBenchmark(BaseModel):
@@ -21,12 +23,16 @@ class BackendBenchmark(BaseModel):
     region_count: int = Field(ge=0)
     character_error_rate: float | None = Field(default=None, ge=0.0)
     region_recall: float | None = Field(default=None, ge=0.0, le=1.0)
+    false_region_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    reading_order_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+    mean_polygon_iou: float | None = Field(default=None, ge=0.0, le=1.0)
+    peak_rss_mib: float | None = Field(default=None, ge=0.0)
 
 
 class BenchmarkReport(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    schema_version: int = Field(default=1, ge=1)
+    schema_version: int = Field(default=2, ge=1)
     page_count: int = Field(ge=0)
     truth_region_count: int | None = Field(default=None, ge=0)
     results: tuple[BackendBenchmark, ...]
@@ -42,32 +48,80 @@ class BenchmarkReport(BaseModel):
         lines = [
             f"OCR benchmark: {self.page_count} page(s)",
             "",
-            "Backend | Runtime (s) | Regions | CER | Region recall",
-            "--- | ---: | ---: | ---: | ---:",
+            (
+                "Backend | Runtime (s) | Peak RSS (MiB) | Regions | CER | "
+                "Region recall | False region rate | Reading order | Mean IoU"
+            ),
+            "--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---:",
         ]
         for result in self.results:
-            cer = (
-                "n/a"
-                if result.character_error_rate is None
-                else f"{result.character_error_rate:.4f}"
-            )
-            recall = (
-                "n/a" if result.region_recall is None else f"{result.region_recall:.4f}"
+            rss = (
+                "n/a" if result.peak_rss_mib is None else f"{result.peak_rss_mib:.1f}"
             )
             lines.append(
-                f"{result.backend} | {result.runtime_seconds:.4f} | "
-                f"{result.region_count} | {cer} | {recall}"
+                f"{result.backend} | {result.runtime_seconds:.4f} | {rss} | "
+                f"{result.region_count} | "
+                f"{_format_ratio(result.character_error_rate)} | "
+                f"{_format_ratio(result.region_recall)} | "
+                f"{_format_ratio(result.false_region_rate)} | "
+                f"{_format_ratio(result.reading_order_accuracy)} | "
+                f"{_format_ratio(result.mean_polygon_iou)}"
             )
         lines.extend(
             [
                 "",
                 (
-                    "No automatic winner is selected. Compare speed, segmentation, "
-                    "text accuracy, and region recall for the target documents."
+                    "No automatic winner is selected. Compare speed, memory, "
+                    "segmentation, text accuracy, region coverage, and reading "
+                    "order for the target documents."
+                ),
+                (
+                    "Caveat: runtime includes lazy model loading plus every "
+                    "selected page; interpret it with each backend's recorded "
+                    "config tier. Peak RSS is the sequential benchmark "
+                    "process high-water mark, so later backends include models "
+                    "left resident by earlier backends and are not isolated "
+                    "memory measurements. Paddle's 0/1 textline-orientation "
+                    "output describes 0/180-degree rotation, so this adapter "
+                    "cannot derive writing direction and its vertical-page "
+                    "reading order is adapter-limited."
                 ),
             ]
         )
         return "\n".join(lines)
+
+
+class BackendRun(BaseModel):
+    """Already-produced backend output ready for scoring without re-running.
+
+    `runtime_seconds` and `peak_rss_mib` are recorded by the caller (for
+    example from the run manifest of the process that produced `pages`);
+    evaluation never fabricates them.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    metadata: BackendMetadata
+    pages: tuple[OCRPage, ...]
+    runtime_seconds: float = Field(ge=0.0)
+    peak_rss_mib: float | None = Field(default=None, ge=0.0)
+
+
+def canonicalize_text(text: str) -> str:
+    """Canonicalize text for segmentation-neutral CER comparison.
+
+    Applies Unicode NFC normalization, then drops every whitespace code point
+    (ASCII spaces, tabs, newlines, and the ideographic space U+3000). OCR
+    backends disagree about where regions and lines split and about inserted
+    spacing, so after canonicalization the character error rate measures
+    character accuracy independent of segmentation choices.
+    """
+
+    return "".join(
+        character
+        for character in unicodedata.normalize("NFC", text)
+        if not character.isspace()
+    )
 
 
 def character_error_rate(truth: str, prediction: str) -> float:
@@ -106,47 +160,21 @@ def region_recall(
 
     if not 0.0 <= iou_threshold <= 1.0:
         raise ValueError("iou_threshold must be in [0, 1]")
-    truth_regions = [region for page in truth_pages for region in page.regions]
-    if not truth_regions:
+    truth_total = sum(len(page.regions) for page in truth_pages)
+    if truth_total == 0:
         return 1.0
-    predicted_by_page = {
-        page.page_index: tuple(page.regions) for page in predicted_pages
-    }
-    matched = 0
-    for truth_page in truth_pages:
-        predictions = predicted_by_page.get(truth_page.page_index, ())
-        adjacency: list[list[int]] = []
-        for truth_region in truth_page.regions:
-            scored = [
-                (polygon_iou(truth_region.polygon, predicted.polygon), index)
-                for index, predicted in enumerate(predictions)
-            ]
-            adjacency.append(
-                [
-                    index
-                    for score, index in sorted(scored, reverse=True)
-                    if score + 1e-12 >= iou_threshold
-                ]
+    predicted_by_page = {page.page_index: page.regions for page in predicted_pages}
+    matched = sum(
+        len(
+            _page_matches(
+                page.regions,
+                predicted_by_page.get(page.page_index, ()),
+                iou_threshold,
             )
-        matched += _maximum_bipartite_matches(adjacency)
-    return matched / len(truth_regions)
-
-
-def _maximum_bipartite_matches(adjacency: list[list[int]]) -> int:
-    prediction_matches: dict[int, int] = {}
-
-    def augment(truth_index: int, seen: set[int]) -> bool:
-        for prediction_index in adjacency[truth_index]:
-            if prediction_index in seen:
-                continue
-            seen.add(prediction_index)
-            previous_truth = prediction_matches.get(prediction_index)
-            if previous_truth is None or augment(previous_truth, seen):
-                prediction_matches[prediction_index] = truth_index
-                return True
-        return False
-
-    return sum(augment(truth_index, set()) for truth_index in range(len(adjacency)))
+        )
+        for page in truth_pages
+    )
+    return matched / truth_total
 
 
 def polygon_iou(first: Polygon, second: Polygon) -> float:
@@ -160,6 +188,136 @@ def polygon_iou(first: Polygon, second: Polygon) -> float:
     return intersection_area / union if union > 0.0 else 0.0
 
 
+def process_peak_rss_mib() -> float | None:
+    """Return this process's kernel-recorded peak RSS in MiB.
+
+    `ru_maxrss` is reported in bytes on macOS and in kibibytes on Linux; both
+    are converted. Returns None where the `resource` module is unavailable.
+    In-process peaks are monotonic, so a backend measured later in the same
+    process inherits earlier peaks; run backends in separate processes (or
+    inject a recorded value) for strict per-backend attribution.
+    """
+
+    try:
+        import resource
+    except ImportError:  # pragma: no cover - non-POSIX platforms only
+        return None
+    peak = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    if sys.platform == "darwin":
+        return peak / (1024.0 * 1024.0)
+    return peak / 1024.0
+
+
+def evaluate_predictions(
+    backend: str,
+    metadata: BackendMetadata,
+    predictions: Sequence[OCRPage],
+    *,
+    runtime_seconds: float,
+    truth: Sequence[OCRPage] | None = None,
+    peak_rss_mib: float | None = None,
+    iou_threshold: float = 0.5,
+) -> BackendBenchmark:
+    """Score already-produced OCR pages without re-running the backend.
+
+    Truth pages, when provided, must align one-to-one with the predictions:
+    identical page indexes in the same order, one shared document, and
+    matching page dimensions and source-image hashes. Text accuracy compares
+    `canonicalize_text` document text, so region and line segmentation never
+    changes the character error rate. Task metrics use a maximum one-to-one
+    polygon matching at `iou_threshold`:
+
+    - `region_recall`: matched truth regions / all truth regions.
+    - `false_region_rate`: unmatched predicted regions / all predicted
+      regions (0.0 when nothing was predicted).
+    - `reading_order_accuracy`: concordant ordered pairs of matched regions /
+      all ordered pairs, per page (vacuously 1.0 below two matches).
+    - `mean_polygon_iou`: matched IoU summed over all truth regions, so every
+      missed truth region honestly contributes 0.0.
+
+    `runtime_seconds` and `peak_rss_mib` are recorded exactly as supplied by
+    the caller. Without truth every accuracy metric is None (unscored), never
+    fabricated. No winner is derived.
+    """
+
+    if not 0.0 <= iou_threshold <= 1.0:
+        raise ValueError("iou_threshold must be in [0, 1]")
+    predicted_pages = tuple(predictions)
+    _validate_page_sequence(predicted_pages, label=f"{backend} prediction")
+    truth_pages = tuple(truth) if truth is not None else None
+    character_error: float | None = None
+    recall: float | None = None
+    false_rate: float | None = None
+    order_accuracy: float | None = None
+    mean_iou: float | None = None
+    if truth_pages is not None:
+        _validate_page_sequence(truth_pages, label="truth")
+        _validate_alignment(truth_pages, predicted_pages, backend=backend)
+        character_error = character_error_rate(
+            _document_text(truth_pages), _document_text(predicted_pages)
+        )
+        recall, false_rate, order_accuracy, mean_iou = _task_metrics(
+            truth_pages, predicted_pages, iou_threshold
+        )
+    return BackendBenchmark(
+        backend=backend,
+        metadata=metadata,
+        runtime_seconds=runtime_seconds,
+        region_count=sum(len(page.regions) for page in predicted_pages),
+        character_error_rate=character_error,
+        region_recall=recall,
+        false_region_rate=false_rate,
+        reading_order_accuracy=order_accuracy,
+        mean_polygon_iou=mean_iou,
+        peak_rss_mib=peak_rss_mib,
+    )
+
+
+def evaluate_backend_runs(
+    runs: Mapping[str, BackendRun],
+    *,
+    truth: Sequence[OCRPage] | None = None,
+    iou_threshold: float = 0.5,
+) -> BenchmarkReport:
+    """Score persisted per-backend OCR outputs into one comparable report.
+
+    Every backend run must cover the same page-index set so rows stay
+    directly comparable. Runtime and peak RSS come from each `BackendRun` as
+    recorded by the caller. No backend is ranked or auto-selected.
+    """
+
+    if not runs:
+        raise ValueError("at least one backend run is required")
+    labels = list(runs)
+    reference_indexes = tuple(page.page_index for page in runs[labels[0]].pages)
+    truth_pages = tuple(truth) if truth is not None else None
+    results: list[BackendBenchmark] = []
+    for label in labels:
+        run = runs[label]
+        if tuple(page.page_index for page in run.pages) != reference_indexes:
+            raise ValueError("every backend run must cover the same page indexes")
+        results.append(
+            evaluate_predictions(
+                label,
+                run.metadata,
+                run.pages,
+                runtime_seconds=run.runtime_seconds,
+                truth=truth_pages,
+                peak_rss_mib=run.peak_rss_mib,
+                iou_threshold=iou_threshold,
+            )
+        )
+    return BenchmarkReport(
+        page_count=len(reference_indexes),
+        truth_region_count=(
+            sum(len(page.regions) for page in truth_pages)
+            if truth_pages is not None
+            else None
+        ),
+        results=tuple(results),
+    )
+
+
 def benchmark_backends(
     backends: Mapping[str, OCRBackend],
     images: Sequence[Path],
@@ -169,8 +327,15 @@ def benchmark_backends(
     page_indexes: Sequence[int] | None = None,
     iou_threshold: float = 0.5,
     clock: Callable[[], float] = time.perf_counter,
+    rss_probe: Callable[[], float | None] | None = None,
 ) -> BenchmarkReport:
-    """Run every backend over the same pages without ranking or auto-selection."""
+    """Run every backend over the same pages without ranking or auto-selection.
+
+    `rss_probe`, when provided, is called after each backend finishes and its
+    value is recorded as that backend's `peak_rss_mib` (see
+    `process_peak_rss_mib` for an in-process probe and its attribution
+    caveat). Without a probe the field stays None.
+    """
 
     image_paths = tuple(Path(image) for image in images)
     indexes = (
@@ -204,23 +369,15 @@ def benchmark_backends(
             for page_index, image in zip(indexes, image_paths, strict=True)
         )
         elapsed = max(0.0, clock() - started)
-        prediction_text = _document_text(pages)
         results.append(
-            BackendBenchmark(
-                backend=label,
-                metadata=backend.metadata,
+            evaluate_predictions(
+                label,
+                backend.metadata,
+                pages,
                 runtime_seconds=elapsed,
-                region_count=sum(len(page.regions) for page in pages),
-                character_error_rate=(
-                    character_error_rate(_document_text(truth_pages), prediction_text)
-                    if truth_pages is not None
-                    else None
-                ),
-                region_recall=(
-                    region_recall(truth_pages, pages, iou_threshold=iou_threshold)
-                    if truth_pages is not None
-                    else None
-                ),
+                truth=truth_pages,
+                peak_rss_mib=rss_probe() if rss_probe is not None else None,
+                iou_threshold=iou_threshold,
             )
         )
     return BenchmarkReport(
@@ -246,11 +403,161 @@ def write_benchmark_results(
     _atomic_text(Path(summary_path), report.human_summary() + "\n")
 
 
+def _format_ratio(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4f}"
+
+
+def _validate_page_sequence(pages: Sequence[OCRPage], *, label: str) -> None:
+    indexes = [page.page_index for page in pages]
+    if indexes != sorted(set(indexes)):
+        raise ValueError(
+            f"{label} pages must have unique page indexes in ascending order"
+        )
+    if len({page.document_id for page in pages}) > 1:
+        raise ValueError(f"{label} pages must belong to a single document")
+
+
+def _validate_alignment(
+    truth_pages: Sequence[OCRPage],
+    predicted_pages: Sequence[OCRPage],
+    *,
+    backend: str,
+) -> None:
+    truth_indexes = [page.page_index for page in truth_pages]
+    predicted_indexes = [page.page_index for page in predicted_pages]
+    if truth_indexes != predicted_indexes:
+        raise ValueError(
+            f"truth page indexes must match {backend} prediction page indexes"
+        )
+    for truth_page, predicted_page in zip(truth_pages, predicted_pages, strict=True):
+        if truth_page.document_id != predicted_page.document_id:
+            raise ValueError(
+                f"truth and {backend} predictions must share one document_id"
+            )
+        if truth_page.source_image_sha256 != predicted_page.source_image_sha256:
+            raise ValueError(
+                f"truth page {truth_page.page_index} source_image_sha256 does not "
+                f"match {backend} predictions"
+            )
+        if (truth_page.width_px, truth_page.height_px) != (
+            predicted_page.width_px,
+            predicted_page.height_px,
+        ):
+            raise ValueError(
+                f"truth page {truth_page.page_index} dimensions do not match "
+                f"{backend} predictions"
+            )
+
+
+def _task_metrics(
+    truth_pages: Sequence[OCRPage],
+    predicted_pages: Sequence[OCRPage],
+    iou_threshold: float,
+) -> tuple[float, float, float, float]:
+    """Aggregate (recall, false-region rate, reading-order accuracy, mean IoU).
+
+    Reading-order pairs compare matched regions within one page: pages are
+    already totally ordered by page_index, and stored region order equals
+    reading order (an `OCRPage` invariant), so a pair is concordant when the
+    matched prediction indexes rise with the truth indexes. Mean IoU divides
+    by the total truth-region count so unmatched truth regions count as 0.0.
+    """
+
+    predicted_by_page = {page.page_index: page.regions for page in predicted_pages}
+    truth_total = 0
+    predicted_total = sum(len(page.regions) for page in predicted_pages)
+    matched_total = 0
+    iou_total = 0.0
+    concordant_pairs = 0
+    ordered_pairs = 0
+    for truth_page in truth_pages:
+        truth_total += len(truth_page.regions)
+        matches = _page_matches(
+            truth_page.regions,
+            predicted_by_page.get(truth_page.page_index, ()),
+            iou_threshold,
+        )
+        matched_total += len(matches)
+        iou_total += sum(iou for _, _, iou in matches)
+        for first in range(len(matches)):
+            for second in range(first + 1, len(matches)):
+                ordered_pairs += 1
+                if matches[first][1] < matches[second][1]:
+                    concordant_pairs += 1
+    recall = matched_total / truth_total if truth_total else 1.0
+    false_rate = (
+        (predicted_total - matched_total) / predicted_total if predicted_total else 0.0
+    )
+    order_accuracy = concordant_pairs / ordered_pairs if ordered_pairs else 1.0
+    mean_iou = min(1.0, iou_total / truth_total) if truth_total else 1.0
+    return recall, false_rate, order_accuracy, mean_iou
+
+
+def _page_matches(
+    truth_regions: Sequence[OCRRegion],
+    predicted_regions: Sequence[OCRRegion],
+    iou_threshold: float,
+) -> list[tuple[int, int, float]]:
+    """Maximum one-to-one (truth, prediction, IoU) matches above the threshold.
+
+    Candidate predictions are tried in descending-IoU order, so ties in
+    matching cardinality prefer higher-overlap pairs. The result is sorted by
+    truth index.
+    """
+
+    ious = [
+        [
+            polygon_iou(truth.polygon, predicted.polygon)
+            for predicted in predicted_regions
+        ]
+        for truth in truth_regions
+    ]
+    adjacency = [
+        [
+            index
+            for score, index in sorted(
+                ((row[index], index) for index in range(len(predicted_regions))),
+                reverse=True,
+            )
+            if score + 1e-12 >= iou_threshold
+        ]
+        for row in ious
+    ]
+    matching = _maximum_bipartite_matching(adjacency)
+    return sorted(
+        (truth_index, prediction_index, ious[truth_index][prediction_index])
+        for prediction_index, truth_index in matching.items()
+    )
+
+
+def _maximum_bipartite_matching(adjacency: list[list[int]]) -> dict[int, int]:
+    """Return a maximum prediction-index -> truth-index one-to-one matching."""
+
+    prediction_matches: dict[int, int] = {}
+
+    def augment(truth_index: int, seen: set[int]) -> bool:
+        for prediction_index in adjacency[truth_index]:
+            if prediction_index in seen:
+                continue
+            seen.add(prediction_index)
+            previous_truth = prediction_matches.get(prediction_index)
+            if previous_truth is None or augment(previous_truth, seen):
+                prediction_matches[prediction_index] = truth_index
+                return True
+        return False
+
+    for truth_index in range(len(adjacency)):
+        augment(truth_index, set())
+    return prediction_matches
+
+
 def _document_text(pages: Sequence[OCRPage]) -> str:
-    return "\n".join(
-        region.text
-        for page in sorted(pages, key=lambda item: item.page_index)
-        for region in page.regions
+    return canonicalize_text(
+        "".join(
+            region.text
+            for page in sorted(pages, key=lambda item: item.page_index)
+            for region in page.regions
+        )
     )
 
 
