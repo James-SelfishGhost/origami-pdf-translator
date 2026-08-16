@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+from ._mask_filter import max_filter_l_mask
 from .models import (
     CleanupRegion,
     NormalizedBox,
@@ -205,7 +206,7 @@ def _sample_background(
     region_id: str,
 ) -> int | tuple[int, ...]:
     filter_size = sample_margin_px * 2 + 1
-    expanded = hard_mask.filter(ImageFilter.MaxFilter(filter_size))
+    expanded = max_filter_l_mask(hard_mask, filter_size)
     sampling_mask = ImageChops.subtract(
         ImageChops.subtract(expanded, approved_union), exclusion_mask
     )

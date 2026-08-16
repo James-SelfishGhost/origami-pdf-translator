@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
+from ._mask_filter import max_filter_l_mask
 from .models import (
     NormalizedBox,
     NormalizedPoint,
@@ -513,9 +514,10 @@ def _reviewed_replacement_rectangle(
             "is too far from its source anchor"
         )
 
-    sample_mask_image = Image.fromarray(
-        own_source_mask.astype(np.uint8) * 255, mode="L"
-    ).filter(ImageFilter.MaxFilter(config.background_sample_margin_px * 2 + 1))
+    sample_mask_image = max_filter_l_mask(
+        Image.fromarray(own_source_mask.astype(np.uint8) * 255, mode="L"),
+        config.background_sample_margin_px * 2 + 1,
+    )
     sample_mask = np.asarray(sample_mask_image, dtype=np.uint8) > 0
     sample_mask &= ~all_source_mask
     sample_mask &= ~blocked_mask
@@ -738,9 +740,10 @@ def _expanded_horizontal_layout(
     if left_px >= right_px or top_px >= bottom_px:
         return None
 
-    sample_mask_image = Image.fromarray(
-        own_source_mask.astype(np.uint8) * 255, mode="L"
-    ).filter(ImageFilter.MaxFilter(config.background_sample_margin_px * 2 + 1))
+    sample_mask_image = max_filter_l_mask(
+        Image.fromarray(own_source_mask.astype(np.uint8) * 255, mode="L"),
+        config.background_sample_margin_px * 2 + 1,
+    )
     sample_mask = np.asarray(sample_mask_image, dtype=np.uint8) > 0
     sample_mask &= ~all_source_mask
     sample_mask &= ~blocked_mask
@@ -1100,8 +1103,8 @@ def _derive_source_colors(
     mask_image = Image.fromarray(
         own_source_mask.astype(np.uint8) * 255, mode="L"
     )
-    ring_image = mask_image.filter(
-        ImageFilter.MaxFilter(config.background_sample_margin_px * 2 + 1)
+    ring_image = max_filter_l_mask(
+        mask_image, config.background_sample_margin_px * 2 + 1
     )
     ring = np.asarray(ring_image, dtype=np.uint8) > 0
     ring &= ~all_source_mask

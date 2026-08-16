@@ -281,6 +281,41 @@ lands at exactly 6.0 pt. The minimum-size and visual-integrity gates were not
 waived, and the accepted risk that a repositioned label reads against the wrong
 crease is retained as a nonblocking review finding.
 
+## Deterministic rendering performance — 2026-08-16
+
+The accepted seven-page `render-packet` run initially took 552.06 seconds on the
+M5 Pro. This command consumes existing OCR, reviewed translations, scorecards,
+and post-clean OCR; it does not run YomiToku or an LLM. A full `cProfile` run
+took 575.323 seconds and attributed 522.253 seconds (90.8%) to 216 Pillow
+`ImageFilter.MaxFilter` calls over full 300 dpi page masks:
+
+| Caller | Calls | Cumulative time |
+|---|---:|---:|
+| cleanup background sampling | 92 | 227.968 s |
+| typesetting source-color sampling | 92 | 228.277 s |
+| reviewed replacement safety | 15 | 36.450 s |
+| verified horizontal expansion | 12 | 29.950 s |
+| visual-integrity fringe | 5 | 0.347 s |
+
+PDFium rasterization took 9.932 seconds, proof PDF assembly took 5.168 seconds,
+and whole-packet assembly took 0.611 seconds in that profile. OCR inference,
+network translation, and model startup were absent.
+
+The fix preserves Pillow's exact maximum-filter semantics but applies it only to
+the nonzero mask support plus the required kernel halo, with full-frame fallback
+where an exact crop is unavailable. Differential tests cover grayscale and
+binary masks, empty and one-pixel images, every page edge and corner, disjoint
+components, oversized kernels, and production cleanup polygons. The clean
+seven-page rerender then took 36.78 seconds, 15.0 times faster than the original
+observed run. It passed all 15 packet checks, and the translated PDF, source
+reference PDF, audit JSON, and report HTML remained byte-identical at their
+accepted hashes.
+
+**Decision:** keep this stage on the portable Pillow/NumPy CPU path. Metal/MPS
+or ROCm offload would not address a remaining measured bottleneck large enough
+to justify a second implementation. Evaluate bounded page concurrency only
+after the full-book scheduler exists and a new profile shows useful headroom.
+
 ## Legal and license constraints
 
 - Keep the project for private, authorized material unless rights are separately resolved.

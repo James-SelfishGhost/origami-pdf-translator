@@ -98,6 +98,15 @@ This proves those contracts on the macOS M5 Pro CPU profile for one seven-page
 sample. It is not full-book coverage, not production quality, and not evidence
 about Linux x86_64, an AMD GPU, or ROCm.
 
+The 2026-08-16 rendering profile also removed the apparent need for a
+platform-specific cleanup/typesetting accelerator. Full-frame Pillow mask
+dilation accounted for 522.253 of 575.323 profiled seconds. Exact
+support-bounded dilation kept the accepted packet artifacts byte-identical and
+reduced the clean render from 552.06 to 36.78 seconds on the M5 Pro. This is a
+portable Pillow/NumPy CPU optimization with differential pixel-equivalence
+tests, so it does not introduce Metal, MPS, ROCm, OpenCL, or Vulkan as a
+dependency. Linux CPU execution still requires its own on-device gate.
+
 ### Linux x86_64: Ryzen CPU and AMD GPU with 12+ GB VRAM
 
 This is the deployment target and a later physical-hardware verification gate. The exact processor, GPU model, Linux distribution, kernel, AMD driver, ROCm version, and device support status are not yet known.

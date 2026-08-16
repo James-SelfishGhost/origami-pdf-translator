@@ -255,8 +255,20 @@ and its static review report is `packet.report.html`
 - The assembled PDF keeps source page boxes and packet order, yields selectable
   English, and carries private metadata that records the source hash and no
   source path.
-- `uv run ruff check .`, `uv run pyright`, and `uv run pytest -q` (282 tests)
+- `uv run ruff check .`, `uv run pyright`, and `uv run pytest -q` (309 tests)
   pass on the M5 Pro.
+- A full packet render originally took 552.06 seconds. A `cProfile` run accounted
+  for 522.253 of 575.323 profiled seconds in 216 full-page Pillow
+  `ImageFilter.MaxFilter` calls used for mask dilation. Exact support-bounded
+  dilation reduced the same clean render to 36.78 seconds (15.0 times faster
+  than the original observed run) on the M5 Pro. All 15 checks still pass and
+  the translated PDF, reference PDF, audit JSON, and report HTML retain the
+  accepted hashes above. GPU offload is therefore not justified for this path.
+- `render-packet` now writes atomic `progress.json` state before and after each
+  page. `origami-pdf serve-run RUN_DIR` exposes that state through a loopback-only,
+  read-only dashboard with ordered page status and source/proof comparison. This
+  observability surface is not the Milestone 6 review editor: it cannot revise,
+  accept, reject, or waive anything.
 
 An independent, technically informed review followed the translated packet
 without consulting the Japanese source and accepted its usability and crops. It

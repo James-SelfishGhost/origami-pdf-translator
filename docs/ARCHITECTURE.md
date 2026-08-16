@@ -347,6 +347,7 @@ runs/<document-id>/
     packet.source-reference.pdf
     packet.audit.json
     packet.report.html
+    progress.json
     pages/
       page-XXXX/
         proof.pdf
@@ -503,6 +504,21 @@ post-clean raster residue and zero extractable Japanese Unicode; selectable
 English on every assembled page; and unchanged hashes for the source, every page
 input, and every proof PDF. The static review report is `packet.report.html`
 (SHA-256 `4dad27d36dc7ac5678533ebafe0848b48ba618f8a5293bca6371cc93033691be`).
+
+`render-packet` persists `packet/progress.json` atomically before page work,
+before each page render, after each page result, and after the final packet
+audit/report. The strict progress schema carries ordered page states
+(`pending`, `running`, `complete`, `needs_review`, or `failed`), stage text,
+timezone-aware timestamps, and only normalized relative artifact paths. It is
+operational evidence for monitoring and interrupted-run diagnosis, not an
+alternate success gate; `packet.audit.json` remains authoritative.
+
+The M5 Pro packet runtime is dominated by deterministic mask dilation, not OCR,
+PDF rasterization, assembly, or model inference. A 575.323-second profile
+attributed 522.253 seconds to 216 full-frame Pillow maximum filters. The same
+Pillow operation over an exact support-bounded region preserves every output
+pixel while reducing the accepted seven-page render from 552.06 to 36.78
+seconds. GPU-specific code is not part of this stage.
 This is aggregate evidence for one macOS CPU sample packet, not full-book or
 production acceptance.
 
@@ -519,6 +535,7 @@ origami-pdf benchmark-vision-crops OCR.json SOURCE.png --page ... --region ... -
 origami-pdf apply-revisions TRANSLATION.json REVISIONS.json ...
 origami-pdf render-page-proof SOURCE.pdf SOURCE.png OCR.json REVIEWED.json ...
 origami-pdf render-packet SOURCE.pdf SPEC.json --output-dir ...
+origami-pdf serve-run RUN_DIR --port ...
 ```
 
 `render-packet` is the packet boundary. Its strict spec names 6–10 unique source
@@ -536,6 +553,13 @@ image, proof PDF, and audit are written on every run — including runs where a
 page proof, the assembly, or a blocking check fails — and only then does the
 command exit non-zero with the failing checks on stdout. A blocked or failed
 packet is therefore as inspectable as a passing one.
+
+`serve-run` is a separate, loopback-only read surface over one selected run. It
+serves a defensive JSON projection and bounded in-memory PNG previews of
+confined single-page PDFs; it never executes artifact HTML or writes review
+state. The command supports live progress and historical packet fallback. The
+Milestone 6 editor remains deferred until the full-book contracts survive and
+will write the same revision files consumed by the CLI.
 
 Future orchestration may expose `translate`, `resume`, `review`, `audit`, and
 `assemble`, but it must not hide these persisted stage boundaries. Resume reads

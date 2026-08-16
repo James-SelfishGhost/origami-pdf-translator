@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pypdfium2 as pdfium
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw
 from pydantic import Field
 from pypdf import PdfReader
 from reportlab.lib.utils import ImageReader
@@ -16,6 +16,7 @@ from reportlab.pdfgen import canvas
 
 from origami_pdf.ocr import read_ocr_page
 
+from ._mask_filter import max_filter_l_mask
 from .cleanup import _cleanup_mask
 from .models import (
     CleanupRegion,
@@ -594,7 +595,7 @@ def audit_visual_integrity(
         # PDFium can antialias a geometrically clipped vector edge into the
         # immediately adjacent raster pixel. Only that fixed one-pixel fringe
         # is tolerated; geometry and protected-overlap audits remain exact.
-        raster_fringe_union = approved_union.filter(ImageFilter.MaxFilter(3))
+        raster_fringe_union = max_filter_l_mask(approved_union, 3)
         beyond_fringe = Image.composite(
             difference,
             Image.new(difference.mode, difference.size, 0),

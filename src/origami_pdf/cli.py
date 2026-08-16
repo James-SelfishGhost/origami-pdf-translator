@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 import typer
 
 from .config import PipelineConfig
+from .dashboard import HOST, serve_run
 from .manifest import DocumentManifest, RenderManifest, atomic_write_json
 from .ocr import (
     OCRBackend,
@@ -65,6 +66,10 @@ app = typer.Typer(
 SourceArgument = Annotated[
     Path,
     typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+]
+RunDirectoryArgument = Annotated[
+    Path,
+    typer.Argument(exists=True, file_okay=False, dir_okay=True, readable=True),
 ]
 RunRootOption = Annotated[
     Path, typer.Option("--run-root", help="Artifact root directory.")
@@ -1157,6 +1162,11 @@ def render_packet_command(
                 ],
                 "report": error.artifact.report_html,
                 "artifact": str(error.artifact_path),
+                "progress_error": (
+                    None
+                    if error.progress_error is None
+                    else str(error.progress_error)
+                ),
             }
         )
         raise typer.Exit(code=1) from error
@@ -1183,6 +1193,26 @@ def render_packet_command(
             "output_dir": str(Path(destination).expanduser().resolve()),
         }
     )
+
+
+@app.command("serve-run")
+def serve_run_command(
+    run_dir: RunDirectoryArgument,
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1, max=65535, help="Loopback TCP port."),
+    ] = 8000,
+) -> None:
+    """Serve a read-only local dashboard for one content-addressed run."""
+
+    typer.echo(f"Dashboard: http://{HOST}:{port}/")
+    typer.echo(f"Run: {run_dir.expanduser().resolve()}")
+    try:
+        serve_run(run_dir, port)
+    except KeyboardInterrupt:
+        typer.echo("Dashboard stopped.")
+    except (OSError, ValueError) as error:
+        raise _command_error(error, "RUN_DIR") from error
 
 
 if __name__ == "__main__":

@@ -29,6 +29,18 @@ from origami_pdf.manifest import (
     atomic_write_json,
 )
 from origami_pdf.ocr import OCRPage, read_ocr_page
+from origami_pdf.progress import (
+    PROGRESS_ARTIFACT_NAME,
+    Clock,
+    PageProgressState,
+    RunProgressState,
+    create_progress,
+    finalize_progress,
+    relative_artifact_path,
+    update_page_progress,
+    utc_now,
+    write_progress,
+)
 from origami_pdf.run import sha256_file
 from origami_pdf.translation import (
     TranslationArtifact,
@@ -398,17 +410,29 @@ class PacketArtifact(StrictModel):
 class PacketError(RuntimeError):
     """Raised after an incomplete or non-passing packet's evidence is persisted."""
 
-    def __init__(self, artifact: PacketArtifact, artifact_path: Path) -> None:
+    def __init__(
+        self,
+        artifact: PacketArtifact,
+        artifact_path: Path,
+        *,
+        progress_error: Exception | None = None,
+    ) -> None:
         self.artifact = artifact
         self.artifact_path = artifact_path
+        self.progress_error = progress_error
         blocking = [
             check.name
             for check in artifact.checks
             if check.blocking and check.status is not AuditStatus.PASS
         ]
+        detail = (
+            ""
+            if progress_error is None
+            else f"; final progress update failed: {progress_error}"
+        )
         super().__init__(
             f"packet audit status is {artifact.status}; "
-            f"blocking checks {blocking}; evidence persisted at {artifact_path}"
+            f"blocking checks {blocking}; evidence persisted at {artifact_path}{detail}"
         )
 
 
@@ -825,6 +849,7 @@ def render_packet(
     artifact_json: Path | None = None,
     report_html: Path | None = None,
     typeset_config: TypesetConfig | None = None,
+    clock: Clock = utc_now,
 ) -> PacketArtifact:
     """Render, assemble, audit, and report one ordered representative packet."""
 
@@ -864,11 +889,22 @@ def render_packet(
     )
     packet_pdf_path = destination_root / PACKET_PDF_NAME
     reference_pdf_path = destination_root / PACKET_SOURCE_PDF_NAME
+    progress_path = destination_root / PROGRESS_ARTIFACT_NAME
     _reject_output_collisions(
         (spec_path, decision_path, source, *_page_input_paths(resolutions)),
-        (artifact_path, report_path, packet_pdf_path, reference_pdf_path),
+        (
+            artifact_path,
+            report_path,
+            packet_pdf_path,
+            reference_pdf_path,
+            progress_path,
+        ),
     )
     destination_root.mkdir(parents=True, exist_ok=True)
+    progress = create_progress(
+        document_id, page_indexes, clock=clock, stage="preparing packet"
+    )
+    write_progress(progress_path, progress)
 
     loaded: dict[int, _LoadedPage] = {}
     input_problems: list[str] = []
@@ -900,22 +936,57 @@ def render_packet(
 
     results: list[PacketPageResult] = []
     for item in resolutions:
+        progress = update_page_progress(
+            progress,
+            item.page_index,
+            PageProgressState.RUNNING,
+            stage=f"rendering page {item.page_index + 1}",
+            clock=clock,
+        )
+        write_progress(progress_path, progress)
         revisions = tuple(
             revision
             for revision in decision.layout_revisions
             if revision.page_index == item.page_index
         )
-        results.append(
-            _render_page(
-                source,
-                item,
-                loaded.get(item.page_index),
-                destination_root,
-                revisions,
-                typeset_config,
-                observed_residue.get(item.page_index, ()),
-            )
+        result = _render_page(
+            source,
+            item,
+            loaded.get(item.page_index),
+            destination_root,
+            revisions,
+            typeset_config,
+            observed_residue.get(item.page_index, ()),
         )
+        results.append(result)
+        if result.status is AuditStatus.PASS:
+            page_state = PageProgressState.COMPLETE
+        elif result.audit is not None:
+            page_state = PageProgressState.NEEDS_REVIEW
+        else:
+            page_state = PageProgressState.FAILED
+        progress = update_page_progress(
+            progress,
+            item.page_index,
+            page_state,
+            stage=f"page {item.page_index + 1} {page_state.value}",
+            clock=clock,
+            source_artifact=_relative_progress_artifact(
+                result.source_reference_pdf, destination_root
+            ),
+            output_artifact=_relative_progress_artifact(
+                result.output_pdf, destination_root
+            ),
+            audit_artifact=_relative_progress_artifact(
+                result.proof_artifact_json, destination_root
+            ),
+            error=(
+                result.error or "page proof did not complete"
+                if page_state is PageProgressState.FAILED
+                else None
+            ),
+        )
+        write_progress(progress_path, progress)
 
     packet_pdf: Path | None = None
     reference_pdf: Path | None = None
@@ -989,6 +1060,35 @@ def render_packet(
     atomic_write_bytes(
         report_path, render_packet_report(artifact, report_path).encode("utf-8")
     )
+    if artifact.status is AuditStatus.PASS:
+        final_status = RunProgressState.COMPLETE
+    elif any(page.state is PageProgressState.FAILED for page in progress.pages):
+        final_status = RunProgressState.FAILED
+    else:
+        final_status = RunProgressState.NEEDS_REVIEW
+    final_stage = {
+        RunProgressState.COMPLETE: "packet complete",
+        RunProgressState.NEEDS_REVIEW: "review required",
+        RunProgressState.FAILED: "packet failed",
+    }[final_status]
+    try:
+        progress = finalize_progress(
+            progress,
+            result_artifact=_relative_progress_artifact(
+                artifact_path, destination_root
+            ),
+            report_artifact=_relative_progress_artifact(report_path, destination_root),
+            stage=final_stage,
+            final_status=final_status,
+            clock=clock,
+        )
+        write_progress(progress_path, progress)
+    except (OSError, ValueError) as progress_error:
+        if artifact.status is not AuditStatus.PASS:
+            raise PacketError(
+                artifact, artifact_path, progress_error=progress_error
+            ) from progress_error
+        raise
     if artifact.status is not AuditStatus.PASS:
         raise PacketError(artifact, artifact_path)
     return artifact
@@ -1944,6 +2044,17 @@ def _reject_output_collisions(inputs: Sequence[Path], outputs: Sequence[Path]) -
     )
     if collisions:
         raise ValueError(f"packet outputs would overwrite inputs: {collisions}")
+
+
+def _relative_progress_artifact(
+    path: str | Path | None, destination_root: Path
+) -> str | None:
+    if path is None:
+        return None
+    try:
+        return relative_artifact_path(path, destination_root)
+    except ValueError:
+        return None
 
 
 def _candidate(spec_root: Path, path: Path) -> Path:

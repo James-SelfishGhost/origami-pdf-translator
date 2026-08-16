@@ -666,6 +666,69 @@ def test_page_failure_persists_inspectable_packet_evidence(
     assert Path(artifact.report_html or "").is_file()
 
 
+
+def test_render_packet_persists_page_progress_before_and_after_each_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from origami_pdf.progress import RunProgressState
+    from origami_pdf.progress import write_progress as atomic_progress_write
+
+    source_pdf, spec_path = build_packet_inputs(tmp_path)
+    stub_render_page_proof(monkeypatch)
+    snapshots: list[dict[str, Any]] = []
+
+    def capture(path: Path, progress: Any) -> bool:
+        snapshots.append(progress.model_dump(mode="json"))
+        return atomic_progress_write(path, progress)
+
+    monkeypatch.setattr(packet_module, "write_progress", capture)
+    artifact = render_packet(source_pdf, spec_path, tmp_path / "packet")
+
+    assert artifact.status is AuditStatus.PASS
+    assert [page["state"] for page in snapshots[0]["pages"]] == [
+        "pending"
+    ] * len(PACKET_PAGES)
+    assert [snapshot["pages"][0]["state"] for snapshot in snapshots[:3]] == [
+        "pending",
+        "running",
+        "complete",
+    ]
+    for page_index in PACKET_PAGES:
+        observed = [
+            snapshot["pages"][page_index]["state"]
+            for snapshot in snapshots
+        ]
+        assert "running" in observed
+        assert observed[-1] == "complete"
+    assert snapshots[-1]["status"] == RunProgressState.COMPLETE.value
+    assert snapshots[-1]["result_artifact"] == "packet.audit.json"
+    assert snapshots[-1]["report_artifact"] == "packet.report.html"
+
+
+def test_failed_packet_retains_audit_when_final_progress_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from origami_pdf.progress import RunProgressState
+    from origami_pdf.progress import write_progress as atomic_progress_write
+
+    source_pdf, spec_path = build_packet_inputs(tmp_path)
+    stub_render_page_proof(monkeypatch, failing_pages=frozenset({2}))
+    output_dir = tmp_path / "packet"
+
+    def fail_final(path: Path, progress: Any) -> bool:
+        if progress.status is not RunProgressState.RUNNING:
+            raise OSError("progress disk unavailable")
+        return atomic_progress_write(path, progress)
+
+    monkeypatch.setattr(packet_module, "write_progress", fail_final)
+    with pytest.raises(PacketError) as raised:
+        render_packet(source_pdf, spec_path, output_dir)
+
+    assert isinstance(raised.value.progress_error, OSError)
+    assert "final progress update failed" in str(raised.value)
+    assert raised.value.artifact_path.is_file()
+    assert Path(raised.value.artifact.report_html or "").is_file()
+
 def test_missing_page_source_image_still_persists_ordered_packet_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
