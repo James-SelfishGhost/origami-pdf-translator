@@ -6,8 +6,8 @@ Origami PDF Translator targets **Python 3.12 managed by `uv`** on two platform f
 
 | Profile | Architecture | Hardware | Current verification state |
 |---|---|---|---|
-| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | Available for execution now |
-| Deployment | Linux on x86_64 | Ryzen CPU and an AMD GPU expected to have 12+ GB VRAM | Exact CPU, GPU, distribution, driver, and runtime remain to be verified on the target host |
+| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR packet and one-page cleanup/typesetting/audit sample verified; broader and production gates remain open |
+| Deployment | Linux on x86_64 | Ryzen CPU and an AMD GPU expected to have 12+ GB VRAM | Exact CPU, GPU, distribution, driver, runtime, and every project workflow remain unverified on the target host |
 
 The portable core is CPU-first. PDF inspection, page rendering, manifests, deterministic cleanup, vector typesetting, assembly, and audits must work without CUDA, Metal/MPS, ROCm, or an accelerator-specific Python wheel. CUDA is never a project requirement.
 
@@ -29,6 +29,16 @@ YomiToku lite is the provisional OCR default for the current sample on macOS CPU
 YomiToku's official README documents Linux, macOS, and Windows; a CPU-oriented lite mode (including an ONNX detector option); and CUDA 11.8 or newer for its documented GPU path. It does not document MPS, ROCm, or AMD GPU support. This is evidence for evaluating a portable CPU candidate, not evidence that the project adapter or the target AMD host has passed verification.
 
 Both OCR candidates install as pinned optional extras (`uv sync --extra ocr-yomitoku`, `uv sync --extra ocr-paddle`). PyPI publishes `paddlepaddle==3.3.1` CPython 3.12 wheels for macOS arm64 and manylinux x86_64, and `paddleocr[doc-parser]==3.7.0` is pure Python. On the seven-page M5 Pro CPU packet, YomiToku lite completed OCR in 10.81 seconds and peaked at 3.19 GiB isolated RSS; PaddleOCR took 165.51 seconds and peaked at 42.36 GiB. This selects YomiToku only for the current Mac/sample gate. A resolvable Linux wheel does not prove practical memory use, OCR quality, or AMD/ROCm compatibility. Every real run records effective profile toggles, runtime package versions, and byte-computed checksums from a stable post-load model-cache snapshot. These are reproducibility records, not a pre-download authenticity guarantee.
+
+The controlled `benchmark-vision-crops` path adds no local vision-model
+accelerator claim. On the M5 Pro, local CPU work generated bounded crop pairs,
+validated strict schemas and provenance, enforced request/run budgets, and
+maintained the content-hash cache; inference ran remotely through OpenRouter.
+All retained sample reports explicitly record non-ZDR routing. The aggregate
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`
+contains 65 unique attempts, 26 successes, 39 failures, and $0.04309195 actual
+network cost. This is M5 workflow evidence only; it says nothing about Linux,
+ROCm, an AMD GPU, or local vision inference.
 
 ## Environment detection
 
@@ -56,6 +66,21 @@ This is the current development and executable verification profile.
 - Record unified-memory pressure and peak process memory for model-backed stages. Available system memory is not equivalent to dedicated model memory.
 
 A component that lacks a verified MPS path remains valid only if its CPU path works or the component reports itself unavailable and another configured adapter can satisfy the stage.
+
+Recorded M5 CPU evidence also covers the first accepted cleanup/typesetting
+sample. PDF page 13 is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
+(SHA-256 `733f3fd5e467091a4e7e78782ae9f409b91f315c288d6583daebcc9951f503`);
+its schema-4 audit is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013/audit.json`
+(SHA-256 `49cab7b4b3029f40baff1734fb26a9505cc610d2aebd311669b3b0dca6d31aaf`).
+All 10 blocking audits pass: 22 placements/38 dispositions; 6–14.5 pt fonts;
+four expanded boxes; two preserved markers protected in place; minimum contrast
+5.1053:1; and no visual/protected overlap. The YomiToku CPU audit processed 38
+OCR regions in 4.675220125 seconds with zero Japanese residue. This proves those
+contracts on one M5 CPU page only. PDF page 74 remains blocked by
+valley/mountain micro-label geometry; the complete representative packet and
+full-book paths have not passed.
 
 ### Linux x86_64: Ryzen CPU and AMD GPU with 12+ GB VRAM
 
@@ -109,7 +134,13 @@ The same core contract tests and smoke scenarios must cover both profiles:
 5. deterministic cleanup, searchable vector typesetting, assembly, and audit; and
 6. restart/resume without repeating completed work.
 
-Only the macOS M5 Pro profile can be executed in the current development environment. Linux x86_64 CPU behavior and any AMD/ROCm acceleration remain acceptance gates to run on the eventual target hardware. Until those runs are recorded, documentation and release notes must label Linux/ROCm support as unverified rather than inferred.
+Only the macOS M5 Pro profile can be executed in the current development
+environment. Its recorded evidence is limited to the cited OCR packet,
+crop-benchmark control path, and page-13 cleanup/typesetting/audit sample. Linux
+x86_64 CPU behavior and any AMD/ROCm acceleration remain acceptance gates to run
+on the eventual target hardware. Until those runs are recorded, documentation
+and release notes must label Linux/ROCm support as unverified rather than
+inferred.
 
 ## Evidence boundary
 

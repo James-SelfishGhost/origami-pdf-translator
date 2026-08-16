@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Annotated, Literal
 
+import numpy as np
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 from pypdf import PdfReader, PdfWriter
@@ -18,7 +19,16 @@ from origami_pdf.translation import TranslationArtifact
 
 from .audit import AuditReport, AuditStatus, audit_pdf
 from .cleanup import clean_page
-from .models import Disposition, RegionDisposition, SourcePolygon, TextPlacement
+from .models import (
+    CleanupRegion,
+    Disposition,
+    NormalizedBox,
+    ProtectedMarker,
+    RegionDisposition,
+    ResolvedTextPlacement,
+    SourcePolygon,
+    TextPlacement,
+)
 from .typeset import TypesetConfig, typeset_page
 
 _JAPANESE_PATTERN = re.compile(
@@ -29,7 +39,7 @@ _JAPANESE_PATTERN = re.compile(
 class PageProofArtifact(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    schema_version: Literal[2] = 2
+    schema_version: Literal[4] = 4
     document_id: Sha256
     source_image_sha256: Sha256
     output_pdf_sha256: Sha256
@@ -37,7 +47,7 @@ class PageProofArtifact(BaseModel):
     cleaned_image: str
     output_pdf: str
     source_reference_pdf: str
-    placements: tuple[TextPlacement, ...]
+    placements: tuple[ResolvedTextPlacement, ...]
     dispositions: tuple[RegionDisposition, ...]
     audit: AuditReport
 
@@ -91,7 +101,9 @@ def render_page_proof(
         raise ValueError("identity mismatch: " + "; ".join(identity_mismatches))
     with Image.open(source_image) as source_opened:
         source_opened.load()
-        source_image_size = source_opened.size
+        source_rgb = source_opened.convert("RGB")
+        source_image_size = source_rgb.size
+        source_pixels = np.asarray(source_rgb, dtype=np.uint8)
     if source_image_size != (ocr_page.width_px, ocr_page.height_px):
         raise ValueError(
             "source image dimensions do not match OCR canonical dimensions: "
@@ -114,31 +126,99 @@ def render_page_proof(
             f"translation/OCR region mismatch: missing={missing}, extra={extra}"
         )
 
-    translated_regions = tuple(
-        region for region in ocr_page.regions if _JAPANESE_PATTERN.search(region.text)
-    )
-    if not translated_regions:
-        raise ValueError("OCR page contains no Japanese regions to replace")
-    translated_source_regions = tuple(
-        SourcePolygon.from_region(region) for region in translated_regions
-    )
-    placements = tuple(
-        TextPlacement.from_models(region, result_by_region[region.region_id])
-        for region in translated_regions
-    )
-    placement_by_id = {placement.region_id: placement for placement in placements}
-    dispositions = tuple(
-        RegionDisposition.from_placement(
-            placement_by_id[region.region_id],
-            page_index=ocr_page.page_index,
-        )
-        if region.region_id in placement_by_id
-        else RegionDisposition(
-            region_id=region.region_id,
-            page_index=ocr_page.page_index,
-            disposition=Disposition.PRESERVED,
-        )
+    japanese_region_ids = {
+        region.region_id
         for region in ocr_page.regions
+        if _JAPANESE_PATTERN.search(region.text)
+    }
+    if not japanese_region_ids:
+        raise ValueError("OCR page contains no Japanese regions to replace")
+
+    placements_list: list[TextPlacement] = []
+    translated_source_regions_list: list[SourcePolygon] = []
+    cleanup_regions_list: list[CleanupRegion] = []
+    dispositions_list: list[RegionDisposition] = []
+    for region in ocr_page.regions:
+        result = result_by_region[region.region_id]
+        review = getattr(result, "review", None)
+        review_status = getattr(review, "status", None)
+        if (
+            getattr(result, "needs_review", False)
+            or review_status == "needs_review"
+        ):
+            raise ValueError(
+                f"translation for region {region.region_id!r} needs review"
+            )
+        if review_status == "false_positive":
+            evidence = "; ".join(
+                str(finding.message) for finding in getattr(review, "findings", ())
+            )
+            dispositions_list.append(
+                RegionDisposition(
+                    region_id=region.region_id,
+                    page_index=ocr_page.page_index,
+                    disposition=Disposition.FALSE_POSITIVE,
+                    evidence=evidence,
+                )
+            )
+            continue
+        if region.region_id in japanese_region_ids:
+            placement = TextPlacement.from_models(region, result)
+            marker = _detect_protected_marker(
+                source_pixels,
+                SourcePolygon.from_region(region),
+                source_text=region.text,
+                english=placement.english,
+            )
+            if marker is not None:
+                if marker.evidence == "matched_token":
+                    if marker.token is None:
+                        raise ValueError("matched marker token evidence is missing")
+                    if marker.edge == "leading":
+                        english = placement.english.removeprefix(marker.token).strip()
+                    else:
+                        english = placement.english.removesuffix(marker.token).strip()
+                    placement = placement.model_copy(update={"english": english})
+                placement = placement.model_copy(
+                    update={
+                        "protected_marker": marker,
+                        "alignment": (
+                            "right" if marker.edge == "trailing" else "left"
+                        ),
+                    }
+                )
+            placements_list.append(placement)
+            source_region = SourcePolygon.from_region(region)
+            translated_source_regions_list.append(source_region)
+            cleanup_regions_list.append(
+                CleanupRegion.from_source(
+                    source_region,
+                    excluded_boxes=(
+                        (marker.box,) if marker is not None else ()
+                    ),
+                )
+            )
+            dispositions_list.append(
+                RegionDisposition.from_placement(
+                    placement,
+                    page_index=ocr_page.page_index,
+                )
+            )
+            continue
+        dispositions_list.append(
+            RegionDisposition(
+                region_id=region.region_id,
+                page_index=ocr_page.page_index,
+                disposition=Disposition.PRESERVED,
+            )
+        )
+    placements = tuple(placements_list)
+    translated_source_regions = tuple(translated_source_regions_list)
+    dispositions = tuple(dispositions_list)
+    cleanup_regions = tuple(cleanup_regions_list)
+    translated_region_ids = {region.region_id for region in translated_source_regions}
+    protected_source_regions = tuple(
+        region for region in source_regions if region.region_id not in translated_region_ids
     )
 
     destination = Path(output_pdf)
@@ -196,16 +276,19 @@ def render_page_proof(
         )
     clean_page(
         source_image,
-        translated_source_regions,
+        cleanup_regions,
         cleaned_image,
     )
-    typeset_page(
+    resolved_typeset_config = typeset_config or TypesetConfig()
+    typeset_result = typeset_page(
+        source_image,
         cleaned_image,
         placements,
         destination,
         page_box.width_pt,
         page_box.height_pt,
-        config=typeset_config,
+        protected_regions=protected_source_regions,
+        config=resolved_typeset_config,
     )
     _write_single_page_reference(Path(source_pdf), ocr_page.page_index, reference_pdf)
     if (
@@ -218,14 +301,22 @@ def render_page_proof(
         reference_pdf,
         destination,
         dispositions,
+        typeset_result.placements,
         source_regions=source_regions,
         source_image=source_image,
-        approved_regions=translated_source_regions,
+        cleanup_regions=cleanup_regions,
+        replacement_boxes=tuple(
+            placement.replacement_box for placement in typeset_result.placements
+        ),
+        protected_regions=protected_source_regions,
         raster_ocr_json=post_clean_ocr_json,
         raster_document_id=audited_output_sha256,
         raster_page_index=0,
         raster_width_px=ocr_page.width_px,
         raster_height_px=ocr_page.height_px,
+        minimum_font_size_pt=max(
+            6.0, resolved_typeset_config.minimum_font_size_pt
+        ),
     )
     if (
         sha256_file(Path(source_pdf)) != source_document_id
@@ -242,7 +333,7 @@ def render_page_proof(
         cleaned_image=str(cleaned_image),
         output_pdf=str(destination),
         source_reference_pdf=str(reference_pdf),
-        placements=placements,
+        placements=typeset_result.placements,
         dispositions=dispositions,
         audit=audit,
     )
@@ -250,6 +341,258 @@ def render_page_proof(
     if audit.status is not AuditStatus.PASS:
         raise ProofAuditError(artifact, artifact_destination)
     return artifact
+
+
+def _detect_protected_marker(
+    source_pixels: np.ndarray,
+    region: SourcePolygon,
+    *,
+    source_text: str,
+    english: str,
+) -> ProtectedMarker | None:
+    source_stripped = source_text.strip()
+    english_stripped = english.strip()
+    matched_token: Literal["◀", "▶"] | None = None
+    matched_edge: Literal["leading", "trailing"] | None = None
+    for edge in ("leading", "trailing"):
+        source_token = (
+            source_stripped[0] if edge == "leading" else source_stripped[-1]
+        )
+        english_token = (
+            english_stripped[0] if edge == "leading" else english_stripped[-1]
+        )
+        if source_token == "◀" and english_token == "◀":
+            matched_token = "◀"
+            matched_edge = edge
+            break
+        if source_token == "▶" and english_token == "▶":
+            matched_token = "▶"
+            matched_edge = edge
+            break
+
+    height, width = source_pixels.shape[:2]
+    bounds = region.polygon.bounds
+    region_left = round(bounds[0] * (width - 1))
+    region_top = round(bounds[1] * (height - 1))
+    region_right = round(bounds[2] * (width - 1)) + 1
+    region_bottom = round(bounds[3] * (height - 1)) + 1
+    search_padding = 18
+    left = max(0, region_left - search_padding)
+    top = max(0, region_top - search_padding)
+    right = min(width, region_right + search_padding)
+    bottom = min(height, region_bottom + search_padding)
+    crop = source_pixels[top:bottom, left:right]
+    saturation = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(
+        np.int16
+    )
+    saturated = saturation >= 40
+    components = _connected_components(saturated)
+    candidates: list[
+        tuple[
+            Literal["leading", "trailing"],
+            tuple[int, int, int, int],
+            list[tuple[int, int]],
+        ]
+    ] = []
+    edge_span = max(4, round((region_right - region_left) * 0.2))
+    for component in components:
+        if not 8 <= len(component) <= 500:
+            continue
+        xs = [point[0] + left for point in component]
+        ys = [point[1] + top for point in component]
+        component_box = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+        component_width = component_box[2] - component_box[0]
+        component_height = component_box[3] - component_box[1]
+        if (
+            component_width < 4
+            or component_height < 4
+            or component_width > 48
+            or component_height > 48
+        ):
+            continue
+        edge: Literal["leading", "trailing"] | None = None
+        if component_box[2] <= region_left + edge_span:
+            edge = "leading"
+        elif component_box[0] >= region_right - edge_span:
+            edge = "trailing"
+        if edge is not None:
+            candidates.append((edge, component_box, component))
+
+    evidence: Literal["matched_token", "image_inferred"]
+    if matched_edge is not None:
+        candidates = [candidate for candidate in candidates if candidate[0] == matched_edge]
+        if len(candidates) != 1:
+            raise ValueError(
+                f"region {region.region_id!r} has ambiguous or missing saturated "
+                f"component for matched marker {matched_token!r}"
+            )
+        evidence = "matched_token"
+    else:
+        candidates = [
+            candidate
+            for candidate in candidates
+            if (
+                candidate[0] == "leading"
+                and candidate[1][0] <= region_left
+            )
+            or (
+                candidate[0] == "trailing"
+                and candidate[1][2] >= region_right
+            )
+        ]
+        if not candidates:
+            return None
+        if len(candidates) != 1:
+            raise ValueError(
+                f"region {region.region_id!r} has ambiguous saturated edge components"
+            )
+        evidence = "image_inferred"
+
+    edge, component_box, saturated_core = candidates[0]
+    core_pixels = np.asarray(
+        [crop[y, x] for x, y in saturated_core], dtype=np.uint8
+    )
+    component_rgb = tuple(
+        round(value)
+        for value in np.median(core_pixels.astype(np.int16), axis=0)
+    )
+    component = _grow_marker_component(crop, saturated_core)
+    grown_xs = [point[0] + left for point in component]
+    grown_ys = [point[1] + top for point in component]
+    component_box = (
+        min(grown_xs),
+        min(grown_ys),
+        max(grown_xs) + 1,
+        max(grown_ys) + 1,
+    )
+    if (
+        component_box[2] - component_box[0] > 48
+        or component_box[3] - component_box[1] > 48
+    ):
+        raise ValueError(
+            f"region {region.region_id!r} marker growth reached adjacent content"
+        )
+    shape = _classify_marker_shape(component)
+    safe_padding = 2
+    box = NormalizedBox(
+        left=max(0, component_box[0] - safe_padding) / width,
+        top=max(0, component_box[1] - safe_padding) / height,
+        right=min(width, component_box[2] + safe_padding) / width,
+        bottom=min(height, component_box[3] + safe_padding) / height,
+    )
+    return ProtectedMarker(
+        token=matched_token,
+        edge=edge,
+        box=box,
+        component_bbox_px=component_box,
+        component_rgb=component_rgb,
+        saturated_pixel_count=len(saturated_core),
+        component_pixel_count=len(component),
+        shape=shape,
+        evidence=evidence,
+    )
+
+
+def _grow_marker_component(
+    crop: np.ndarray, saturated_core: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    core_pixels = np.asarray(
+        [crop[y, x] for x, y in saturated_core], dtype=np.int16
+    )
+    seed_color = np.median(core_pixels, axis=0)
+    core_xs = [point[0] for point in saturated_core]
+    core_ys = [point[1] for point in saturated_core]
+    margin = 16
+    left = max(0, min(core_xs) - margin)
+    top = max(0, min(core_ys) - margin)
+    right = min(crop.shape[1], max(core_xs) + margin + 1)
+    bottom = min(crop.shape[0], max(core_ys) + margin + 1)
+    window = crop[top:bottom, left:right].astype(np.int16)
+    background = np.median(window.reshape(-1, 3), axis=0)
+    seed_chroma = seed_color[:, None] - seed_color[None, :]
+    pair = np.unravel_index(np.argmax(np.abs(seed_chroma)), seed_chroma.shape)
+    chroma_sign = 1 if seed_chroma[pair] > 0 else -1
+
+    def compatible(x: int, y: int) -> bool:
+        pixel = crop[y, x].astype(np.int16)
+        if np.max(np.abs(pixel - background)) < 12:
+            return False
+        chroma = int(pixel[pair[0]]) - int(pixel[pair[1]])
+        background_chroma = (
+            round(background[pair[0]])
+            - round(background[pair[1]])
+        )
+        return (chroma - background_chroma) * chroma_sign >= 2
+
+    grown = set(saturated_core)
+    stack = list(saturated_core)
+    while stack:
+        current_x, current_y = stack.pop()
+        for neighbor_y in range(
+            max(top, current_y - 1), min(bottom, current_y + 2)
+        ):
+            for neighbor_x in range(
+                max(left, current_x - 1), min(right, current_x + 2)
+            ):
+                point = (neighbor_x, neighbor_y)
+                if point in grown or not compatible(neighbor_x, neighbor_y):
+                    continue
+                grown.add(point)
+                stack.append(point)
+    if any(
+        x in {left, right - 1} or y in {top, bottom - 1}
+        for x, y in grown
+    ):
+        raise ValueError("marker growth reached its bounded scan margin")
+    return sorted(grown)
+
+
+def _connected_components(mask: np.ndarray) -> list[list[tuple[int, int]]]:
+    height, width = mask.shape
+    visited = np.zeros_like(mask, dtype=bool)
+    components: list[list[tuple[int, int]]] = []
+    for y in range(height):
+        for x in range(width):
+            if not mask[y, x] or visited[y, x]:
+                continue
+            stack = [(x, y)]
+            visited[y, x] = True
+            component: list[tuple[int, int]] = []
+            while stack:
+                current_x, current_y = stack.pop()
+                component.append((current_x, current_y))
+                for neighbor_y in range(max(0, current_y - 1), min(height, current_y + 2)):
+                    for neighbor_x in range(max(0, current_x - 1), min(width, current_x + 2)):
+                        if (
+                            mask[neighbor_y, neighbor_x]
+                            and not visited[neighbor_y, neighbor_x]
+                        ):
+                            visited[neighbor_y, neighbor_x] = True
+                            stack.append((neighbor_x, neighbor_y))
+            components.append(component)
+    return components
+
+
+def _classify_marker_shape(
+    component: list[tuple[int, int]],
+) -> Literal["left_triangle", "right_triangle", "unclassified"]:
+    xs = [point[0] for point in component]
+    left = min(xs)
+    right = max(xs)
+    if right == left:
+        return "unclassified"
+    third = max(1, (right - left + 1) // 3)
+    left_count = sum(x < left + third for x in xs)
+    right_count = sum(x > right - third for x in xs)
+    if left_count * 4 <= right_count * 3:
+        return "left_triangle"
+    if right_count * 4 <= left_count * 3:
+        return "right_triangle"
+    return "unclassified"
+
+
+
+
 
 
 def _write_single_page_reference(

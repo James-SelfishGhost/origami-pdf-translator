@@ -14,7 +14,9 @@ if TYPE_CHECKING:
     from .workflow import TranslationArtifact
 
 CriterionStatus = Literal["pass", "fail", "not_applicable"]
-TranslationDisposition = Literal["accepted", "revised", "needs_review"]
+TranslationDisposition = Literal[
+    "accepted", "revised", "needs_review", "false_positive"
+]
 CriticalSemanticErrorCategory = Literal[
     "fold_direction_or_type",
     "reference_point",
@@ -66,7 +68,9 @@ class RegionTranslationScore(StrictModel):
             "natural concise English": self.natural_concise_english,
             "safe region length": self.safe_region_length,
         }
-        failed = [name for name, criterion in criteria.items() if criterion.status == "fail"]
+        failed = [
+            name for name, criterion in criteria.items() if criterion.status == "fail"
+        ]
 
         if self.disposition in {"accepted", "revised"}:
             if self.critical_errors:
@@ -78,6 +82,10 @@ class RegionTranslationScore(StrictModel):
                     "regions with failed criteria must be needs_review: "
                     + ", ".join(failed)
                 )
+        if self.disposition == "false_positive" and self.critical_errors:
+            raise ValueError(
+                "false-positive regions cannot carry critical semantic errors"
+            )
         return self
 
 
@@ -125,7 +133,7 @@ def audit_translation_scorecard(
     artifact: TranslationArtifact,
     scorecard: TranslationScorecard,
 ) -> None:
-    """Verify scorecard identity and preservation against accepted English."""
+    """Verify scorecard identity and preservation against reviewed results."""
 
     identity_mismatches: list[str] = []
     if scorecard.document_id != artifact.document_id:
@@ -154,8 +162,25 @@ def audit_translation_scorecard(
     scores_by_region = {score.region_id: score for score in scorecard.regions}
     for result in artifact.result.results:
         score = scores_by_region[result.region_id]
+        review_status = result.review.status if result.review is not None else None
+        if score.disposition == "false_positive":
+            if review_status != "false_positive" or result.english is not None:
+                raise ValueError(
+                    f"false-positive score for region {result.region_id} does not "
+                    "match a reviewed false-positive translation result"
+                )
+            continue
+        if review_status == "false_positive":
+            raise ValueError(
+                f"false-positive region {result.region_id} cannot be scored as "
+                f"{score.disposition}"
+            )
         if score.disposition == "needs_review":
             continue
+        if result.english is None:
+            raise ValueError(
+                f"accepted translation for region {result.region_id} has no English"
+            )
         absent_tokens = [
             token for token in result.preserve_tokens if token not in result.english
         ]

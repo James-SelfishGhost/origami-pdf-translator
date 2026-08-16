@@ -10,10 +10,12 @@ from pydantic import ValidationError
 from origami_pdf.translation import (
     CriticalSemanticError,
     RegionTranslationScore,
+    ReviewerFinding,
     TranslationArtifact,
     TranslationBatchResult,
     TranslationCriterion,
     TranslationResult,
+    TranslationReview,
     TranslationScorecard,
     TranslatorProvenance,
     audit_translation_scorecard,
@@ -57,13 +59,34 @@ def region_score(
 
 
 def translation_artifact(
-    *, english: str = "Fold to A, leaving 10 mm."
+    *,
+    english: str | None = "Fold to A, leaving 10 mm.",
+    false_positive: bool = False,
 ) -> TranslationArtifact:
     provenance = TranslatorProvenance(
         requested_model="provider/model",
         resolved_model="provider/model-version",
         provider="provider",
         prompt_version="v1",
+    )
+    review = (
+        TranslationReview(
+            status="false_positive",
+            model="reviewer/model",
+            provider="provider",
+            findings=[
+                ReviewerFinding(
+                    region_id="r1",
+                    severity="warning",
+                    category="visual_evidence",
+                    message="The crop shows a diagram marker rather than text.",
+                    suggested_english=None,
+                    requires_human_review=False,
+                )
+            ],
+        )
+        if false_positive
+        else None
     )
     result = TranslationResult(
         region_id="r1",
@@ -76,6 +99,7 @@ def translation_artifact(
         needs_review=False,
         review_reason=None,
         translator=provenance,
+        review=review,
     )
     batch = TranslationBatchResult(
         requested_region_ids=["r1"],
@@ -196,6 +220,50 @@ def test_audit_accepts_passing_reviewed_artifact() -> None:
     assert audit_translation_scorecard(artifact, reviewed) is None
     assert reviewed.schema_version == 1
     assert reviewed.regions[0].disposition == "accepted"
+
+
+def test_false_positive_score_cannot_carry_critical_error() -> None:
+    critical = CriticalSemanticError(
+        category="reference_point",
+        description="The crop remains semantically ambiguous.",
+    )
+
+    with pytest.raises(ValidationError, match="cannot carry critical"):
+        region_score(
+            "r1",
+            disposition="false_positive",
+            critical_errors=[critical],
+        )
+
+
+def test_false_positive_score_requires_matching_resolved_review() -> None:
+    failed_inapplicable_criterion = region_score(
+        "r1",
+        disposition="false_positive",
+        fold_type_and_direction=criterion("fail"),
+    )
+    false_positive_scorecard = scorecard(
+        regions=[failed_inapplicable_criterion]
+    )
+    false_positive_artifact = translation_artifact(
+        english=None,
+        false_positive=True,
+    )
+
+    assert (
+        audit_translation_scorecard(
+            false_positive_artifact,
+            false_positive_scorecard,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="cannot be scored as accepted"):
+        audit_translation_scorecard(false_positive_artifact, scorecard())
+    with pytest.raises(ValueError, match="does not match"):
+        audit_translation_scorecard(
+            translation_artifact(),
+            false_positive_scorecard,
+        )
 
 
 def test_scorecard_round_trips_strictly(tmp_path: Path) -> None:

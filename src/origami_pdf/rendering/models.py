@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import StrEnum
-from math import isfinite
+from math import ceil, floor, isfinite
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -64,6 +65,24 @@ class NormalizedPolygon(RenderingModel):
                 points.append(NormalizedPoint(x=float(x), y=float(y)))
         return cls(points=tuple(points))
 
+class NormalizedBox(RenderingModel):
+    left: float
+    top: float
+    right: float
+    bottom: float
+
+    @model_validator(mode="after")
+    def validate_box(self) -> NormalizedBox:
+        coordinates = (self.left, self.top, self.right, self.bottom)
+        if not all(isfinite(value) for value in coordinates):
+            raise ValueError("replacement box coordinates must be finite")
+        if not all(0.0 <= value <= 1.0 for value in coordinates):
+            raise ValueError("replacement box coordinates must be normalized to [0, 1]")
+        if self.left >= self.right or self.top >= self.bottom:
+            raise ValueError("replacement box must have positive width and height")
+        return self
+
+
 
 class SourcePolygon(RenderingModel):
     region_id: str = Field(min_length=1)
@@ -79,6 +98,49 @@ class SourcePolygon(RenderingModel):
         )
 
 
+class ProtectedMarker(RenderingModel):
+    token: Literal["◀", "▶"] | None = None
+    edge: Literal["leading", "trailing"]
+    box: NormalizedBox
+    component_bbox_px: tuple[int, int, int, int]
+    component_rgb: tuple[int, int, int]
+    saturated_pixel_count: int = Field(ge=1)
+    component_pixel_count: int = Field(ge=1)
+    shape: Literal["left_triangle", "right_triangle", "unclassified"]
+    evidence: Literal["matched_token", "image_inferred"]
+
+    @model_validator(mode="after")
+    def validate_evidence(self) -> ProtectedMarker:
+        if self.evidence == "matched_token" and self.token is None:
+            raise ValueError("matched marker evidence requires an arrow token")
+        if self.evidence == "image_inferred" and self.token is not None:
+            raise ValueError("image-inferred marker evidence cannot infer a token")
+        if any(not 0 <= channel <= 255 for channel in self.component_rgb):
+            raise ValueError("marker RGB channels must be in [0, 255]")
+        return self
+
+
+class CleanupRegion(RenderingModel):
+    region_id: str = Field(min_length=1)
+    page_index: int = Field(ge=0)
+    polygon: NormalizedPolygon
+    excluded_boxes: tuple[NormalizedBox, ...] = ()
+
+    @classmethod
+    def from_source(
+        cls,
+        region: SourcePolygon,
+        *,
+        excluded_boxes: tuple[NormalizedBox, ...] = (),
+    ) -> CleanupRegion:
+        return cls(
+            region_id=region.region_id,
+            page_index=region.page_index,
+            polygon=region.polygon,
+            excluded_boxes=excluded_boxes,
+        )
+
+
 class TextPlacement(RenderingModel):
     region_id: str = Field(min_length=1)
     polygon: NormalizedPolygon
@@ -86,6 +148,8 @@ class TextPlacement(RenderingModel):
     disposition: Literal["translated"] = "translated"
     font_size_pt: float | None = Field(default=None, gt=0)
     alignment: Literal["left", "center", "right"] = "left"
+    orientation: Literal["horizontal", "vertical", "unknown"] = "horizontal"
+    protected_marker: ProtectedMarker | None = None
 
     @model_validator(mode="after")
     def validate_english(self) -> TextPlacement:
@@ -114,12 +178,52 @@ class TextPlacement(RenderingModel):
             region_id=region_id,
             polygon=NormalizedPolygon.from_value(region.polygon),
             english=str(english),
+            orientation=getattr(region, "orientation", "horizontal"),
         )
+
+
+class ResolvedTextPlacement(RenderingModel):
+    region_id: str = Field(min_length=1)
+    polygon: NormalizedPolygon
+    english: str = Field(min_length=1)
+    disposition: Literal["translated"] = "translated"
+    font_size_pt: float = Field(gt=0)
+    alignment: Literal["left", "center", "right"]
+    orientation: Literal["horizontal", "vertical"]
+    rotation_degrees: Literal[0, -90]
+    replacement_box: NormalizedBox
+    text_rgb: tuple[int, int, int]
+    background_rgb: tuple[int, int, int]
+    source_height_font_cap_pt: float = Field(ge=6)
+    protected_marker: ProtectedMarker | None = None
+
+    @model_validator(mode="after")
+    def validate_layout(self) -> ResolvedTextPlacement:
+        if not self.english.strip():
+            raise ValueError("resolved placement English text must not be blank")
+        expected_rotation = -90 if self.orientation == "vertical" else 0
+        if self.rotation_degrees != expected_rotation:
+            raise ValueError(
+                "resolved placement rotation does not match its orientation"
+            )
+        if any(
+            not 0 <= channel <= 255
+            for color in (self.text_rgb, self.background_rgb)
+            for channel in color
+        ):
+            raise ValueError("resolved RGB channels must be in [0, 255]")
+        return self
+
+
+class TypesetResult(RenderingModel):
+    output_pdf: Path
+    placements: tuple[ResolvedTextPlacement, ...]
 
 
 class Disposition(StrEnum):
     TRANSLATED = "translated"
     PRESERVED = "preserved"
+    FALSE_POSITIVE = "false_positive"
     REMOVED = "removed"
 
 
@@ -128,14 +232,24 @@ class RegionDisposition(RenderingModel):
     page_index: int = Field(ge=0)
     disposition: Disposition
     english: str | None = None
+    evidence: str | None = None
 
     @model_validator(mode="after")
-    def validate_english(self) -> RegionDisposition:
+    def validate_content(self) -> RegionDisposition:
         if self.disposition is Disposition.TRANSLATED:
             if self.english is None or not self.english.strip():
                 raise ValueError("translated regions require non-blank English text")
+            if self.evidence is not None:
+                raise ValueError(
+                    "translated regions cannot carry false-positive evidence"
+                )
         elif self.english is not None:
             raise ValueError("only translated regions may carry English text")
+        if self.disposition is Disposition.FALSE_POSITIVE:
+            if self.evidence is None or not self.evidence.strip():
+                raise ValueError("false-positive regions require evidence")
+        elif self.evidence is not None:
+            raise ValueError("only false-positive regions may carry evidence")
         return self
 
     @classmethod
@@ -166,6 +280,8 @@ def coerce_text_placement(placement: TextPlacement | Any) -> TextPlacement:
         disposition=getattr(placement, "disposition", "translated"),
         font_size_pt=getattr(placement, "font_size_pt", None),
         alignment=getattr(placement, "alignment", "left"),
+        orientation=getattr(placement, "orientation", "horizontal"),
+        protected_marker=getattr(placement, "protected_marker", None),
     )
 
 
@@ -173,6 +289,27 @@ def _signed_area(points: Sequence[NormalizedPoint]) -> float:
     return 0.5 * sum(
         first.x * second.y - second.x * first.y
         for first, second in zip(points, (*points[1:], points[0]), strict=True)
+    )
+
+
+def normalized_box_pixel_bounds(
+    size: tuple[int, int], box: NormalizedBox
+) -> tuple[int, int, int, int]:
+    width, height = size
+
+    def floor_edge(value: float) -> int:
+        nearest = round(value)
+        return nearest if abs(value - nearest) <= 1e-7 else floor(value)
+
+    def ceil_edge(value: float) -> int:
+        nearest = round(value)
+        return nearest if abs(value - nearest) <= 1e-7 else ceil(value)
+
+    return (
+        max(0, floor_edge(box.left * width)),
+        max(0, floor_edge(box.top * height)),
+        min(width, ceil_edge(box.right * width)),
+        min(height, ceil_edge(box.bottom * height)),
     )
 
 

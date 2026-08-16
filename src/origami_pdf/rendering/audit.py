@@ -7,18 +7,22 @@ from pathlib import Path
 from typing import Any, cast
 
 import pypdfium2 as pdfium
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 from pydantic import Field
 from pypdf import PdfReader
 
 from origami_pdf.ocr import read_ocr_page
 
-from .cleanup import _polygon_mask
+from .cleanup import _cleanup_mask
 from .models import (
+    CleanupRegion,
+    NormalizedBox,
     RegionDisposition,
     RenderingModel,
+    ResolvedTextPlacement,
     SourcePolygon,
     coerce_source_polygon,
+    normalized_box_pixel_bounds,
 )
 
 
@@ -64,23 +68,34 @@ def audit_pdf(
     source_pdf: str | Path,
     output_pdf: str | Path,
     changed_regions: Iterable[RegionDisposition],
+    resolved_placements: Iterable[ResolvedTextPlacement],
     *,
     source_regions: Iterable[SourcePolygon | object] | None = None,
     source_image: str | Path | None = None,
-    approved_regions: Iterable[SourcePolygon | object] | None = None,
+    cleanup_regions: Iterable[CleanupRegion | SourcePolygon | object] | None = None,
+    replacement_boxes: Iterable[NormalizedBox] | None = None,
+    protected_regions: Iterable[SourcePolygon | object] | None = None,
     raster_ocr_json: str | Path | None = None,
     raster_document_id: str | None = None,
     raster_page_index: int | None = None,
     raster_width_px: int | None = None,
     raster_height_px: int | None = None,
     box_tolerance_pt: float = 0.01,
+    minimum_font_size_pt: float = 6.0,
 ) -> AuditReport:
     dispositions = tuple(changed_regions)
+    placements = tuple(resolved_placements)
     expected_regions = (
         None
         if source_regions is None
         else tuple(coerce_source_polygon(region) for region in source_regions)
     )
+    protected = (
+        None
+        if protected_regions is None
+        else tuple(coerce_source_polygon(region) for region in protected_regions)
+    )
+    boxes = None if replacement_boxes is None else tuple(replacement_boxes)
     checks = (
         audit_readability(output_pdf),
         audit_page_boxes(source_pdf, output_pdf, tolerance_pt=box_tolerance_pt),
@@ -94,7 +109,15 @@ def audit_pdf(
             expected_height_px=raster_height_px,
         ),
         audit_region_dispositions(dispositions, expected_regions),
-        audit_visual_integrity(source_image, output_pdf, approved_regions),
+        audit_minimum_font_size(placements, minimum_font_size_pt),
+        audit_text_contrast(placements),
+        audit_protected_overlap(placements, protected),
+        audit_visual_integrity(
+            source_image,
+            output_pdf,
+            cleanup_regions,
+            boxes,
+        ),
     )
     return AuditReport(status=_overall_status(checks), checks=checks)
 
@@ -360,22 +383,163 @@ def audit_region_dispositions(
     )
 
 
+def audit_text_contrast(
+    placements: Sequence[ResolvedTextPlacement],
+    minimum_ratio: float = 4.5,
+) -> AuditCheck:
+    if minimum_ratio <= 1:
+        raise ValueError("minimum text contrast ratio must be above 1")
+    failing = sorted(
+        (
+            placement.region_id,
+            round(
+                _contrast_ratio(placement.text_rgb, placement.background_rgb), 2
+            ),
+        )
+        for placement in placements
+        if _contrast_ratio(placement.text_rgb, placement.background_rgb)
+        < minimum_ratio
+    )
+    if failing:
+        return AuditCheck(
+            name="text_contrast",
+            status=AuditStatus.FAIL,
+            blocking=True,
+            message=(
+                f"resolved text/background contrast below {minimum_ratio:g}: "
+                f"{failing}"
+            ),
+        )
+    return AuditCheck(
+        name="text_contrast",
+        status=AuditStatus.PASS,
+        blocking=True,
+        message=(
+            f"all {len(placements)} placements meet {minimum_ratio:g}:1 contrast"
+        ),
+    )
+
+
+def _contrast_ratio(
+    first: tuple[int, int, int], second: tuple[int, int, int]
+) -> float:
+    def luminance(color: tuple[int, int, int]) -> float:
+        channels = [
+            channel / 255 / 12.92
+            if channel / 255 <= 0.04045
+            else ((channel / 255 + 0.055) / 1.055) ** 2.4
+            for channel in color
+        ]
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    lighter, darker = sorted((luminance(first), luminance(second)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def audit_minimum_font_size(
+    placements: Sequence[ResolvedTextPlacement], minimum_font_size_pt: float = 6.0
+) -> AuditCheck:
+    if minimum_font_size_pt < 6.0:
+        raise ValueError("minimum font-size audit cannot be configured below 6 pt")
+    undersized = sorted(
+        (placement.region_id, placement.font_size_pt)
+        for placement in placements
+        if placement.font_size_pt < minimum_font_size_pt
+    )
+    if undersized:
+        return AuditCheck(
+            name="minimum_resolved_font_size",
+            status=AuditStatus.FAIL,
+            blocking=True,
+            message=(
+                f"resolved placements below {minimum_font_size_pt:g} pt: {undersized}"
+            ),
+        )
+    return AuditCheck(
+        name="minimum_resolved_font_size",
+        status=AuditStatus.PASS,
+        blocking=True,
+        message=(
+            f"all {len(placements)} resolved placements are at least "
+            f"{minimum_font_size_pt:g} pt"
+        ),
+    )
+
+
+def audit_protected_overlap(
+    placements: Sequence[ResolvedTextPlacement],
+    protected_regions: Sequence[SourcePolygon] | None,
+) -> AuditCheck:
+    if protected_regions is None:
+        return AuditCheck(
+            name="protected_region_overlap",
+            status=AuditStatus.NOT_RUN,
+            blocking=True,
+            message="protected OCR polygons are required for overlap auditing",
+        )
+    overlaps = [
+        (placement.region_id, protected.region_id)
+        for placement in placements
+        for protected in protected_regions
+        if _box_polygon_overlap_area(
+            placement.replacement_box,
+            tuple((point.x, point.y) for point in protected.polygon.points),
+        )
+        > 1e-12
+    ]
+    marker_count = 0
+    for placement in placements:
+        marker = placement.protected_marker
+        if marker is None:
+            continue
+        marker_count += 1
+        if _box_box_overlap_area(placement.replacement_box, marker.box) > 1e-12:
+            overlaps.append(
+                (placement.region_id, f"{placement.region_id}#protected-marker")
+            )
+    overlaps.sort()
+    if overlaps:
+        return AuditCheck(
+            name="protected_region_overlap",
+            status=AuditStatus.FAIL,
+            blocking=True,
+            message=f"replacement boxes overlap protected OCR polygons: {overlaps}",
+        )
+    return AuditCheck(
+        name="protected_region_overlap",
+        status=AuditStatus.PASS,
+        blocking=True,
+        message=(
+            f"zero overlaps across {len(placements)} replacement boxes, "
+            f"{len(protected_regions)} protected OCR polygons, and "
+            f"{marker_count} exact marker boxes"
+        ),
+    )
+
+
 def audit_visual_integrity(
     source_image: str | Path | None = None,
     output_pdf: str | Path | None = None,
-    approved_regions: Iterable[SourcePolygon | object] | None = None,
+    cleanup_regions: Iterable[CleanupRegion | SourcePolygon | object] | None = None,
+    replacement_boxes: Iterable[NormalizedBox] | None = None,
 ) -> AuditCheck:
-    if source_image is None or output_pdf is None or approved_regions is None:
+    if (
+        source_image is None
+        or output_pdf is None
+        or cleanup_regions is None
+        or replacement_boxes is None
+    ):
         return AuditCheck(
             name="visual_integrity_outside_masks",
             status=AuditStatus.NOT_RUN,
             blocking=True,
             message=(
-                "source image, final PDF, and approved masks are required for "
-                "a decoded-pixel visual-integrity comparison"
+                "source image, final PDF, cleanup masks, and replacement boxes are "
+                "required for a decoded-pixel visual-integrity comparison"
             ),
         )
-    regions = tuple(coerce_source_polygon(region) for region in approved_regions)
+    regions = tuple(_coerce_cleanup_region(region) for region in cleanup_regions)
+    boxes = tuple(replacement_boxes)
     try:
         with Image.open(source_image) as source_opened:
             source_opened.load()
@@ -392,7 +556,11 @@ def audit_visual_integrity(
     approved_union = Image.new("L", source.size, 0)
     for region in regions:
         approved_union = ImageChops.lighter(
-            approved_union, _polygon_mask(source.size, region)
+            approved_union, _cleanup_mask(source.size, region)
+        )
+    for box in boxes:
+        approved_union = ImageChops.lighter(
+            approved_union, _replacement_box_mask(source.size, box)
         )
     difference = ImageChops.difference(source, output)
     outside_mask = ImageChops.invert(approved_union)
@@ -402,6 +570,19 @@ def audit_visual_integrity(
         outside_mask,
     )
     changed_bounds = outside_difference.getbbox()
+    tolerated_raster_fringe = False
+    if changed_bounds is not None:
+        # PDFium can antialias a geometrically clipped vector edge into the
+        # immediately adjacent raster pixel. Only that fixed one-pixel fringe
+        # is tolerated; geometry and protected-overlap audits remain exact.
+        raster_fringe_union = approved_union.filter(ImageFilter.MaxFilter(3))
+        beyond_fringe = Image.composite(
+            difference,
+            Image.new(difference.mode, difference.size, 0),
+            ImageChops.invert(raster_fringe_union),
+        )
+        changed_bounds = beyond_fringe.getbbox()
+        tolerated_raster_fringe = changed_bounds is None
     if changed_bounds is not None:
         return AuditCheck(
             name="visual_integrity_outside_masks",
@@ -411,14 +592,113 @@ def audit_visual_integrity(
                 f"final PDF raster changed outside approved masks at {changed_bounds}"
             ),
         )
+    fringe_message = (
+        " (including only the fixed one-pixel PDF rasterization fringe)"
+        if tolerated_raster_fringe
+        else ""
+    )
     return AuditCheck(
         name="visual_integrity_outside_masks",
         status=AuditStatus.PASS,
         blocking=True,
         message=(
-            f"final PDF raster is identical outside {len(regions)} approved masks"
+            "final PDF raster is identical outside "
+            f"{len(regions)} cleanup masks and {len(boxes)} replacement boxes"
+            f"{fringe_message}"
         ),
     )
+
+
+def _coerce_cleanup_region(
+    region: CleanupRegion | SourcePolygon | object,
+) -> CleanupRegion:
+    if isinstance(region, CleanupRegion):
+        return region
+    return CleanupRegion.from_source(coerce_source_polygon(region))
+
+
+def _replacement_box_mask(
+    size: tuple[int, int], box: NormalizedBox
+) -> Image.Image:
+    mask = Image.new("L", size, 0)
+    left, top, right, bottom = normalized_box_pixel_bounds(size, box)
+    ImageDraw.Draw(mask).rectangle(
+        (left, top, right - 1, bottom - 1),
+        fill=255,
+    )
+    return mask
+
+
+def _box_box_overlap_area(first: NormalizedBox, second: NormalizedBox) -> float:
+    width = min(first.right, second.right) - max(first.left, second.left)
+    height = min(first.bottom, second.bottom) - max(first.top, second.top)
+    if width <= 0 or height <= 0:
+        return 0.0
+    return width * height
+
+
+def _box_polygon_overlap_area(
+    box: NormalizedBox, polygon: tuple[tuple[float, float], ...]
+) -> float:
+    clipped = list(polygon)
+    boundaries = (
+        ("left", box.left),
+        ("right", box.right),
+        ("top", box.top),
+        ("bottom", box.bottom),
+    )
+    for boundary, value in boundaries:
+        clipped = _clip_polygon(clipped, boundary, value)
+        if len(clipped) < 3:
+            return 0.0
+    return abs(
+        sum(
+            first[0] * second[1] - second[0] * first[1]
+            for first, second in zip(
+                clipped, (*clipped[1:], clipped[0]), strict=True
+            )
+        )
+    ) / 2
+
+
+def _clip_polygon(
+    polygon: list[tuple[float, float]], boundary: str, value: float
+) -> list[tuple[float, float]]:
+    if not polygon:
+        return []
+
+    def inside(point: tuple[float, float]) -> bool:
+        if boundary == "left":
+            return point[0] >= value
+        if boundary == "right":
+            return point[0] <= value
+        if boundary == "top":
+            return point[1] >= value
+        return point[1] <= value
+
+    def intersection(
+        first: tuple[float, float], second: tuple[float, float]
+    ) -> tuple[float, float]:
+        if boundary in {"left", "right"}:
+            ratio = (value - first[0]) / (second[0] - first[0])
+            return value, first[1] + ratio * (second[1] - first[1])
+        ratio = (value - first[1]) / (second[1] - first[1])
+        return first[0] + ratio * (second[0] - first[0]), value
+
+    result: list[tuple[float, float]] = []
+    previous = polygon[-1]
+    previous_inside = inside(previous)
+    for current in polygon:
+        current_inside = inside(current)
+        if current_inside:
+            if not previous_inside:
+                result.append(intersection(previous, current))
+            result.append(current)
+        elif previous_inside:
+            result.append(intersection(previous, current))
+        previous = current
+        previous_inside = current_inside
+    return result
 
 
 def _rasterize_single_page_pdf(

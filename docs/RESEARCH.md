@@ -144,9 +144,10 @@ accepted glossary, neighboring-page policy, strict response schema, 8,192-token
 output allowance, and no images or hidden reasoning tokens.
 
 - `z-ai/glm-5.2` through StreamLake completed in 147.15 seconds. It used 18,204
-  prompt and 13,788 completion tokens and cost $0.0158245344. Independent review
-  accepted 130 regions, revised 28, and blocked 9 OCR-corrupted or
-  diagram-dependent regions.
+  prompt and 13,788 completion tokens and cost $0.0158245344. The initial
+  text-only independent review accepted 130 regions, revised 28, and blocked 9
+  OCR-corrupted or diagram-dependent regions before the crop-evidence phase
+  below.
 - `deepseek/deepseek-v4-flash-0731` completed 4/7 pages and 82/167 regions for
   $0.004746213 in retained artifacts. One recorded page took 275.66 seconds.
   Blocking the initially observed 4-token/s provider did not make the full packet
@@ -162,6 +163,43 @@ against those maxima, asks OpenRouter to sort eligible providers by throughput,
 and sends the same maxima as `provider.max_price`. This favors usable latency
 without silently removing the configured request and packet ceilings.
 
+### Controlled crop-vision benchmark — 2026-08-16
+
+`benchmark-vision-crops` was used only for the nine text-review regions that
+needed diagram or source-image evidence. For each named OCR region, it generated
+a bounded source/diagram crop pair locally; no full page was uploaded. Every
+candidate pinned an exact model, provider, endpoint tag, UTC pricing snapshot,
+input/output/reasoning prices, image-token accounting rule, and output-token
+parameter. The workflow required a timeout, strict response schema, local report
+validation, per-request and whole-run estimated/actual ceilings, and
+content-hash caching. Cache identity includes crop/request content, prompt/schema,
+route/prices, privacy mode, and output policy; an identical successful request
+does not make another network call.
+
+All runs explicitly used `--no-zdr` and record `zdr=false`. This is an
+acknowledged non-ZDR benchmark on rights-cleared crops, not a production privacy
+decision. The canonical aggregate is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`.
+It deduplicates one repeated request SHA-256 and records 65 unique attempts, 26
+successes, 39 failures, and $0.04309195 actual network cost.
+
+| Route | Crop result | Actual cost | Interpretation |
+|---|---:|---:|---|
+| `google/gemini-3.7-flash` / `google-ai-studio` | 9/9 strict-schema successes | $0.03016425 | Confirmed all nine final decisions |
+| `google/gemini-3.1-flash-lite` / `google-ai-studio` | 9/9 usable successes in v2 | $0.0073145 | Corroborating crop evidence; v1 also retained six provider-pin and three schema failures |
+| `google/gemini-2.5-flash` / `google-ai-studio` | 8 strict successes; 1 schema-invalid response safely rejected | $0.0056132 | Usable corroboration with one enforced schema failure |
+| `qwen/qwen3-vl-30b-a3b-instruct` / tested Alibaba, Novita, and Novita BF16 routes | 0/19; HTTP 404 | $0 | Availability evidence only |
+| `openai/gpt-5.6-luna` / tested OpenAI and Azure routes | 0/10; HTTP 404 | $0 | Availability evidence only |
+
+The final independent re-audit changed neither a decision nor English text and
+left no blocker. Across the seven pages, all 167 regions are now partitioned as
+130 accepted, 33 revised, 4 graphical `false_positive`, and 0 `needs_review`;
+no critical error was accepted. `false_positive` means the reviewed crop is a
+diagram mark rather than Japanese: its source pixels remain untouched, no mask
+is generated, and no English is placed. These findings are specific to the nine
+crops and do not establish full-page, full-book, or production quality for any
+vision model.
+
 ## Translation quality strategy
 
 A single Japanese-to-English call per text box will produce fluent but inconsistent instructions. The translation unit should be an ordered page or logical step group.
@@ -173,7 +211,8 @@ Each request should include:
 - preceding/following instructions;
 - the current origami glossary;
 - page title/model name;
-- a page image or selected crops when visual context matters;
+- selected, named source/diagram crop pairs when visual context matters; never a
+  full-page image;
 - explicit rules to preserve numbers, measurements, labels, and fold direction; and
 - a strict response schema with uncertainty and review fields.
 
@@ -212,6 +251,32 @@ Do not cover every OCR paragraph with an opaque rectangle. That would erase arro
 The second check catches Japanese that remains in page pixels. It will still have false negatives, so a page contact sheet and targeted human review remain required.
 
 Visual integrity should compare source and output outside the union of approved source-text masks and English replacement regions. Changes to step numbers, arrows, or fold lines outside those regions are failures.
+
+### First accepted cleanup/typesetting proof — PDF page 13
+
+The final sample proof is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
+(SHA-256 `733f3fd5e467091a4e7e7e78782ae9f409b91f315c288d6583daebcc9951f503`).
+Its schema-4 record is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013/audit.json`
+(SHA-256 `49cab7b4b3029f40baff1734fb26a9505cc610d2aebd311669b3b0dca6d31aaf`).
+All 10 blocking audits pass: readability and page boxes; extractable English;
+Unicode and raster residue; exact region dispositions; minimum font size;
+contrast; protected-region overlap; and visual integrity outside masks.
+
+The proof has 22 placements over 38 dispositions. Fonts range from 6 to 14.5 pt;
+four replacement boxes expand safely; two embedded markers are preserved and
+protected separately from their surrounding text; minimum measured contrast is
+5.1053:1; and there is no English/visual/protected overlap. The YomiToku CPU
+audit processed 38 OCR regions in 4.675220125 seconds and found zero Japanese
+residue. Crop-specific visual QA judged the result presentable. This demonstrates
+mixed-marker protection on one M5 Pro sample page, not general
+production readiness.
+
+PDF page 74 remains an explicit negative result. Its load-bearing
+valley/mountain micro-labels do not have a safe box or connector that can hold
+English at or above 6 pt without damaging diagram associations. The page must
+remain blocked; the minimum-size and visual-integrity gates are not waived.
 
 ## Legal and license constraints
 

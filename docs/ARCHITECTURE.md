@@ -131,6 +131,36 @@ the conservative sum of every cache miss, and enforce measured response cost
 after each page. Persist a valid response before reporting a missing-cost or
 ceiling failure so retry cannot duplicate that billable work.
 
+#### 5.7.1 Vision is a controlled crop benchmark, not a page route
+
+`benchmark-vision-crops` is the only image-bearing workflow. It accepts an OCR
+artifact, its same-page source image, one-based page number, and explicit region
+IDs. The client generates bounded source/diagram crop pairs locally and rejects
+full-page substitution. Each candidate pins the requested model, provider,
+endpoint tag, UTC pricing snapshot, input/output/reasoning prices, image-token
+accounting policy, and output-token parameter.
+
+The command requires per-request and whole-run estimated/actual ceilings, an
+output-token limit, a timeout, and an output directory inside the
+content-addressed run unless external output is explicitly acknowledged. It
+preflights every uncached request, validates strict response and report schemas,
+records crop/request hashes plus requested/resolved model and provider
+provenance, retains structured failure evidence, and caches only successful
+responses under an identity that covers the crop, prompt/schema, route/prices,
+privacy setting, and output policy.
+
+ZDR remains the default. `--no-zdr` is required to acknowledge a retained route;
+it is not inferred from a provider choice. The 2026-08-16 rights-cleared sample
+benchmark explicitly used `--no-zdr` for all nine ambiguous crops. Its aggregate
+report is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`:
+65 unique attempts, 26 successes, 39 failures, and $0.04309195 actual network
+cost. Gemini 3.7 Flash returned strict-schema evidence for 9/9 regions; Gemini
+3.1 Flash Lite and Gemini 2.5 Flash produced additional usable crop evidence.
+Qwen3-VL and GPT-5.6 Luna routes returned OpenRouter HTTP 404, which is
+availability evidence only. These results do not establish page-level or
+production model quality.
+
 ### 5.8 Review verifies, it does not merely rewrite
 
 The review pass receives the source, draft, accepted glossary, and page context.
@@ -140,6 +170,12 @@ measurements/labels, terminology consistency, concise English, and safe region
 length. Critical fold, reference, count, or measurement failures cannot be
 accepted or revised; they remain `needs_review`. Corrections stay in a separate
 request-hash-bound revision artifact with reviewer rationale.
+
+The completed seven-page review partitions all 167 source regions exactly once:
+130 accepted, 33 revised, 4 graphical `false_positive`, and 0 `needs_review`.
+The nine crop-assisted decisions were independently re-audited with no decision
+or English changes and no remaining blocker. This is sample-specific completion,
+not permission to bypass review on later pages or books.
 
 Escalate when:
 
@@ -255,7 +291,9 @@ Every detected Japanese region ends in exactly one state:
 
 - `translated` — removed and replaced with accepted English;
 - `preserved` — intentionally retained with a waiver/reason;
-- `false_positive` — not Japanese text, with evidence;
+- `false_positive` — reviewed evidence shows the OCR region is not Japanese text;
+  preserve its source pixels exactly, generate no cleanup mask, and add no
+  English overlay;
 - `needs_review` — blocks final success; or
 - `removed_without_replacement` — allowed only for a reviewed non-content mark.
 
@@ -271,10 +309,18 @@ runs/<document-id>/
     accepted.json
   benchmarks/
     ocr/<dpi>dpi/<config-id>/
-    translation/<model-id>/
-      pXXXX.translation.json
-      packet.translation-manifest.json
-      scorecards/
+    translation/
+      report.json
+      <model-id>/
+        pXXXX.translation.json
+        packet.translation-manifest.json
+        scorecards/
+      vision-review-<benchmark-id>/
+        pXXXX/
+          crop-manifest.json
+          benchmark.json
+          crops/
+          cache/
   pages/
     pXXXX/
       source.png
@@ -337,12 +383,18 @@ Only accepted entries constrain translation. Candidate terms never silently beco
 
 ### 8.5 Translation
 
-Two paths share the same response schema:
+The two paths use strict, locally validated responses:
 
-- **text batch:** high-confidence OCR, no image dependence;
-- **multimodal sync:** low-confidence or diagram-dependent regions.
+- **text batch:** ordered high-confidence OCR, with no image payload; and
+- **controlled multimodal benchmark:** named low-confidence or
+  diagram-dependent regions, using generated crop pairs only.
 
-Cache key includes every input that can change meaning. Do not cache on source text alone: the same short Japanese label can translate differently by context.
+The vision path is not a general translation route and cannot accept a full
+page. Cache identity includes every input that can change meaning or routing:
+source/crop hash, region and prompt/schema versions, exact candidate endpoint and
+dated prices, privacy mode, token policy, and output bound. Successful identical
+requests are reused without a network call; failures remain evidence but are not
+treated as successful cache entries.
 
 ### 8.6 Semantic review
 
@@ -368,21 +420,42 @@ Required audit families:
 - **searchability:** extractable English text; and
 - **reproducibility:** source/artifact hashes, Python/`uv` and lock state, OS/architecture/hardware, selected backend and probe result, package/runtime/model versions, config, warnings, fallbacks, and waivers.
 
-## 9. Planned CLI
+The first visually accepted Milestone 3 sample is PDF page 13:
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
+(SHA-256 `733f3fd5e467091a4e7e7e78782ae9f409b91f315c288d6583daebcc9951f503`),
+with schema-4 evidence at
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013/audit.json`
+(SHA-256 `49cab7b4b3029f40baff1734fb26a9505cc610d2aebd311669b3b0dca6d31aaf`).
+All 10 blocking audit families pass. The proof has 22 placements and 38
+dispositions, 6–14.5 pt fonts, four safe box expansions, two preserved embedded
+markers, minimum contrast 5.1053:1, and no visual/protected overlap. The YomiToku
+CPU audit processed 38 OCR regions in 4.675220125 seconds with zero Japanese
+residue detections. Crop-specific visual QA judged it presentable.
 
-Names may change during scaffolding; behavior should follow these boundaries:
+The same architecture can protect mixed-content marker pixels independently of
+the surrounding text mask; page 13 proves that capability for two markers. It
+does not make every dense page solvable. PDF page 74 remains blocked because its
+load-bearing valley/mountain micro-labels have no safe box or connector at the
+required minimum 6 pt. Do not waive or shrink below the threshold.
+
+## 9. CLI boundaries
+
+Implemented evidence-producing stage commands include:
 
 ```text
 origami-pdf inspect SOURCE.pdf
 origami-pdf benchmark-ocr SOURCE.pdf --pages ...
-origami-pdf translate SOURCE.pdf --config project.toml
-origami-pdf resume RUN_DIR
-origami-pdf review RUN_DIR
-origami-pdf audit RUN_DIR
-origami-pdf assemble RUN_DIR
+origami-pdf translate-page OCR.json ...
+origami-pdf translate-packet OCR.json... ...
+origami-pdf benchmark-vision-crops OCR.json SOURCE.png --page ... --region ... --candidate ... --no-zdr
+origami-pdf apply-revisions TRANSLATION.json REVISIONS.json ...
+origami-pdf render-page-proof SOURCE.pdf SOURCE.png OCR.json REVIEWED.json ...
 ```
 
-`translate` orchestrates stages but does not hide them. `resume` reads state and performs only actionable incomplete work. `assemble` refuses unresolved review items unless passed an explicit waiver file.
+Future orchestration may expose `translate`, `resume`, `review`, `audit`, and
+`assemble`, but it must not hide these persisted stage boundaries. Resume reads
+content-hash state and performs only actionable incomplete work. Assembly
+refuses unresolved review items unless passed an explicit waiver file.
 
 ## 10. Configuration
 
@@ -418,8 +491,9 @@ PDF parsing and image decoders process untrusted content. Keep dependencies patc
 
 OpenRouter calls should:
 
-- enforce ZDR where supported;
-- send only required pages/crops;
+- enforce ZDR by default; permit non-ZDR image calls only in the controlled
+  benchmark after explicit `--no-zdr` acknowledgement;
+- send only named source/diagram crop pairs, never a full page;
 - exclude source filenames and local paths;
 - avoid plugins/tools;
 - use bounded timeouts/retries; and

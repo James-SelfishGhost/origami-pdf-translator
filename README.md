@@ -140,17 +140,15 @@ counts, measurements and labels, glossary consistency, concise English, and safe
 region length. Any critical fold, reference, count, or measurement error forces
 `needs_review`; a separate revision artifact is still required before rendering.
 
-Build the first proof. It intentionally exits nonzero after persisting the proof and audit because raster Japanese-residue OCR has not run yet:
+Build a one-page proof, OCR the generated PDF, and rerun with that normalized
+post-clean OCR artifact. The final invocation succeeds only when every blocking
+gate passes:
 
 ```bash
 uv run origami-pdf render-page-proof \
   <source-pdf> <source-page-image> <ocr-json-path> \
   <reviewed-translation-json-path>
-```
 
-OCR the generated one-page `proof.pdf`, then rerun the same proof command with that normalized OCR artifact:
-
-```bash
 uv run origami-pdf ocr <proof-pdf-path> \
   --pages 1 --dpi 300 --backend yomitoku --device cpu --lite
 
@@ -160,13 +158,53 @@ uv run origami-pdf render-page-proof \
   --post-clean-ocr <proof-ocr-json-path>
 ```
 
-The final command succeeds only when every blocking gate passes. Translation results are content-hash cached, so an identical successful request makes no additional billable call.
+The current Milestone 3 sample is PDF page 13. Its final proof is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
+(SHA-256 `733f3fd5e467091a4e7e7e78782ae9f409b91f315c288d6583daebcc9951f503`);
+the schema-4 audit is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013/audit.json`
+(SHA-256 `49cab7b4b3029f40baff1734fb26a9505cc610d2aebd311669b3b0dca6d31aaf`).
+All 10 blocking checks pass: 22 placements cover 38 dispositions; fonts are
+6–14.5 pt; four boxes expand safely; two embedded markers are preserved and
+protected; minimum contrast is 5.1053:1; and no replacement overlaps
+visual/protected content. The YomiToku CPU audit processed 38 OCR regions in
+4.675220125 seconds and found zero Japanese residue. Crop-specific visual QA
+judged the page presentable. This is one accepted sample proof, not production or
+full-book evidence.
 
-Image input is deliberately absent from the CLI and rejected by the adapter
-unless an explicit development-only approval flag is set. Before that gate is
-opened in a workflow, the project will benchmark current vision models on the
-same rights-cleared page set for fidelity, latency, and measured cost; approved
-uploads will be limited to ambiguous source crops.
+Vision review is exposed only through the controlled, crop-only benchmark
+command. It generates exact source/diagram crop pairs from named OCR regions;
+it never uploads a full page:
+
+```bash
+uv run origami-pdf benchmark-vision-crops \
+  <ocr-json-path> <same-page-source-image> \
+  --page 13 --region p0012-r0003 \
+  --candidate "google/gemini-3.7-flash,google-ai-studio,google-ai-studio:gemini-3.7-flash,2026-08-16T04:50:19Z,0.75,3.75,3.75,gemini3_fixed" \
+  --output-dir <same-run-vision-benchmark-directory> \
+  --max-estimated-request-dollars 0.05 \
+  --max-estimated-run-dollars 0.50 \
+  --max-output-tokens 1024 --timeout 30 \
+  --no-zdr
+```
+
+`--no-zdr` is an explicit acknowledgement that the tested route may retain
+source crop pixels; every retained crop report records `zdr=false`. The command
+requires explicit route, endpoint tag, dated prices, image-token policy,
+per-request/run ceilings, output bound, and timeout. It validates strict
+responses and local report invariants, persists crop/request hashes and
+requested/resolved provenance, accounts for estimated and actual cost, and
+content-hash caches successful responses so identical requests make no new
+network call.
+
+The aggregate report at
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`
+records 65 unique attempts: 26 successes, 39 failures, and $0.04309195 actual
+network cost. Gemini 3.7 Flash produced strict-schema results for all 9 reviewed
+regions; Gemini 3.1 Flash Lite and Gemini 2.5 Flash also supplied usable
+crop-specific evidence. Qwen3-VL and GPT-5.6 Luna attempts returned OpenRouter
+HTTP 404 and therefore establish route availability only, not model quality.
+No vision route is a production default.
 
 Z.ai now lists GLM 5.3 upstream, but OpenRouter’s live catalog still listed GLM 5.2—not GLM 5.3—on 2026-08-15. Model slugs, capabilities, and prices are rechecked rather than guessed.
 
@@ -191,10 +229,29 @@ The project should reuse proven components and ideas while owning the origami-sp
 
 ## Current status
 
-The first executable page-faithful slice and initial OCR bakeoff are complete on macOS CPU. Sample page 9 passed translation, independent review application, deterministic cleanup, vector English typesetting, final-PDF pixel comparison, searchable-text checks, complete dispositions, and post-clean raster OCR with no detected Japanese. Across representative PDFs 1, 9, 10, 13, 74, 81, and 112, YomiToku lite processed 167 regions in 10.81 seconds versus PaddleOCR’s 180 regions in 165.51 seconds. The visually reviewed page-9 truth packet measured YomiToku at 0.0000 CER and PaddleOCR at 0.0522 CER; the YomiToku-seeded truth polygons make polygon metrics on that page non-independent. Isolated seven-page runs peaked at 3.19 GiB RSS for YomiToku and 42.36 GiB for PaddleOCR. YomiToku lite is therefore the provisional sample default. Linux/AMD and broader reviewed-truth gates remain open.
+The executable page-faithful slice, initial OCR bakeoff, seven-page semantic
+review, controlled crop-vision benchmark, and first Milestone 3 sample proof are
+complete on the M5 Pro CPU profile. The reviewed packet now partitions all 167
+regions into 130 accepted, 33 revised, 4 `false_positive`, and 0
+`needs_review`; a graphical false positive preserves its pixels, receives no
+cleanup mask, and receives no English overlay. The crop benchmark corroborated
+the nine previously blocked decisions, but its findings apply only to those
+crops and all calls explicitly used non-ZDR routing.
+
+The page-13 proof cited above passes all 10 blocking audits and independent
+visual QA. The renderer can protect mixed-content markers while expanding four
+replacement boxes without overlap. PDF page 74 remains blocked: its
+load-bearing valley/mountain micro-labels have no safe box or connector that
+keeps English at or above 6 pt, so that gate is not waived. Linux/AMD, broader
+reviewed OCR truth, the complete representative packet, the 114-page run, and
+production quality all remain open.
 
 ## Privacy and rights
 
-Scans remain local by default. The current budget translation command sends OCR text only and never uploads a page image. OpenRouter Zero Data Retention is configurable; requiring it can exclude low-cost providers such as the current DeepSeek V4 Pro route.
+Scans remain local by default. Text-only translation sends OCR text and never a
+page image. The controlled crop benchmark is the sole documented exception:
+the cited evidence sent only nine ambiguous, rights-cleared source crops, and
+every run explicitly used `--no-zdr`. Treat that as non-ZDR benchmark evidence,
+not as a privacy approval for production uploads.
 
 Only process documents you are entitled to use. A translated edition may remain protected by the source work’s copyright; do not publish or redistribute it without permission. This is a project constraint, not legal advice.

@@ -134,16 +134,32 @@ class ReviewerFinding(StrictModel):
 
 
 class TranslationReview(StrictModel):
-    status: Literal["accepted", "revised", "needs_review"]
+    status: Literal["accepted", "revised", "needs_review", "false_positive"]
     model: NonEmptyString
     provider: NonEmptyString | None = None
     findings: list[ReviewerFinding] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def false_positive_is_resolved_and_evidenced(self) -> TranslationReview:
+        if self.status != "false_positive":
+            return self
+        if not self.findings or any(
+            not finding.message.strip() for finding in self.findings
+        ):
+            raise ValueError("false-positive reviews require evidence")
+        if any(finding.severity == "critical" for finding in self.findings):
+            raise ValueError("false-positive reviews cannot carry critical findings")
+        if any(finding.suggested_english is not None for finding in self.findings):
+            raise ValueError("false-positive reviews cannot suggest English")
+        if any(finding.requires_human_review for finding in self.findings):
+            raise ValueError("false-positive reviews must be resolved")
+        return self
 
 
 class TranslationResult(StrictModel):
     region_id: RegionId
     source_text: NonEmptyString
-    english: NonEmptyString
+    english: NonEmptyString | None
     glossary_terms: list[NonEmptyString]
     preserve_tokens: list[NonEmptyString]
     confidence: Literal["high", "medium", "low"]
@@ -167,6 +183,21 @@ class TranslationResult(StrictModel):
             raise ValueError("glossary terms must be unique")
         if len(self.preserve_tokens) != len(set(self.preserve_tokens)):
             raise ValueError("preserve tokens must be unique")
+        review = self.review
+        if review is not None and review.status == "false_positive":
+            if self.english is not None:
+                raise ValueError("false-positive results cannot carry English")
+            if self.needs_review:
+                raise ValueError("false-positive results must be review-resolved")
+            if any(
+                finding.region_id != self.region_id
+                for finding in review.findings
+            ):
+                raise ValueError(
+                    "false-positive review evidence must reference the result region"
+                )
+        elif self.english is None:
+            raise ValueError("textual translation results require English")
         return self
 
 

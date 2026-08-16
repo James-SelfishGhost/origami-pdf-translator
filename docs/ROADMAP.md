@@ -105,24 +105,33 @@ The seven-page packet completed with pinned package/model provenance, strict nor
 
 ## Milestone 2 — Contextual translation and glossary
 
-### Status — macOS text-only gate passed provisionally on 2026-08-15
+### Status — macOS text/review gate and controlled crop evidence passed provisionally on 2026-08-16
 
 - Reviewed glossary: 38 entries with exact OCR provenance; 31 accepted, 2
   candidate, and 5 rejected.
-- `z-ai/glm-5.2` completed the seven-page, 167-region packet in 147.15 seconds
-  for $0.0158245344 with no image uploads. Independent semantic review accepted
-  130 regions, revised 28, and review-blocked 9; no critical error was accepted.
-- DeepSeek V4 Flash completed only 4 pages before failing the latency gate, even
-  after the initially observed 4-token/s provider was blocked. DeepSeek V4 Pro
-  repeatedly returned HTTP 429 and completed only one page. Neither incomplete
-  route was scored as a packet.
-- The text workflow now records bounded usage, actual cost, successful-page
-  latency, endpoint price ceilings, prompt/cache identity, revisions, and strict
-  scorecards. Vision uploads remain explicitly disabled pending their separate
-  controlled benchmark.
-- Evidence is under the ignored run's `benchmarks/translation/report.json`.
-  Linux/AMD, broader books, the 9 local visual-review items, and the vision-crop
-  benchmark remain open gates.
+- `z-ai/glm-5.2` completed the seven-page, 167-region text packet in 147.15
+  seconds for $0.0158245344 with no image uploads. After independent review and
+  the nine-region crop-evidence resolution, the packet contains 130 accepted,
+  33 revised, 4 graphical `false_positive`, and 0 `needs_review`; no critical
+  error was accepted. A `false_positive` preserves its source pixels, receives
+  no cleanup mask, and receives no English.
+- The controlled `benchmark-vision-crops` workflow uploaded only nine named,
+  rights-cleared crop pairs. All calls explicitly used `--no-zdr`, strict
+  schemas, pinned route/pricing provenance, request/run budgets, and
+  content-hash caching. Gemini 3.7 Flash confirmed 9/9 decisions with strict
+  results; Gemini 3.1 Flash Lite and Gemini 2.5 Flash supplied usable
+  corroboration. Qwen3-VL and GPT-5.6 Luna routes returned HTTP 404, which is
+  availability evidence rather than a quality result.
+- The aggregate at
+  `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`
+  records 65 unique attempts, 26 successes, 39 failures, and $0.04309195 actual
+  network cost.
+- DeepSeek V4 Flash completed only 4 pages before failing the latency gate.
+  DeepSeek V4 Pro repeatedly returned HTTP 429 and completed only one page.
+  Neither incomplete text route was scored as a packet.
+- **Open:** no crop-vision route is a production default. ZDR production
+  approval, broader books, full-page/full-book quality, and Linux/AMD remain
+  separate gates.
 
 ### Work
 
@@ -134,7 +143,11 @@ The seven-page packet completed with pinned package/model provenance, strict nor
 - Add synchronous vision translation/review only for regions where text-only processing cannot resolve the source or diagram context.
 - Add content-hash caching and prompt/model versioning.
 - Benchmark current text models on the same reviewed page packet for fidelity, latency, and measured cost.
-- Before uploading any page or crop, benchmark the current leading budget and premium vision models—including available OpenAI, Google Flash, Anthropic, and strong open-model routes—on the same rights-cleared image packet. Premium models are comparison ceilings, not automatic defaults.
+- Before uploading any crop, benchmark current leading budget and premium vision
+  models—including available OpenAI, Google Flash, Anthropic, and strong
+  open-model routes—on the same rights-cleared crop packet. Premium models are
+  comparison ceilings, not automatic defaults; full-page uploads are out of
+  scope.
 
 ### Translation scorecard
 
@@ -163,6 +176,25 @@ Any error in fold direction, count, measurement, or reference point is critical 
 - No vision route becomes the default without a dated benchmark report containing exact model/provider slugs, output quality, latency, and actual OpenRouter cost.
 
 ## Milestone 3 — One-page cleanup and typesetting proof
+
+### Status — first sample gate passed on PDF page 13; dense page 74 remains open
+
+The accepted artifact is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
+(SHA-256 `733f3fd5e467091a4e7e7e78782ae9f409b91f315c288d6583daebcc9951f503`),
+with schema-4 audit evidence at
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013/audit.json`
+(SHA-256 `49cab7b4b3029f40baff1734fb26a9505cc610d2aebd311669b3b0dca6d31aaf`).
+All 10 blocking checks pass. The page has 22 placements over 38 dispositions,
+6–14.5 pt fonts, four safe box expansions, two preserved embedded markers,
+minimum contrast 5.1053:1, no visual/protected overlap, and searchable English.
+The YomiToku CPU audit processed 38 OCR regions in 4.675220125 seconds with zero
+Japanese residue. Crop-specific visual QA judged it presentable.
+
+This closes only the page-13 Milestone 3 sample gate. PDF page 74 is not waived:
+its load-bearing valley/mountain micro-labels have no safe box or connector at
+the 6 pt minimum. The complete representative packet, full book, production
+quality, and Linux/AMD gates remain open.
 
 ### Work
 
@@ -291,7 +323,7 @@ This milestone requires access to the actual deployment host. Until then, its ha
 | Text mask erases arrows/fold lines | Instruction becomes wrong | character-level masks, protected geometry, outside-mask pixel audit |
 | Inpainting invents structure | Diagram corruption | deterministic cleanup first, narrow masks, review artifact, generative backend only as escalation |
 | Model choice changes over time | Non-reproducible quality | explicit slugs/providers, model discovery only for benchmark, record resolved endpoint |
-| API sends private/copyrighted scans | Privacy/rights exposure | local OCR, crop/page minimization, ZDR routing, no plugins/logged payloads |
+| API sends private/copyrighted scans | Privacy/rights exposure | local OCR, named crop pairs only, ZDR by default, explicit non-ZDR benchmark acknowledgement, no plugins/logged payloads |
 | OCR dependency license blocks future use | Rework/compliance risk | adapter boundary, PaddleOCR fallback, record code/weight licenses |
 | Whole-book cost or failure is large | Wasted spend and time | representative packet, text batch path, content-hash cache, budget ceiling, resume |
 | Apple-only behavior reaches the core | Linux deployment fails | CPU-first contracts, lazy optional adapters, profile-neutral tests, Linux hardware gate |
@@ -300,8 +332,9 @@ This milestone requires access to the actual deployment host. Until then, its ha
 
 ## Immediate next action
 
-Resolve the 9 text-only `needs_review` regions against local source crops and
-diagram context without uploading images. Then begin Milestone 3 cleanup and
-typesetting on a fully reviewed representative page. Keep vision uploads, the web
-UI, full-book scale, and Linux/AMD claims blocked until their dated quality,
-privacy, cost, and hardware gates pass.
+Complete the remaining representative-page proofs without weakening the accepted
+page-13 thresholds. PDF page 74 stays review-blocked until its load-bearing
+valley/mountain micro-labels have a safe at-least-6-pt placement or connector.
+Then assemble and audit the full representative packet. Keep the web UI,
+114-page run, production claims, and Linux/AMD support blocked until their
+separate quality, privacy, scale, and hardware gates pass.

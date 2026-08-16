@@ -14,7 +14,7 @@ from .workflow import TranslationArtifact
 class TranslationRevisionEntry(StrictModel):
     region_id: Annotated[str, Field(min_length=1)]
     english: Annotated[str, Field(min_length=1)] | None = None
-    disposition: Literal["revised", "needs_review"] = "revised"
+    disposition: Literal["revised", "needs_review", "false_positive"] = "revised"
     severity: Literal["info", "warning", "error", "critical"]
     category: Annotated[str, Field(min_length=1)] = "translation"
     rationale: Annotated[str, Field(min_length=1)]
@@ -25,6 +25,13 @@ class TranslationRevisionEntry(StrictModel):
             raise ValueError("revised entries require corrected English")
         if self.disposition == "revised" and self.severity == "critical":
             raise ValueError("critical findings must remain needs_review")
+        if self.disposition == "false_positive":
+            if not self.rationale.strip():
+                raise ValueError("false-positive entries require a rationale")
+            if self.english is not None:
+                raise ValueError("false-positive entries cannot carry English")
+            if self.severity == "critical":
+                raise ValueError("false-positive entries cannot be critical")
         return self
 
 
@@ -124,6 +131,26 @@ def apply_translation_revisions(
                     update={
                         "needs_review": True,
                         "review_reason": entry.rationale,
+                        "review": review,
+                    }
+                )
+            )
+            continue
+        if entry.disposition == "false_positive":
+            review = TranslationReview(
+                status="false_positive",
+                model=revision.reviewer_model,
+                provider=revision.reviewer_provider,
+                findings=[finding],
+            )
+            results.append(
+                result.model_copy(
+                    update={
+                        "english": None,
+                        "confidence": "high",
+                        "ambiguities": [],
+                        "needs_review": False,
+                        "review_reason": None,
                         "review": review,
                     }
                 )

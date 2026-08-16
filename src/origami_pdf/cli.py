@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 
@@ -35,12 +35,16 @@ from .translation import (
     DEFAULT_MAX_ESTIMATED_RUN_DOLLARS,
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_OPENROUTER_MODEL,
+    DEFAULT_VISION_MAX_OUTPUT_TOKENS,
     PINNED_MODEL_PRICING,
     TRANSLATION_PACKET_MANIFEST_NAME,
+    VISION_BENCHMARK_REPORT_NAME,
     ModelPricePolicy,
     TranslationArtifact,
     TranslationError,
+    VisionCandidate,
     apply_translation_revisions,
+    benchmark_vision_crops,
     read_glossary,
     translate_ocr_packet,
     translate_ocr_page,
@@ -726,6 +730,189 @@ def translate_packet_command(
         raise typer.Exit(code=1) from error
     except (OSError, ValueError, RuntimeError) as error:
         raise _command_error(error, "OCR_JSONS") from error
+
+def _parse_vision_candidates(specifications: list[str]) -> list[VisionCandidate]:
+    candidates: list[VisionCandidate] = []
+    for specification in specifications:
+        fields = [field.strip() for field in specification.split(",")]
+        if len(fields) not in (8, 9):
+            raise ValueError(
+                "each --candidate must contain MODEL,PROVIDER,ENDPOINT_TAG,"
+                "PRICING_SNAPSHOT_UTC,INPUT_USD_PER_MILLION,"
+                "OUTPUT_USD_PER_MILLION,REASONING_USD_PER_MILLION,"
+                "IMAGE_TOKEN_MODEL and optional OUTPUT_TOKEN_PARAMETER"
+            )
+        (
+            model,
+            provider,
+            endpoint,
+            snapshot,
+            input_price,
+            output_price,
+            reasoning_price,
+            image_model,
+        ) = fields[:8]
+        output_parameter = fields[8] if len(fields) == 9 else "max_tokens"
+        image_token_model: Literal[
+            "gemini3_fixed", "qwen_32px_grid", "openai56_32px_grid"
+        ]
+        if image_model == "gemini3_fixed":
+            image_token_model = "gemini3_fixed"
+        elif image_model == "qwen_32px_grid":
+            image_token_model = "qwen_32px_grid"
+        elif image_model == "openai56_32px_grid":
+            image_token_model = "openai56_32px_grid"
+        else:
+            raise ValueError(
+                "IMAGE_TOKEN_MODEL must be 'gemini3_fixed', 'qwen_32px_grid', "
+                "or 'openai56_32px_grid'"
+            )
+        output_token_parameter: Literal["max_tokens", "max_completion_tokens"]
+        if output_parameter == "max_tokens":
+            output_token_parameter = "max_tokens"
+        elif output_parameter == "max_completion_tokens":
+            output_token_parameter = "max_completion_tokens"
+        else:
+            raise ValueError(
+                "OUTPUT_TOKEN_PARAMETER must be 'max_tokens' or "
+                "'max_completion_tokens'"
+            )
+        try:
+            candidates.append(
+                VisionCandidate(
+                    model=model,
+                    provider=provider,
+                    endpoint_tag=endpoint,
+                    pricing_snapshot_utc=snapshot,
+                    input_usd_per_million_tokens=float(input_price),
+                    output_usd_per_million_tokens=float(output_price),
+                    internal_reasoning_usd_per_million_tokens=float(reasoning_price),
+                    image_token_model=image_token_model,
+                    output_token_parameter=output_token_parameter,
+                )
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"invalid --candidate {model!r}: {error}") from None
+    if not candidates:
+        raise ValueError("at least one --candidate is required")
+    return candidates
+
+
+@app.command("benchmark-vision-crops")
+def benchmark_vision_crops_command(
+    ocr_json: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    source_image: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    page: Annotated[
+        int,
+        typer.Option("--page", min=1, help="Explicit one-based OCR page number."),
+    ],
+    regions: Annotated[
+        list[str],
+        typer.Option("--region", help="Explicit OCR region ID; repeat for each crop pair."),
+    ],
+    candidate_specs: Annotated[
+        list[str],
+        typer.Option(
+            "--candidate",
+            help=(
+                "Repeat an exact route as MODEL,PROVIDER,ENDPOINT_TAG,"
+                "PRICING_SNAPSHOT_UTC,INPUT_USD_PER_MILLION,"
+                "OUTPUT_USD_PER_MILLION,REASONING_USD_PER_MILLION,"
+                "IMAGE_TOKEN_MODEL: gemini3_fixed, qwen_32px_grid, or "
+                "openai56_32px_grid; optionally append OUTPUT_TOKEN_PARAMETER "
+                "(max_tokens or max_completion_tokens)."
+            ),
+        ),
+    ],
+    output_dir: Annotated[Path, typer.Option("--output-dir")],
+    max_estimated_request_dollars: Annotated[
+        float,
+        typer.Option(
+            "--max-estimated-request-dollars",
+            help="Required per-request estimated and actual dollar ceiling.",
+        ),
+    ],
+    max_estimated_run_dollars: Annotated[
+        float,
+        typer.Option(
+            "--max-estimated-run-dollars",
+            help="Required preflight and actual run dollar ceiling.",
+        ),
+    ],
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Required OpenRouter request timeout in seconds."),
+    ],
+    max_output_tokens: Annotated[
+        int,
+        typer.Option(
+            "--max-output-tokens",
+            help="Explicit completion-token ceiling used for routing and budgeting.",
+        ),
+    ] = DEFAULT_VISION_MAX_OUTPUT_TOKENS,
+    zdr: Annotated[
+        bool,
+        typer.Option(
+            "--zdr/--no-zdr",
+            help="Default ZDR; --no-zdr acknowledges retained routing.",
+        ),
+    ] = True,
+    allow_external_output: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-output",
+            help="Acknowledge writing generated crop evidence outside the OCR run.",
+        ),
+    ] = False,
+) -> None:
+    """Benchmark exact OpenRouter routes using generated crop pairs, never pages."""
+
+    try:
+        ocr_page = read_ocr_page(ocr_json)
+        if not allow_external_output and not _output_is_inside_document_run(
+            ocr_json, ocr_page.document_id, output_dir
+        ):
+            raise ValueError(
+                "--output-dir must be inside the OCR artifact's content-addressed run; "
+                "pass --allow-external-output to acknowledge an external destination"
+            )
+        report = benchmark_vision_crops(
+            ocr_json,
+            source_image,
+            regions,
+            _parse_vision_candidates(candidate_specs),
+            output_dir,
+            page_index=page - 1,
+            zdr=zdr,
+            max_output_tokens=max_output_tokens,
+            max_estimated_request_dollars=max_estimated_request_dollars,
+            max_estimated_run_dollars=max_estimated_run_dollars,
+            timeout=timeout,
+        )
+        _echo_json(
+            {
+                "attempts": len(report.attempts),
+                "successes": sum(item.status == "success" for item in report.attempts),
+                "failures": sum(item.status == "failure" for item in report.attempts),
+                "cache_hits": report.cache_hits,
+                "network_requests": report.network_requests,
+                "actual_network_cost": report.actual_network_cost,
+                "zdr": report.zdr,
+                "report": str(output_dir / VISION_BENCHMARK_REPORT_NAME),
+            }
+        )
+    except TranslationError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "OCR_JSON") from error
+
 
 @app.command("apply-revisions")
 def apply_revisions_command(

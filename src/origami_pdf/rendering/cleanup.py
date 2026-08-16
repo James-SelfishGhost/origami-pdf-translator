@@ -10,7 +10,13 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-from .models import SourcePolygon, coerce_source_polygon
+from .models import (
+    CleanupRegion,
+    NormalizedBox,
+    SourcePolygon,
+    coerce_source_polygon,
+    normalized_box_pixel_bounds,
+)
 
 
 class CleanupError(ValueError):
@@ -31,7 +37,7 @@ class CleanupConfig:
 
 def clean_page(
     source: str | Path,
-    regions: Iterable[SourcePolygon | Any],
+    regions: Iterable[CleanupRegion | SourcePolygon | Any],
     output: str | Path,
     *,
     config: CleanupConfig | None = None,
@@ -50,7 +56,7 @@ def clean_page(
     if output_path.suffix.lower() != ".png":
         raise CleanupError("cleanup output must be PNG to preserve untouched pixels")
     cleanup_config = config or CleanupConfig()
-    normalized_regions = [coerce_source_polygon(region) for region in regions]
+    normalized_regions = [_coerce_cleanup_region(region) for region in regions]
     _validate_region_ids(normalized_regions)
 
     try:
@@ -68,7 +74,10 @@ def clean_page(
             f"cannot read source image {source_path}: {error}"
         ) from error
 
-    masks = [_polygon_mask(image.size, region) for region in normalized_regions]
+    masks = [_cleanup_mask(image.size, region) for region in normalized_regions]
+    exclusion_masks = [
+        _excluded_boxes_mask(image.size, region) for region in normalized_regions
+    ]
     _reject_overlapping_masks(masks, normalized_regions)
     approved_union = Image.new("L", image.size, 0)
     for mask in masks:
@@ -76,11 +85,14 @@ def clean_page(
 
     result = image.copy()
     source_pixels = np.asarray(image)
-    for region, hard_mask in zip(normalized_regions, masks, strict=True):
+    for region, hard_mask, exclusion_mask in zip(
+        normalized_regions, masks, exclusion_masks, strict=True
+    ):
         sampled_color = _sample_background(
             source_pixels,
             hard_mask,
             approved_union,
+            exclusion_mask,
             cleanup_config.sample_margin_px,
             region.region_id,
         )
@@ -93,7 +105,9 @@ def clean_page(
     return output_path
 
 
-def _polygon_mask(size: tuple[int, int], region: SourcePolygon) -> Image.Image:
+def _polygon_mask(
+    size: tuple[int, int], region: CleanupRegion | SourcePolygon
+) -> Image.Image:
     width, height = size
     coordinates = [
         (round(point.x * (width - 1)), round(point.y * (height - 1)))
@@ -109,8 +123,46 @@ def _polygon_mask(size: tuple[int, int], region: SourcePolygon) -> Image.Image:
     return mask
 
 
+def _cleanup_mask(size: tuple[int, int], region: CleanupRegion) -> Image.Image:
+    mask = _polygon_mask(size, region)
+    for box in region.excluded_boxes:
+        mask = ImageChops.subtract(mask, _normalized_box_mask(size, box))
+    if mask.getbbox() is None:
+        raise CleanupError(
+            f"region {region.region_id!r} has no cleanup pixels after exclusions"
+        )
+    return mask
+
+
+def _normalized_box_mask(
+    size: tuple[int, int], box: NormalizedBox
+) -> Image.Image:
+    mask = Image.new("L", size, 0)
+    left, top, right, bottom = normalized_box_pixel_bounds(size, box)
+    ImageDraw.Draw(mask).rectangle(
+        (left, top, right - 1, bottom - 1),
+        fill=255,
+    )
+    return mask
+
+
+def _excluded_boxes_mask(
+    size: tuple[int, int], region: CleanupRegion
+) -> Image.Image:
+    excluded = Image.new("L", size, 0)
+    for box in region.excluded_boxes:
+        excluded = ImageChops.lighter(excluded, _normalized_box_mask(size, box))
+    return excluded
+
+
+def _coerce_cleanup_region(region: CleanupRegion | SourcePolygon | Any) -> CleanupRegion:
+    if isinstance(region, CleanupRegion):
+        return region
+    return CleanupRegion.from_source(coerce_source_polygon(region))
+
+
 def _reject_overlapping_masks(
-    masks: list[Image.Image], regions: list[SourcePolygon]
+    masks: list[Image.Image], regions: list[CleanupRegion]
 ) -> None:
     for first_index, first in enumerate(masks):
         for second_index in range(first_index + 1, len(masks)):
@@ -127,12 +179,15 @@ def _sample_background(
     source_pixels: np.ndarray,
     hard_mask: Image.Image,
     approved_union: Image.Image,
+    exclusion_mask: Image.Image,
     sample_margin_px: int,
     region_id: str,
 ) -> int | tuple[int, ...]:
     filter_size = sample_margin_px * 2 + 1
     expanded = hard_mask.filter(ImageFilter.MaxFilter(filter_size))
-    sampling_mask = ImageChops.subtract(expanded, approved_union)
+    sampling_mask = ImageChops.subtract(
+        ImageChops.subtract(expanded, approved_union), exclusion_mask
+    )
     selected = np.asarray(sampling_mask, dtype=np.uint8) > 0
     samples = source_pixels[selected]
     if samples.size == 0:
@@ -169,7 +224,7 @@ def _save_png_atomic(image: Image.Image, output_path: Path) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
-def _validate_region_ids(regions: list[SourcePolygon]) -> None:
+def _validate_region_ids(regions: list[CleanupRegion]) -> None:
     seen: set[tuple[int, str]] = set()
     for region in regions:
         key = (region.page_index, region.region_id)
