@@ -121,10 +121,44 @@ class ProtectedMarker(RenderingModel):
 
 
 class CleanupRegion(RenderingModel):
+    """One approved cleanup polygon, the ink it must spare, and the ink it must not.
+
+    ``excluded_boxes`` removes geometry from the polygon mask so its pixels survive
+    cleanup. ``reinclude_boxes`` re-enables the *base* polygon mask inside one
+    reviewed window of an excluded box, so a glyph sliver trapped by padding can be
+    erased while every pixel the exclusion was drawn for stays untouched. A window
+    only ever restores pixels the base polygon already owned, so it never widens the
+    erased mask.
+    """
+
     region_id: str = Field(min_length=1)
     page_index: int = Field(ge=0)
     polygon: NormalizedPolygon
     excluded_boxes: tuple[NormalizedBox, ...] = ()
+    reinclude_boxes: tuple[NormalizedBox, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_reinclude_boxes(self) -> CleanupRegion:
+        if not self.reinclude_boxes:
+            return self
+        if not self.excluded_boxes:
+            raise ValueError(
+                "a cleanup reinclude box requires an excluded box to reopen"
+            )
+        distinct = {
+            (box.left, box.top, box.right, box.bottom)
+            for box in self.reinclude_boxes
+        }
+        if len(distinct) != len(self.reinclude_boxes):
+            raise ValueError("cleanup reinclude boxes must be distinct")
+        for index, box in enumerate(self.reinclude_boxes, start=1):
+            if not any(
+                boxes_overlap(box, excluded) for excluded in self.excluded_boxes
+            ):
+                raise ValueError(
+                    f"cleanup reinclude box #{index} reopens no excluded box"
+                )
+        return self
 
     @classmethod
     def from_source(
@@ -132,12 +166,14 @@ class CleanupRegion(RenderingModel):
         region: SourcePolygon,
         *,
         excluded_boxes: tuple[NormalizedBox, ...] = (),
+        reinclude_boxes: tuple[NormalizedBox, ...] = (),
     ) -> CleanupRegion:
         return cls(
             region_id=region.region_id,
             page_index=region.page_index,
             polygon=region.polygon,
             excluded_boxes=excluded_boxes,
+            reinclude_boxes=reinclude_boxes,
         )
 
 
@@ -150,6 +186,7 @@ class TextPlacement(RenderingModel):
     alignment: Literal["left", "center", "right"] = "left"
     orientation: Literal["horizontal", "vertical", "unknown"] = "horizontal"
     protected_marker: ProtectedMarker | None = None
+    replacement_box_override: NormalizedBox | None = None
 
     @model_validator(mode="after")
     def validate_english(self) -> TextPlacement:
@@ -282,6 +319,9 @@ def coerce_text_placement(placement: TextPlacement | Any) -> TextPlacement:
         alignment=getattr(placement, "alignment", "left"),
         orientation=getattr(placement, "orientation", "horizontal"),
         protected_marker=getattr(placement, "protected_marker", None),
+        replacement_box_override=getattr(
+            placement, "replacement_box_override", None
+        ),
     )
 
 
@@ -289,6 +329,30 @@ def _signed_area(points: Sequence[NormalizedPoint]) -> float:
     return 0.5 * sum(
         first.x * second.y - second.x * first.y
         for first, second in zip(points, (*points[1:], points[0]), strict=True)
+    )
+
+
+def boxes_overlap(first: NormalizedBox, second: NormalizedBox) -> bool:
+    """Report whether two normalized boxes share area; touching edges do not."""
+
+    return (
+        first.left < second.right
+        and second.left < first.right
+        and first.top < second.bottom
+        and second.top < first.bottom
+    )
+
+
+def normalized_box_polygon(box: NormalizedBox) -> NormalizedPolygon:
+    """Trace one normalized box as its equivalent clockwise rectangle polygon."""
+
+    return NormalizedPolygon(
+        points=(
+            NormalizedPoint(x=box.left, y=box.top),
+            NormalizedPoint(x=box.right, y=box.top),
+            NormalizedPoint(x=box.right, y=box.bottom),
+            NormalizedPoint(x=box.left, y=box.bottom),
+        )
     )
 
 

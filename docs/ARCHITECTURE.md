@@ -204,6 +204,14 @@ Mask glyphs/lines tightly. Select cleanup strategy per region:
 
 Changes outside the approved mask plus a small feather margin are a failure. Generative inpainting must never be run over a whole diagram panel merely because it contains a label.
 
+A reviewed decision may adjust that mask in exactly one direction at a time. A
+cleanup override widens one region's erased mask; a cleanup exclusion preserves
+exact source pixels inside the erased mask; a marker cleanup window re-enables
+the base polygon mask inside one window of the padding that protects a detected
+marker. No one of the three authorizes another, none authorizes English text,
+and each is validated against the region's own geometry before any pixel
+changes. See section 8.7.
+
 LaMa/IOPaint compatibility with the target AMD GPU is unverified. An optional inpainting adapter must not pull a CUDA-only build into the core environment; it must pass a platform capability check, use an explicitly supported CPU path when configured, or report itself unavailable.
 
 ### 5.10 English is a vector overlay
@@ -334,6 +342,17 @@ runs/<document-id>/
       cleaned.png
       typeset-preview.png
       audit.json
+  packet/
+    packet.translated.pdf
+    packet.source-reference.pdf
+    packet.audit.json
+    packet.report.html
+    pages/
+      page-XXXX/
+        proof.pdf
+        proof.source.pdf
+        proof.cleaned.png
+        audit.json
   output/
     translated.pdf
     audit.json
@@ -404,6 +423,30 @@ Review all pages initially. Later, evidence may justify sampling high-confidence
 
 Cleanup consumes accepted region dispositions. Typesetting consumes only accepted English. Both emit previews before PDF assembly.
 
+Reviewed geometry decisions are applied in this stage and validated before any
+pixel changes:
+
+- A **cleanup override** widens one region's erased mask. It must name a region
+  that is actually translated, and an override that never applies is an error
+  rather than a silent no-op.
+- A **cleanup exclusion** preserves exact source pixels inside that erased mask
+  and authorizes no text and no erasure. Each box must intersect the region's
+  effective cleanup polygon, may extend past it by at most one antialiasing
+  margin so the cleanup feather cannot nibble the protected ink, must not
+  overlap another OCR region, and must not overlap another exclusion.
+- A **marker cleanup window** re-enables the base polygon mask inside the
+  padding that protects a marker inferred from this page's own source pixels,
+  and authorizes no text, no wider mask, and no marker pixel. It is checked in
+  exact image geometry: it must lie entirely inside the effective cleanup
+  polygon, must reach that marker's padding, must restore at least one pixel the
+  padding had removed, must never intersect the marker's own component pixels,
+  and must never overlap a reviewed exclusion or another window.
+
+A window therefore cannot reach a pixel the approved polygon did not already
+own, and an exclusion cannot erase anything. Each page records which region IDs
+received an override, an exclusion, a marker window, or any layout revision, so
+every applied change is attributable to one reviewed reason.
+
 ### 8.8 Assembly
 
 Preserve page count and page boxes. Embed fonts. Add document metadata that identifies the file as a private machine-assisted translation and records the source hash without embedding the source path.
@@ -433,10 +476,35 @@ CPU audit processed 38 OCR regions in 4.675220125 seconds with zero Japanese
 residue detections. Crop-specific visual QA judged it presentable.
 
 The same architecture can protect mixed-content marker pixels independently of
-the surrounding text mask; page 13 proves that capability for two markers. It
-does not make every dense page solvable. PDF page 74 remains blocked because its
-load-bearing valley/mountain micro-labels have no safe box or connector at the
-required minimum 6 pt. Do not waive or shrink below the threshold.
+the surrounding text mask; page 13 proves that capability for two markers. PDF
+page 74 was blocked at that point because its load-bearing valley/mountain
+micro-labels had no safe box or connector at the required minimum 6 pt. It was
+unblocked only inside the reviewed packet, by three layout revisions that place
+its English at exactly 6.0 pt; the minimum is neither waived nor shrunk, and the
+accepted risk that a repositioned label reads against the wrong crease is
+retained as a nonblocking review finding. Neither result makes every dense page
+solvable.
+
+The completed seven-page packet adds one aggregate audit layer above those page
+audits. All 15 blocking packet checks pass in
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/packet/packet.audit.json`
+(SHA-256 `2c622c62cbb913e27bf43093f299de4ae03f097da10101c3ed0810f7ca11dfd9`)
+for `packet.translated.pdf`
+(SHA-256 `3100474e952f29a84380f4defd4a844e0331dd721e3d1aaafbb608010c7592c9`)
+and its same-order reference `packet.source-reference.pdf`
+(SHA-256 `cbca39ef0c504908a161d80a7cd12f5e128abbb688821bac5a6736ff8836c8a5`).
+The checks are: page set, inputs, correction provenance, residue waivers, page
+proofs, region coverage, page geometry, visual integrity, raster residue,
+readability, page boxes, page order, searchability, Unicode residue, and
+reproducibility. They record source pages 1, 9, 10, 13, 74, 81, and 112 in
+ascending order; 37 manual corrections covered by revision provenance; no
+declared residue waiver; 167 dispositions over 167 detected regions; zero
+post-clean raster residue and zero extractable Japanese Unicode; selectable
+English on every assembled page; and unchanged hashes for the source, every page
+input, and every proof PDF. The static review report is `packet.report.html`
+(SHA-256 `4dad27d36dc7ac5678533ebafe0848b48ba618f8a5293bca6371cc93033691be`).
+This is aggregate evidence for one macOS CPU sample packet, not full-book or
+production acceptance.
 
 ## 9. CLI boundaries
 
@@ -450,7 +518,24 @@ origami-pdf translate-packet OCR.json... ...
 origami-pdf benchmark-vision-crops OCR.json SOURCE.png --page ... --region ... --candidate ... --no-zdr
 origami-pdf apply-revisions TRANSLATION.json REVISIONS.json ...
 origami-pdf render-page-proof SOURCE.pdf SOURCE.png OCR.json REVIEWED.json ...
+origami-pdf render-packet SOURCE.pdf SPEC.json --output-dir ...
 ```
+
+`render-packet` is the packet boundary. Its strict spec names 6–10 unique source
+pages in ascending document order and, per page, the exact source image, OCR,
+reviewed translation, revision, scorecard, and optional post-clean OCR
+artifacts; the spec also names one reviewer decision file carrying every layout
+revision and residue waiver. The spec, the decision, and the source PDF must
+agree on the same document ID, and the decision's page order must equal the
+spec's. Output defaults inside the content-addressed run; writing elsewhere
+requires `--allow-external-output`, and outputs may never overwrite an input.
+
+Evidence is persisted before failure. The packet artifact and a static,
+fully escaped HTML report with relative links to each page's source, cleaned
+image, proof PDF, and audit are written on every run — including runs where a
+page proof, the assembly, or a blocking check fails — and only then does the
+command exit non-zero with the failing checks on stdout. A blocked or failed
+packet is therefore as inspectable as a passing one.
 
 Future orchestration may expose `translate`, `resume`, `review`, `audit`, and
 `assemble`, but it must not hide these persisted stage boundaries. Resume reads

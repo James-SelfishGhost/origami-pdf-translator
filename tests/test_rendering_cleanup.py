@@ -13,7 +13,12 @@ from origami_pdf.rendering import (
     SourcePolygon,
     clean_page,
 )
-from origami_pdf.rendering.models import CleanupRegion, NormalizedBox
+from origami_pdf.rendering.cleanup import _cleanup_mask
+from origami_pdf.rendering.models import (
+    CleanupRegion,
+    NormalizedBox,
+    normalized_box_pixel_bounds,
+)
 
 
 def rectangle(
@@ -139,4 +144,210 @@ def test_out_of_bounds_and_degenerate_regions_are_rejected() -> None:
                 NormalizedPoint(x=0.2, y=0.2),
                 NormalizedPoint(x=0.3, y=0.3),
             )
+        )
+
+
+# Measured source page 10, region p0009-r0022 ("紙を引き出す"), canonical 2026x2992
+# raster. Automatic detection protects the trailing left_triangle marker with a
+# padded box [319, 2647, 341, 2664] around its exact component pixels
+# [321, 2649, 339, 2662]. That padding also traps a 21-pixel tip of the final す at
+# [319, 2662, 330, 2664]: inside the padding, strictly outside the component.
+PAGE10_SIZE = (2026, 2992)
+PAGE10_REGION_POLYGON = (
+    0.05873642645607108,
+    0.8856951871657754,
+    0.16337611056268508,
+    0.9004010695187166,
+)
+PAGE10_MARKER_BOX = NormalizedBox(
+    left=0.15745310957551825,
+    top=0.8846925133689839,
+    right=0.16831194471865746,
+    bottom=0.8903743315508021,
+)
+PAGE10_COMPONENT_PX = (321, 2649, 339, 2662)
+PAGE10_WINDOW = NormalizedBox(
+    left=0.15745310957551825,
+    top=0.8897058823529411,
+    right=0.16288252714708787,
+    bottom=0.8903743315508021,
+)
+PAGE10_WINDOW_PX = (319, 2662, 330, 2664)
+PAGE10_SLIVER_PIXELS = tuple(
+    [(column, 2662) for column in range(319, 330)]
+    + [(column, 2663) for column in range(319, 329)]
+)
+PAGE10_BODY_ROWS = (2652, 2693)
+PAGE10_BODY_COLUMNS = (119, 319)
+PAGE_WHITE = (250, 248, 240)
+PAGE_INK = (24, 22, 20)
+MARKER_RGB = (150, 80, 60)
+
+
+def build_page10_marker_source(path: Path) -> Image.Image:
+    """Draw the measured page-10 geometry: body ink, marker triangle, glyph tip."""
+
+    pixels = np.full((PAGE10_SIZE[1], PAGE10_SIZE[0], 3), PAGE_WHITE, dtype=np.uint8)
+    pixels[
+        PAGE10_BODY_ROWS[0] : PAGE10_BODY_ROWS[1],
+        PAGE10_BODY_COLUMNS[0] : PAGE10_BODY_COLUMNS[1],
+    ] = PAGE_INK
+    for row in range(PAGE10_COMPONENT_PX[1], PAGE10_COMPONENT_PX[3]):
+        distance = abs(row - 2655)
+        pixels[row, 321 + (17 * distance) // 6 : PAGE10_COMPONENT_PX[2]] = MARKER_RGB
+    for column, row in PAGE10_SLIVER_PIXELS:
+        pixels[row, column] = PAGE_INK
+    image = Image.fromarray(pixels, mode="RGB")
+    image.save(path)
+    return image
+
+
+def page10_region() -> SourcePolygon:
+    return SourcePolygon(
+        region_id="p0009-r0022",
+        page_index=0,
+        polygon=rectangle(*PAGE10_REGION_POLYGON),
+    )
+
+
+def test_reviewed_reinclude_window_erases_only_the_trapped_glyph_sliver(
+    tmp_path: Path,
+) -> None:
+    source_path = tmp_path / "page10-source.png"
+    source = build_page10_marker_source(source_path)
+    region = page10_region()
+    config = CleanupConfig(feather_margin_px=0, sample_margin_px=2)
+
+    trapped_path = tmp_path / "page10-trapped.png"
+    clean_page(
+        source_path,
+        [CleanupRegion.from_source(region, excluded_boxes=(PAGE10_MARKER_BOX,))],
+        trapped_path,
+        config=config,
+    )
+    before = np.asarray(source)
+    with Image.open(trapped_path) as opened:
+        trapped = np.asarray(opened.convert("RGB"))
+    # Padding alone traps the glyph tip: all 21 pixels survive the cleanup pass.
+    assert all(
+        tuple(trapped[row, column]) == PAGE_INK for column, row in PAGE10_SLIVER_PIXELS
+    )
+
+    reopened_path = tmp_path / "page10-reopened.png"
+    clean_page(
+        source_path,
+        [
+            CleanupRegion.from_source(
+                region,
+                excluded_boxes=(PAGE10_MARKER_BOX,),
+                reinclude_boxes=(PAGE10_WINDOW,),
+            )
+        ],
+        reopened_path,
+        config=config,
+    )
+    with Image.open(reopened_path) as opened:
+        reopened_rgb = opened.convert("RGB")
+        reopened = np.asarray(reopened_rgb)
+        # Every marker component pixel is byte-identical to the source scan.
+        assert reopened_rgb.crop(PAGE10_COMPONENT_PX).tobytes() == source.crop(
+            PAGE10_COMPONENT_PX
+        ).tobytes()
+
+    changed = np.any(before != reopened, axis=2)
+    padding = normalized_box_pixel_bounds(PAGE10_SIZE, PAGE10_MARKER_BOX)
+    changed_in_padding = {
+        (int(column) + padding[0], int(row) + padding[1])
+        for row, column in np.argwhere(
+            changed[padding[1] : padding[3], padding[0] : padding[2]]
+        )
+    }
+    assert changed_in_padding == set(PAGE10_SLIVER_PIXELS)
+    assert len(changed_in_padding) == 21
+    assert all(
+        tuple(reopened[row, column]) == PAGE_WHITE
+        for column, row in PAGE10_SLIVER_PIXELS
+    )
+    body = reopened[
+        PAGE10_BODY_ROWS[0] : PAGE10_BODY_ROWS[1],
+        PAGE10_BODY_COLUMNS[0] : PAGE10_BODY_COLUMNS[1],
+    ]
+    assert np.array_equal(body, np.full(body.shape, PAGE_WHITE, dtype=np.uint8))
+    assert int(changed.sum()) == body.shape[0] * body.shape[1] + 21
+
+
+def test_reinclude_window_authorizes_only_its_own_pixels_in_the_cleanup_mask() -> None:
+    authorized = (
+        np.asarray(
+            _cleanup_mask(
+                PAGE10_SIZE,
+                CleanupRegion.from_source(
+                    page10_region(),
+                    excluded_boxes=(PAGE10_MARKER_BOX,),
+                    reinclude_boxes=(PAGE10_WINDOW,),
+                ),
+            )
+        )
+        > 0
+    )
+    left, top, right, bottom = PAGE10_WINDOW_PX
+    assert authorized[top:bottom, left:right].all()
+    padding = normalized_box_pixel_bounds(PAGE10_SIZE, PAGE10_MARKER_BOX)
+    inside_padding = authorized[
+        padding[1] : padding[3], padding[0] : padding[2]
+    ].copy()
+    inside_padding[
+        top - padding[1] : bottom - padding[1], left - padding[0] : right - padding[0]
+    ] = False
+    assert not inside_padding.any()
+    assert not authorized[
+        PAGE10_COMPONENT_PX[1] : PAGE10_COMPONENT_PX[3],
+        PAGE10_COMPONENT_PX[0] : PAGE10_COMPONENT_PX[2],
+    ].any()
+    assert authorized[
+        PAGE10_BODY_ROWS[0] : PAGE10_BODY_ROWS[1],
+        PAGE10_BODY_COLUMNS[0] : PAGE10_BODY_COLUMNS[1],
+    ].all()
+
+
+def test_reinclude_boxes_are_rejected_when_they_reopen_nothing(tmp_path: Path) -> None:
+    region = page10_region()
+    with pytest.raises(ValidationError, match="requires an excluded box"):
+        CleanupRegion.from_source(region, reinclude_boxes=(PAGE10_WINDOW,))
+    with pytest.raises(ValidationError, match="reopens no excluded box"):
+        CleanupRegion.from_source(
+            region,
+            excluded_boxes=(
+                NormalizedBox(left=0.06, top=0.886, right=0.08, bottom=0.9),
+            ),
+            reinclude_boxes=(PAGE10_WINDOW,),
+        )
+    with pytest.raises(ValidationError, match="reinclude boxes must be distinct"):
+        CleanupRegion.from_source(
+            region,
+            excluded_boxes=(PAGE10_MARKER_BOX,),
+            reinclude_boxes=(PAGE10_WINDOW, PAGE10_WINDOW),
+        )
+
+    source_path = tmp_path / "page10-source.png"
+    build_page10_marker_source(source_path)
+    # This window reopens only padding the cleanup polygon never owned.
+    outside_polygon = NormalizedBox(
+        left=332 / PAGE10_SIZE[0],
+        top=2662 / PAGE10_SIZE[1],
+        right=341 / PAGE10_SIZE[0],
+        bottom=2664 / PAGE10_SIZE[1],
+    )
+    with pytest.raises(CleanupError, match="restores no cleanup pixels"):
+        clean_page(
+            source_path,
+            [
+                CleanupRegion.from_source(
+                    region,
+                    excluded_boxes=(PAGE10_MARKER_BOX,),
+                    reinclude_boxes=(outside_polygon,),
+                )
+            ],
+            tmp_path / "page10-nothing.png",
+            config=CleanupConfig(feather_margin_px=0, sample_margin_px=2),
         )

@@ -177,7 +177,7 @@ Any error in fold direction, count, measurement, or reference point is critical 
 
 ## Milestone 3 — One-page cleanup and typesetting proof
 
-### Status — first sample gate passed on PDF page 13; dense page 74 remains open
+### Status — page-13 sample gate passed; dense page 74 stayed blocked until Milestone 4
 
 The accepted artifact is
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
@@ -191,10 +191,15 @@ minimum contrast 5.1053:1, no visual/protected overlap, and searchable English.
 The YomiToku CPU audit processed 38 OCR regions in 4.675220125 seconds with zero
 Japanese residue. Crop-specific visual QA judged it presentable.
 
-This closes only the page-13 Milestone 3 sample gate. PDF page 74 is not waived:
-its load-bearing valley/mountain micro-labels have no safe box or connector at
-the 6 pt minimum. The complete representative packet, full book, production
-quality, and Linux/AMD gates remain open.
+This closed only the page-13 Milestone 3 sample gate. At this point PDF page 74
+was still blocked and not waived: its load-bearing valley/mountain micro-labels
+had no safe box or connector at the 6 pt minimum. That blocker was cleared only
+in Milestone 4, and only through three reviewed layout revisions on that page
+whose English lands at exactly 6.0 pt minimum type; no threshold was lowered.
+The residual risk those revisions accepted — that a reader may associate a
+repositioned valley/mountain label with the wrong crease — survives as a
+recorded nonblocking Milestone 4 review finding, not as a removed constraint.
+The full book, production quality, and Linux/AMD gates remain open.
 
 ### Work
 
@@ -216,6 +221,54 @@ quality, and Linux/AMD gates remain open.
 - A generated review sheet shows source, masks, cleaned page, translated page, and audit findings.
 
 ## Milestone 4 — Representative packet end to end
+
+### Status — macOS representative-packet gate passed on 2026-08-16
+
+The accepted packet is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/packet/packet.translated.pdf`
+(SHA-256 `3100474e952f29a84380f4defd4a844e0331dd721e3d1aaafbb608010c7592c9`),
+assembled against the same-order reference
+`packet.source-reference.pdf`
+(SHA-256 `cbca39ef0c504908a161d80a7cd12f5e128abbb688821bac5a6736ff8836c8a5`)
+in that directory. Its machine-readable evidence is `packet.audit.json`
+(SHA-256 `2c622c62cbb913e27bf43093f299de4ae03f097da10101c3ed0810f7ca11dfd9`)
+and its static review report is `packet.report.html`
+(SHA-256 `4dad27d36dc7ac5678533ebafe0848b48ba618f8a5293bca6371cc93033691be`).
+
+- All 15 blocking packet checks pass; the recorded packet status is `pass`.
+- Seven ordered source pages — 1, 9, 10, 13, 74, 81, and 112 — assemble in
+  ascending document order, one page each.
+- 167 detected source regions carry 167 explicit dispositions, exactly one per
+  region: 92 `translated`, 71 `preserved`, 4 `false_positive`, and 0
+  `needs_review`.
+- Zero Japanese residue. Post-clean re-OCR found none on any page, and the
+  assembled PDF exposes no extractable Japanese Unicode range.
+- Zero residue waivers were declared, so no page passed on an exception.
+- 37 manual corrections and 17 reviewed layout revisions are bound to the exact
+  packet spec (SHA-256
+  `41d7c11d0264eabe127601bdc2d9a18085e30bed1d689a50e119d219e1ae875a`) and
+  reviewer decision (SHA-256
+  `c9523adfe1d11dda400724464a01e26a4695dd57d720d39f4d4176ea27543392`) hashes,
+  with per-region provenance for every correction.
+- Every assembled page is pixel-identical at 300 dpi to the page proof that was
+  audited, so assembly introduced no visual change of its own.
+- The assembled PDF keeps source page boxes and packet order, yields selectable
+  English, and carries private metadata that records the source hash and no
+  source path.
+- `uv run ruff check .`, `uv run pyright`, and `uv run pytest -q` (282 tests)
+  pass on the M5 Pro.
+
+An independent, technically informed review followed the translated packet
+without consulting the Japanese source and accepted its usability and crops. It
+recorded three nonblocking risks: a possible mis-association of a repositioned
+valley/mountain label on page 74; a flat cleanup strip on page 81; and five
+sub-legibility pixels inside marker padding on page 10. None of the three is
+detected Japanese residue, and none was waived.
+
+**Open:** this is one reviewed seven-page sample on macOS Apple Silicon CPU. It
+is not production readiness, not full-book coverage, not broader-book or general
+OCR/translation quality, and not any Linux x86_64 or AMD/ROCm result. Those stay
+the Milestone 5, 7, and 8 gates.
 
 ### Work
 
@@ -332,9 +385,12 @@ This milestone requires access to the actual deployment host. Until then, its ha
 
 ## Immediate next action
 
-Complete the remaining representative-page proofs without weakening the accepted
-page-13 thresholds. PDF page 74 stays review-blocked until its load-bearing
-valley/mountain micro-labels have a safe at-least-6-pt placement or connector.
-Then assemble and audit the full representative packet. Keep the web UI,
-114-page run, production claims, and Linux/AMD support blocked until their
-separate quality, privacy, scale, and hardware gates pass.
+The seven-page representative packet is accepted; do not reopen it by weakening
+the thresholds that produced it. Take Milestone 5 next: bounded page/API
+concurrency, resume, cost ceilings, failure summary, and a prioritized review
+queue over the full 114-page book, reusing the accepted packet contracts
+unchanged. Carry the three nonblocking packet review findings — the page-74
+label association, the page-81 flat cleanup strip, and the five page-10
+marker-padding pixels — into that run as open inputs rather than closed items.
+Keep the web UI, production claims, broader books, and Linux/AMD support blocked
+until their separate quality, privacy, scale, and hardware gates pass.

@@ -6,7 +6,7 @@ Origami PDF Translator targets **Python 3.12 managed by `uv`** on two platform f
 
 | Profile | Architecture | Hardware | Current verification state |
 |---|---|---|---|
-| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR packet and one-page cleanup/typesetting/audit sample verified; broader and production gates remain open |
+| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR packet and the seven-page cleanup/typesetting/assembly/audit packet verified; full-book, broader-book, and production gates remain open |
 | Deployment | Linux on x86_64 | Ryzen CPU and an AMD GPU expected to have 12+ GB VRAM | Exact CPU, GPU, distribution, driver, runtime, and every project workflow remain unverified on the target host |
 
 The portable core is CPU-first. PDF inspection, page rendering, manifests, deterministic cleanup, vector typesetting, assembly, and audits must work without CUDA, Metal/MPS, ROCm, or an accelerator-specific Python wheel. CUDA is never a project requirement.
@@ -67,20 +67,36 @@ This is the current development and executable verification profile.
 
 A component that lacks a verified MPS path remains valid only if its CPU path works or the component reports itself unavailable and another configured adapter can satisfy the stage.
 
-Recorded M5 CPU evidence also covers the first accepted cleanup/typesetting
-sample. PDF page 13 is
-`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
-(SHA-256 `733f3fd5e467091a4e7e78782ae9f409b91f315c288d6583daebcc9951f503`);
-its schema-4 audit is
-`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013/audit.json`
-(SHA-256 `49cab7b4b3029f40baff1734fb26a9505cc610d2aebd311669b3b0dca6d31aaf`).
-All 10 blocking audits pass: 22 placements/38 dispositions; 6–14.5 pt fonts;
-four expanded boxes; two preserved markers protected in place; minimum contrast
-5.1053:1; and no visual/protected overlap. The YomiToku CPU audit processed 38
-OCR regions in 4.675220125 seconds with zero Japanese residue. This proves those
-contracts on one M5 CPU page only. PDF page 74 remains blocked by
-valley/mountain micro-label geometry; the complete representative packet and
-full-book paths have not passed.
+Recorded M5 CPU evidence now covers the complete seven-page representative
+packet rather than a single page. The accepted packet is
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/packet/packet.translated.pdf`
+(SHA-256 `3100474e952f29a84380f4defd4a844e0331dd721e3d1aaafbb608010c7592c9`),
+assembled against the same-order reference `packet.source-reference.pdf`
+(SHA-256 `cbca39ef0c504908a161d80a7cd12f5e128abbb688821bac5a6736ff8836c8a5`).
+Its evidence is `packet.audit.json`
+(SHA-256 `2c622c62cbb913e27bf43093f299de4ae03f097da10101c3ed0810f7ca11dfd9`)
+and its static report `packet.report.html`
+(SHA-256 `4dad27d36dc7ac5678533ebafe0848b48ba618f8a5293bca6371cc93033691be`).
+
+All 15 blocking packet checks pass over source pages 1, 9, 10, 13, 74, 81, and
+112: 167 explicit dispositions across 167 detected regions; 37 manual
+corrections and 17 layout revisions bound to the recorded spec and decision
+hashes; zero post-clean Japanese OCR residue and zero extractable Japanese
+Unicode; zero residue waivers; matching page boxes and packet order; selectable
+English on every assembled page; and every assembled page pixel-identical at 300
+dpi to the proof that was audited. Each page keeps its own proof, cleaned image,
+and audit under `packet/pages/page-XXXX/`; the first accepted page remains PDF
+page 13, whose earlier standalone proof is `proofs/page-0013-v3/proof.pdf`
+(SHA-256 `733f3fd5e467091a4e7e7e78782ae9f409b91f315c288d6583daebcc9951f503`).
+
+An independent, technically informed review accepted the packet's usability and
+crops and recorded three nonblocking risks: label association on page 74, a flat
+cleanup strip on page 81, and five sub-legibility pixels inside marker padding on
+page 10. None of the three is detected Japanese residue.
+
+This proves those contracts on the macOS M5 Pro CPU profile for one seven-page
+sample. It is not full-book coverage, not production quality, and not evidence
+about Linux x86_64, an AMD GPU, or ROCm.
 
 ### Linux x86_64: Ryzen CPU and AMD GPU with 12+ GB VRAM
 
@@ -135,12 +151,13 @@ The same core contract tests and smoke scenarios must cover both profiles:
 6. restart/resume without repeating completed work.
 
 Only the macOS M5 Pro profile can be executed in the current development
-environment. Its recorded evidence is limited to the cited OCR packet,
-crop-benchmark control path, and page-13 cleanup/typesetting/audit sample. Linux
-x86_64 CPU behavior and any AMD/ROCm acceleration remain acceptance gates to run
-on the eventual target hardware. Until those runs are recorded, documentation
-and release notes must label Linux/ROCm support as unverified rather than
-inferred.
+environment. Its recorded evidence is limited to the cited OCR packet, the
+crop-benchmark control path, and the seven-page cleanup/typesetting/assembly/
+audit packet. Linux x86_64 CPU behavior and any AMD/ROCm acceleration remain
+acceptance gates to run on the eventual target hardware; neither has been
+executed, and nothing in the packet evidence bears on them. Until those runs are
+recorded, documentation and release notes must label Linux/ROCm support as
+unverified rather than inferred.
 
 ## Evidence boundary
 

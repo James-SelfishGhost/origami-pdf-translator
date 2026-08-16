@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from pypdf import PdfReader, PdfWriter
@@ -11,11 +11,60 @@ from pypdf import PdfReader, PdfWriter
 class AssemblyError(ValueError):
     pass
 
+def _looks_like_path(value: str) -> bool:
+    candidate = value.strip()
+    if candidate.startswith(("/", "\\", "./", "../", "~/", "file:")):
+        return True
+    if (
+        len(candidate) >= 3
+        and candidate[0].isalpha()
+        and candidate[1] == ":"
+        and candidate[2] in "/\\"
+    ):
+        return True
+    return (
+        ("/" in candidate or "\\" in candidate)
+        and candidate.casefold().endswith(".pdf")
+    )
 
-def assemble_pdf(page_pdfs: Iterable[str | Path], output: str | Path) -> Path:
+
+def _normalize_metadata(metadata: Mapping[str, str] | None) -> dict[str, str]:
+    if metadata is None:
+        return {}
+    if not isinstance(metadata, Mapping):
+        raise AssemblyError("PDF metadata must be a mapping of string keys and values")
+
+    normalized: dict[str, str] = {}
+    for raw_key, value in metadata.items():
+        if not isinstance(raw_key, str) or not isinstance(value, str):
+            raise AssemblyError("PDF metadata keys and values must be strings")
+        key = raw_key.strip().lstrip("/")
+        if not key:
+            raise AssemblyError("PDF metadata keys must not be blank")
+        if "\x00" in key or "\x00" in value:
+            raise AssemblyError("PDF metadata must not contain NUL characters")
+        if _looks_like_path(value):
+            raise AssemblyError("PDF metadata must not contain filesystem paths")
+
+        normalized_key = f"/{key}"
+        if normalized_key in normalized:
+            raise AssemblyError(
+                f"duplicate PDF metadata key after normalization: {normalized_key}"
+            )
+        normalized[normalized_key] = value
+    return dict(sorted(normalized.items()))
+
+
+def assemble_pdf(
+    page_pdfs: Iterable[str | Path],
+    output: str | Path,
+    *,
+    metadata: Mapping[str, str] | None = None,
+) -> Path:
     ordered_paths = [Path(path) for path in page_pdfs]
     if not ordered_paths:
         raise AssemblyError("at least one page PDF is required")
+    normalized_metadata = _normalize_metadata(metadata)
     output_path = Path(output)
     output_resolved = output_path.resolve()
     if any(path.resolve() == output_resolved for path in ordered_paths):
@@ -35,6 +84,9 @@ def assemble_pdf(page_pdfs: Iterable[str | Path], output: str | Path) -> Path:
             )
         readers.append(reader)
         writer.add_page(reader.pages[0])
+
+    if normalized_metadata:
+        writer.add_metadata(normalized_metadata)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None

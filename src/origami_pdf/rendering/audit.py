@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from collections.abc import Iterable, Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -10,6 +11,8 @@ import pypdfium2 as pdfium
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 from pydantic import Field
 from pypdf import PdfReader
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
 
 from origami_pdf.ocr import read_ocr_page
 
@@ -521,7 +524,7 @@ def audit_visual_integrity(
     source_image: str | Path | None = None,
     output_pdf: str | Path | None = None,
     cleanup_regions: Iterable[CleanupRegion | SourcePolygon | object] | None = None,
-    replacement_boxes: Iterable[NormalizedBox] | None = None,
+    replacement_boxes: Sequence[NormalizedBox] | None = None,
 ) -> AuditCheck:
     if (
         source_image is None
@@ -543,8 +546,24 @@ def audit_visual_integrity(
     try:
         with Image.open(source_image) as source_opened:
             source_opened.load()
-            source = source_opened.convert("RGB")
-        output = _rasterize_single_page_pdf(Path(output_pdf), source.size)
+            canonical_size = source_opened.size
+        source = _rasterize_image_reference(
+            Path(source_image),
+            Path(output_pdf),
+            canonical_size,
+        )
+        _assert_canonical_raster_size(
+            "source-image reference", source.size, canonical_size
+        )
+        output = _rasterize_single_page_pdf_unchecked(
+            Path(output_pdf), canonical_size
+        )
+        _assert_canonical_raster_size("final PDF", output.size, canonical_size)
+        if source.size != output.size:
+            raise ValueError(
+                "source-image reference and output PDF raster geometry differs: "
+                f"{source.size} != {output.size}"
+            )
     except Exception as error:  # noqa: BLE001 -- image/PDF failures are audit results
         return AuditCheck(
             name="visual_integrity_outside_masks",
@@ -701,7 +720,68 @@ def _clip_polygon(
     return result
 
 
-def _rasterize_single_page_pdf(
+# PDFium resolves a fractional render scale to whole canvas pixels, so a
+# faithful raster may land one pixel away from the canonical source on each
+# axis. Anything larger is a real geometry change, not rounding.
+_CANONICAL_RASTER_TOLERANCE_PX = 1
+
+
+def _assert_canonical_raster_size(
+    label: str,
+    raster_size: tuple[int, int],
+    canonical_size: tuple[int, int],
+) -> None:
+    width, height = raster_size
+    canonical_width, canonical_height = canonical_size
+    if (
+        abs(width - canonical_width) > _CANONICAL_RASTER_TOLERANCE_PX
+        or abs(height - canonical_height) > _CANONICAL_RASTER_TOLERANCE_PX
+    ):
+        raise ValueError(
+            f"{label} raster geometry differs from canonical source by more than "
+            f"{_CANONICAL_RASTER_TOLERANCE_PX} px per axis: "
+            f"{width}x{height} != {canonical_width}x{canonical_height}"
+        )
+
+
+def _rasterize_image_reference(
+    source_image: Path,
+    output_pdf: Path,
+    expected_size: tuple[int, int],
+) -> Image.Image:
+    output_document = PdfReader(output_pdf)
+    if len(output_document.pages) != 1:
+        raise ValueError(
+            f"expected one output page, found {len(output_document.pages)}"
+        )
+    page = output_document.pages[0]
+    page_width = float(page.mediabox.width)
+    page_height = float(page.mediabox.height)
+    with tempfile.TemporaryDirectory(prefix="origami-pdf-audit-") as directory:
+        reference_pdf = Path(directory) / "source-image-reference.pdf"
+        document = canvas.Canvas(
+            str(reference_pdf),
+            pagesize=(page_width, page_height),
+            invariant=1,
+        )
+        document.drawImage(
+            ImageReader(str(source_image)),
+            0,
+            0,
+            width=page_width,
+            height=page_height,
+            preserveAspectRatio=False,
+            mask="auto",
+        )
+        document.showPage()
+        document.save()
+        return _rasterize_single_page_pdf_unchecked(
+            reference_pdf,
+            expected_size,
+        )
+
+
+def _rasterize_single_page_pdf_unchecked(
     output_pdf: Path, expected_size: tuple[int, int]
 ) -> Image.Image:
     document = pdfium.PdfDocument(output_pdf)
@@ -717,19 +797,13 @@ def _rasterize_single_page_pdf(
             )
             bitmap = cast(Any, page).render(scale=scale, rotation=0)
             try:
-                raster = bitmap.to_pil().convert("RGB").copy()
+                return bitmap.to_pil().convert("RGB").copy()
             finally:
                 bitmap.close()
         finally:
             page.close()
     finally:
         document.close()
-    if raster.size != (width_px, height_px):
-        raise ValueError(
-            "final PDF raster geometry differs from canonical source: "
-            f"{raster.size} != {(width_px, height_px)}"
-        )
-    return raster
 
 
 def _overall_status(checks: Sequence[AuditCheck]) -> AuditStatus:

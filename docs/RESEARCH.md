@@ -273,10 +273,13 @@ residue. Crop-specific visual QA judged the result presentable. This demonstrate
 mixed-marker protection on one M5 Pro sample page, not general
 production readiness.
 
-PDF page 74 remains an explicit negative result. Its load-bearing
-valley/mountain micro-labels do not have a safe box or connector that can hold
-English at or above 6 pt without damaging diagram associations. The page must
-remain blocked; the minimum-size and visual-integrity gates are not waived.
+PDF page 74 was an explicit negative result at this stage: its load-bearing
+valley/mountain micro-labels had no safe box or connector that could hold
+English at or above 6 pt without damaging diagram associations. It was unblocked
+only in the Milestone 4 packet, by three reviewed layout revisions whose English
+lands at exactly 6.0 pt. The minimum-size and visual-integrity gates were not
+waived, and the accepted risk that a repositioned label reads against the wrong
+crease is retained as a nonblocking review finding.
 
 ## Legal and license constraints
 

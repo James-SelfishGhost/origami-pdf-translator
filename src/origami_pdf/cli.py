@@ -28,7 +28,12 @@ from .pdf import (
     preflight_pdf,
     render_pdf_pages,
 )
-from .rendering import ProofAuditError, render_page_proof
+from .rendering import (
+    PacketError,
+    ProofAuditError,
+    render_packet,
+    render_page_proof,
+)
 from .run import RunContext, SourceChangedError, create_run
 from .translation import (
     DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
@@ -1081,6 +1086,101 @@ def render_page_proof_command(
             "output_sha256": artifact.output_pdf_sha256,
             "artifact": str(artifact_path),
             "bundle": str(bundle),
+        }
+    )
+
+
+@app.command("render-packet")
+def render_packet_command(
+    source_pdf: SourceArgument,
+    spec_json: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    output_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--output-dir",
+            help="Packet directory; defaults inside the content-addressed run.",
+        ),
+    ] = None,
+    run_root: RunRootOption = Path("runs"),
+    allow_external_output: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-output",
+            help="Acknowledge that --output-dir is outside the generated run.",
+        ),
+    ] = False,
+) -> None:
+    """Render, assemble, audit, and report one ordered 6-10 page packet."""
+
+    try:
+        context = create_run(source_pdf, run_root)
+        run_resolved = context.run_dir.resolve()
+        default_dir = context.run_dir / "packet"
+        if not default_dir.expanduser().resolve().is_relative_to(run_resolved):
+            raise RuntimeError(
+                "generated packet directory resolves outside its content-addressed run"
+            )
+        destination = output_dir or default_dir
+        if (
+            not destination.expanduser().resolve().is_relative_to(run_resolved)
+            and not allow_external_output
+        ):
+            raise ValueError(
+                "external packet output requires --allow-external-output; "
+                f"default directory is {default_dir}"
+            )
+        artifact = render_packet(context.source_copy, spec_json, destination)
+    except PacketError as error:
+        _echo_json(
+            {
+                "packet_status": error.artifact.status,
+                "pages": [
+                    {
+                        "page": page.page_index + 1,
+                        "status": page.status,
+                        "output": page.output_pdf,
+                        "error": page.error,
+                    }
+                    for page in error.artifact.pages
+                ],
+                "checks": [
+                    {
+                        "name": check.name,
+                        "status": check.status,
+                        "blocking": check.blocking,
+                        "message": check.message,
+                    }
+                    for check in error.artifact.checks
+                ],
+                "report": error.artifact.report_html,
+                "artifact": str(error.artifact_path),
+            }
+        )
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "SPEC_JSON") from error
+
+    _echo_json(
+        {
+            "packet_status": artifact.status,
+            "pages": [page.page_index + 1 for page in artifact.pages],
+            "checks": [
+                {
+                    "name": check.name,
+                    "status": check.status,
+                    "blocking": check.blocking,
+                    "message": check.message,
+                }
+                for check in artifact.checks
+            ],
+            "packet_pdf": artifact.packet_pdf,
+            "packet_pdf_sha256": artifact.packet_pdf_sha256,
+            "source_reference_pdf": artifact.source_reference_pdf,
+            "report": artifact.report_html,
+            "output_dir": str(Path(destination).expanduser().resolve()),
         }
     )
 

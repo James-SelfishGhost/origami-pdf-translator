@@ -69,6 +69,7 @@ class TypesetConfig:
     source_ink_minimum_delta: int = 24
     source_ink_extreme_percentile: float = 99.0
     maximum_foreground_fraction: float = 0.0
+    maximum_reviewed_background_outlier_fraction: float = 0.015
 
     def __post_init__(self) -> None:
         if self.minimum_font_size_pt < 6.0:
@@ -95,6 +96,10 @@ class TypesetConfig:
             raise ValueError("background_color_tolerance must be in [0, 255]")
         if not 0.0 <= self.maximum_foreground_fraction <= 1.0:
             raise ValueError("maximum_foreground_fraction must be in [0, 1]")
+        if not 0 <= self.maximum_reviewed_background_outlier_fraction <= 0.05:
+            raise ValueError(
+                "maximum_reviewed_background_outlier_fraction must be in [0, 0.05]"
+            )
         if not 1 <= self.source_ink_minimum_delta <= 255:
             raise ValueError("source_ink_minimum_delta must be in [1, 255]")
         if not 50 <= self.source_ink_extreme_percentile <= 100:
@@ -354,8 +359,30 @@ def _layout_placement(
         NormalizedPoint(x=point.x, y=1.0 - point.y)
         for point in placement.polygon.points
     )
-    rectangle = _safe_rectangle(polygon, page_width, page_height, config.padding_pt)
-    if placement.protected_marker is not None:
+    source_rectangle = _safe_rectangle(
+        polygon, page_width, page_height, config.padding_pt
+    )
+    rectangle = source_rectangle
+    if placement.replacement_box_override is not None:
+        rectangle = _reviewed_replacement_rectangle(
+            placement,
+            source_rectangle,
+            page_width,
+            page_height,
+            source_pixels,
+            own_source_mask,
+            blocked_mask,
+            all_source_mask,
+            config,
+        )
+        background_rgb = _reviewed_replacement_background(
+            placement,
+            source_pixels,
+            own_source_mask,
+            blocked_mask,
+            config,
+        )
+    elif placement.protected_marker is not None:
         marker = placement.protected_marker
         if marker.edge == "leading":
             rectangle = (
@@ -371,8 +398,9 @@ def _layout_placement(
                 min(rectangle[2], marker.box.left * page_width),
                 rectangle[3],
             )
+    text_rgb = _adjust_text_contrast(text_rgb, background_rgb)
     source_height_font_cap_pt = _source_height_font_cap(
-        rectangle, placement.orientation, font_name, config
+        source_rectangle, placement.orientation, font_name, config
     )
     if placement.font_size_pt is not None:
         if placement.font_size_pt < config.minimum_font_size_pt:
@@ -410,6 +438,12 @@ def _layout_placement(
     )
     if layout is not None:
         return layout
+    if placement.replacement_box_override is not None:
+        raise TextFitError(
+            f"English text for region {placement.region_id!r} does not fit "
+            f"its exact reviewed replacement box at or above "
+            f"{config.minimum_font_size_pt:g} pt"
+        )
     if placement.orientation == "vertical":
         raise TextFitError(
             f"English text for vertical region {placement.region_id!r} does not fit "
@@ -437,6 +471,153 @@ def _layout_placement(
         f"English text for region {placement.region_id!r} does not fit at or above "
         f"{config.minimum_font_size_pt:g} pt; no background-safe expansion avoids "
         "protected regions and foreground/diagram ink"
+    )
+
+
+def _reviewed_replacement_rectangle(
+    placement: TextPlacement,
+    source_rectangle: tuple[float, float, float, float],
+    page_width: float,
+    page_height: float,
+    source_pixels: np.ndarray[Any, np.dtype[np.uint8]],
+    own_source_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    blocked_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    all_source_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    config: TypesetConfig,
+) -> tuple[float, float, float, float]:
+    override = placement.replacement_box_override
+    if override is None:
+        raise PlacementGeometryError("reviewed replacement box is missing")
+    rectangle = (
+        override.left * page_width,
+        (1.0 - override.bottom) * page_height,
+        override.right * page_width,
+        (1.0 - override.top) * page_height,
+    )
+    source_center = (
+        (source_rectangle[0] + source_rectangle[2]) / 2,
+        (source_rectangle[1] + source_rectangle[3]) / 2,
+    )
+    target_center = (
+        (rectangle[0] + rectangle[2]) / 2,
+        (rectangle[1] + rectangle[3]) / 2,
+    )
+    if (
+        abs(target_center[0] - source_center[0])
+        > config.maximum_horizontal_expansion_pt
+        or abs(target_center[1] - source_center[1])
+        > config.maximum_vertical_expansion_pt
+    ):
+        raise PlacementGeometryError(
+            f"reviewed replacement box for region {placement.region_id!r} "
+            "is too far from its source anchor"
+        )
+
+    sample_mask_image = Image.fromarray(
+        own_source_mask.astype(np.uint8) * 255, mode="L"
+    ).filter(ImageFilter.MaxFilter(config.background_sample_margin_px * 2 + 1))
+    sample_mask = np.asarray(sample_mask_image, dtype=np.uint8) > 0
+    sample_mask &= ~all_source_mask
+    sample_mask &= ~blocked_mask
+    samples = source_pixels[sample_mask]
+    if len(samples) < config.minimum_background_sample_pixels:
+        raise PlacementGeometryError(
+            f"region {placement.region_id!r} lacks background evidence "
+            "for its reviewed replacement box"
+        )
+    width_px = own_source_mask.shape[1]
+    height_px = own_source_mask.shape[0]
+    left_px, top_px, right_px, bottom_px = normalized_box_pixel_bounds(
+        (width_px, height_px), override
+    )
+    if not _reviewed_replacement_safe(
+        left_px,
+        top_px,
+        right_px,
+        bottom_px,
+        source_pixels,
+        own_source_mask,
+        blocked_mask,
+        samples,
+        config,
+    ):
+        raise PlacementGeometryError(
+            f"reviewed replacement box for region {placement.region_id!r} "
+            "crosses protected content or non-background pixels"
+        )
+    return rectangle
+
+
+def _reviewed_replacement_background(
+    placement: TextPlacement,
+    source_pixels: np.ndarray[Any, np.dtype[np.uint8]],
+    own_source_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    blocked_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    config: TypesetConfig,
+) -> tuple[int, int, int]:
+    override = placement.replacement_box_override
+    if override is None:
+        raise PlacementGeometryError("reviewed replacement box is missing")
+    left, top, right, bottom = normalized_box_pixel_bounds(
+        (own_source_mask.shape[1], own_source_mask.shape[0]),
+        override,
+    )
+    candidate_mask = ~(own_source_mask | blocked_mask)[top:bottom, left:right]
+    candidate_pixels = source_pixels[top:bottom, left:right][candidate_mask]
+    if len(candidate_pixels) < config.minimum_background_sample_pixels:
+        raise PlacementGeometryError(
+            f"region {placement.region_id!r} lacks target background evidence "
+            "inside its reviewed replacement box"
+        )
+    background = np.median(candidate_pixels.astype(np.int16), axis=0)
+    return cast(
+        tuple[int, int, int],
+        tuple(round(channel) for channel in background),
+    )
+
+
+def _reviewed_replacement_safe(
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    source_pixels: np.ndarray[Any, np.dtype[np.uint8]],
+    own_source_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    blocked_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    background_samples: np.ndarray[Any, np.dtype[np.uint8]],
+    config: TypesetConfig,
+) -> bool:
+    blocked = blocked_mask[top:bottom, left:right]
+    if blocked.any():
+        return False
+    own = own_source_mask[top:bottom, left:right]
+    candidate = source_pixels[top:bottom, left:right].astype(np.int16)
+    sample_values = background_samples.astype(np.int16)
+    lower_background = np.percentile(sample_values, 0.5, axis=0)
+    upper_background = np.percentile(sample_values, 99.5, axis=0)
+    background_consistent = np.all(
+        (
+            candidate
+            >= lower_background - config.background_color_tolerance
+        )
+        & (
+            candidate
+            <= upper_background + config.background_color_tolerance
+        ),
+        axis=2,
+    )
+    chroma = np.max(candidate, axis=2) - np.min(candidate, axis=2)
+    ruled_background_texture = (
+        (np.min(candidate, axis=2) >= 180) & (chroma <= 8)
+    )
+    unsafe = (
+        ~background_consistent
+        & ~ruled_background_texture
+        & ~own
+    )
+    return (
+        np.count_nonzero(unsafe) / unsafe.size
+        <= config.maximum_reviewed_background_outlier_fraction
     )
 
 
@@ -948,9 +1129,72 @@ def _derive_source_colors(
     else:
         text = np.median(foreground.astype(np.int16), axis=0)
     return (
-        tuple(round(channel) for channel in text),
-        tuple(round(channel) for channel in background),
+        cast(
+            tuple[int, int, int],
+            tuple(round(channel) for channel in text),
+        ),
+        cast(
+            tuple[int, int, int],
+            tuple(round(channel) for channel in background),
+        ),
     )
+
+def _adjust_text_contrast(
+    text_rgb: tuple[int, int, int],
+    background_rgb: tuple[int, int, int],
+    minimum_ratio: float = 4.5,
+) -> tuple[int, int, int]:
+    if _contrast_ratio(text_rgb, background_rgb) >= minimum_ratio:
+        return text_rgb
+    black = (0, 0, 0)
+    white = (255, 255, 255)
+    target = (
+        black
+        if _contrast_ratio(black, background_rgb)
+        >= _contrast_ratio(white, background_rgb)
+        else white
+    )
+    for step in range(1, 256):
+        candidate = cast(
+            tuple[int, int, int],
+            tuple(
+                round(
+                    source_channel
+                    + (target_channel - source_channel) * step / 255
+                )
+                for source_channel, target_channel in zip(
+                    text_rgb, target, strict=True
+                )
+            ),
+        )
+        if _contrast_ratio(candidate, background_rgb) >= minimum_ratio:
+            return candidate
+    return target
+
+
+def _contrast_ratio(
+    first: tuple[int, int, int],
+    second: tuple[int, int, int],
+) -> float:
+    def luminance(color: tuple[int, int, int]) -> float:
+        channels = [
+            channel / 255 / 12.92
+            if channel / 255 <= 0.04045
+            else ((channel / 255 + 0.055) / 1.055) ** 2.4
+            for channel in color
+        ]
+        return (
+            0.2126 * channels[0]
+            + 0.7152 * channels[1]
+            + 0.0722 * channels[2]
+        )
+
+    lighter, darker = sorted(
+        (luminance(first), luminance(second)),
+        reverse=True,
+    )
+    return (lighter + 0.05) / (darker + 0.05)
+
 
 
 def _marker_pixel_mask(

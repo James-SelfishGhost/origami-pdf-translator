@@ -13,6 +13,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 from .models import (
     CleanupRegion,
     NormalizedBox,
+    NormalizedPolygon,
     SourcePolygon,
     coerce_source_polygon,
     normalized_box_pixel_bounds,
@@ -105,16 +106,25 @@ def clean_page(
     return output_path
 
 
-def _polygon_mask(
-    size: tuple[int, int], region: CleanupRegion | SourcePolygon
+def cleanup_polygon_mask(
+    size: tuple[int, int], polygon: NormalizedPolygon
 ) -> Image.Image:
+    """Rasterize one cleanup polygon exactly as the cleanup stage erases it."""
+
     width, height = size
     coordinates = [
         (round(point.x * (width - 1)), round(point.y * (height - 1)))
-        for point in region.polygon.points
+        for point in polygon.points
     ]
     mask = Image.new("L", size, 0)
     ImageDraw.Draw(mask).polygon(coordinates, fill=255)
+    return mask
+
+
+def _polygon_mask(
+    size: tuple[int, int], region: CleanupRegion | SourcePolygon
+) -> Image.Image:
+    mask = cleanup_polygon_mask(size, region.polygon)
     bounds = mask.getbbox()
     if bounds is None or bounds[2] - bounds[0] < 2 or bounds[3] - bounds[1] < 2:
         raise CleanupError(
@@ -124,9 +134,20 @@ def _polygon_mask(
 
 
 def _cleanup_mask(size: tuple[int, int], region: CleanupRegion) -> Image.Image:
-    mask = _polygon_mask(size, region)
+    base = _polygon_mask(size, region)
+    mask = base
     for box in region.excluded_boxes:
         mask = ImageChops.subtract(mask, _normalized_box_mask(size, box))
+    for index, box in enumerate(region.reinclude_boxes, start=1):
+        # A reviewed window only re-enables the base polygon mask, so cleanup can
+        # never reach a pixel the approved polygon did not already own.
+        restored = ImageChops.multiply(base, _normalized_box_mask(size, box))
+        if restored.getbbox() is None:
+            raise CleanupError(
+                f"region {region.region_id!r} reinclude box #{index} restores no "
+                "cleanup pixels"
+            )
+        mask = ImageChops.lighter(mask, restored)
     if mask.getbbox() is None:
         raise CleanupError(
             f"region {region.region_id!r} has no cleanup pixels after exclusions"

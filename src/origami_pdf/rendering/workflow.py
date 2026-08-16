@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -18,22 +19,35 @@ from origami_pdf.run import sha256_file
 from origami_pdf.translation import TranslationArtifact
 
 from .audit import AuditReport, AuditStatus, audit_pdf
-from .cleanup import clean_page
+from .cleanup import clean_page, cleanup_polygon_mask
 from .models import (
     CleanupRegion,
     Disposition,
     NormalizedBox,
+    NormalizedPolygon,
     ProtectedMarker,
     RegionDisposition,
     ResolvedTextPlacement,
     SourcePolygon,
     TextPlacement,
+    normalized_box_pixel_bounds,
+    normalized_box_polygon,
 )
 from .typeset import TypesetConfig, typeset_page
 
 _JAPANESE_PATTERN = re.compile(
     "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]"
 )
+# A reviewed cleanup mask may only extend the OCR polygon it already contains,
+# and only far enough to reach glyph pixels the detector clipped off. The widest
+# repair a human has accepted reached 0.0205 normalized past one edge (a trailing
+# glyph plus a four-pixel antialias margin), so the cap sits just above it.
+_MAX_CLEANUP_OVERRIDE_EXPANSION = 0.025
+_CLEANUP_OVERRIDE_TOLERANCE = 1e-9
+# A reviewed exclusion protects source ink the cleanup mask would erase. It may
+# reach just past that mask so the mask's antialiasing feather cannot nibble the
+# protected edge, but never far enough to shield a neighbouring region's pixels.
+_MAX_CLEANUP_EXCLUSION_MARGIN = 0.005
 
 
 class PageProofArtifact(BaseModel):
@@ -75,6 +89,13 @@ def render_page_proof(
     bundle_dir: Path | None = None,
     post_clean_ocr_json: Path | None = None,
     typeset_config: TypesetConfig | None = None,
+    placement_overrides: Mapping[str, NormalizedBox] | None = None,
+    placement_orientation_overrides: (
+        Mapping[str, Literal["horizontal", "vertical"]] | None
+    ) = None,
+    cleanup_overrides: Mapping[str, NormalizedBox] | None = None,
+    cleanup_exclusions: Mapping[str, Sequence[NormalizedBox]] | None = None,
+    marker_cleanup_overrides: Mapping[str, Sequence[NormalizedBox]] | None = None,
 ) -> PageProofArtifact:
     """Clean, typeset, and audit one translated page against its source geometry."""
 
@@ -125,6 +146,67 @@ def render_page_proof(
         raise ValueError(
             f"translation/OCR region mismatch: missing={missing}, extra={extra}"
         )
+    overrides = dict(placement_overrides or {})
+    unexpected_overrides = sorted(set(overrides) - requested_ids)
+    if unexpected_overrides:
+        raise ValueError(
+            f"placement overrides reference unknown regions: {unexpected_overrides}"
+        )
+    orientation_overrides = dict(placement_orientation_overrides or {})
+    unexpected_orientation_overrides = sorted(
+        set(orientation_overrides) - requested_ids
+    )
+    if unexpected_orientation_overrides:
+        raise ValueError(
+            "placement orientation overrides reference unknown regions: "
+            f"{unexpected_orientation_overrides}"
+        )
+    cleanup_boxes = dict(cleanup_overrides or {})
+    unexpected_cleanup_overrides = sorted(set(cleanup_boxes) - requested_ids)
+    if unexpected_cleanup_overrides:
+        raise ValueError(
+            "cleanup overrides reference unknown regions: "
+            f"{unexpected_cleanup_overrides}"
+        )
+    exclusion_boxes = {
+        region_id: tuple(boxes)
+        for region_id, boxes in (cleanup_exclusions or {}).items()
+    }
+    unexpected_cleanup_exclusions = sorted(set(exclusion_boxes) - requested_ids)
+    if unexpected_cleanup_exclusions:
+        raise ValueError(
+            "cleanup exclusions reference unknown regions: "
+            f"{unexpected_cleanup_exclusions}"
+        )
+    empty_cleanup_exclusions = sorted(
+        region_id for region_id, boxes in exclusion_boxes.items() if not boxes
+    )
+    if empty_cleanup_exclusions:
+        raise ValueError(
+            "cleanup exclusions must name at least one box per region: "
+            f"{empty_cleanup_exclusions}"
+        )
+    marker_window_boxes = {
+        region_id: tuple(boxes)
+        for region_id, boxes in (marker_cleanup_overrides or {}).items()
+    }
+    unexpected_marker_cleanup = sorted(set(marker_window_boxes) - requested_ids)
+    if unexpected_marker_cleanup:
+        raise ValueError(
+            "marker cleanup overrides reference unknown regions: "
+            f"{unexpected_marker_cleanup}"
+        )
+    empty_marker_cleanup = sorted(
+        region_id for region_id, boxes in marker_window_boxes.items() if not boxes
+    )
+    if empty_marker_cleanup:
+        raise ValueError(
+            "marker cleanup overrides must name at least one box per region: "
+            f"{empty_marker_cleanup}"
+        )
+    source_bounds_by_region = {
+        region.region_id: region.polygon.bounds for region in source_regions
+    }
 
     japanese_region_ids = {
         region.region_id
@@ -138,6 +220,10 @@ def render_page_proof(
     translated_source_regions_list: list[SourcePolygon] = []
     cleanup_regions_list: list[CleanupRegion] = []
     dispositions_list: list[RegionDisposition] = []
+    applied_cleanup_override_ids: set[str] = set()
+    applied_cleanup_exclusion_ids: set[str] = set()
+    applied_marker_cleanup_ids: set[str] = set()
+    excluded_source_regions_list: list[SourcePolygon] = []
     for region in ocr_page.regions:
         result = result_by_region[region.region_id]
         review = getattr(result, "review", None)
@@ -164,9 +250,11 @@ def render_page_proof(
             continue
         if region.region_id in japanese_region_ids:
             placement = TextPlacement.from_models(region, result)
+            source_region = SourcePolygon.from_region(region)
+            replacement_box_override = overrides.get(region.region_id)
             marker = _detect_protected_marker(
                 source_pixels,
-                SourcePolygon.from_region(region),
+                source_region,
                 source_text=region.text,
                 english=placement.english,
             )
@@ -179,23 +267,88 @@ def render_page_proof(
                     else:
                         english = placement.english.removesuffix(marker.token).strip()
                     placement = placement.model_copy(update={"english": english})
+                placement_update: dict[str, object] = {
+                    "protected_marker": marker,
+                }
+                if replacement_box_override is None:
+                    placement_update["alignment"] = (
+                        "right" if marker.edge == "trailing" else "left"
+                    )
+                placement = placement.model_copy(update=placement_update)
+            if replacement_box_override is not None:
                 placement = placement.model_copy(
                     update={
-                        "protected_marker": marker,
-                        "alignment": (
-                            "right" if marker.edge == "trailing" else "left"
-                        ),
+                        "replacement_box_override": replacement_box_override,
                     }
                 )
+            orientation_override = orientation_overrides.get(region.region_id)
+            if orientation_override is not None:
+                placement = placement.model_copy(
+                    update={"orientation": orientation_override}
+                )
             placements_list.append(placement)
-            source_region = SourcePolygon.from_region(region)
             translated_source_regions_list.append(source_region)
-            cleanup_regions_list.append(
-                CleanupRegion.from_source(
+            cleanup_box = cleanup_boxes.get(region.region_id)
+            cleanup_polygon = source_region.polygon
+            if cleanup_box is not None:
+                _validate_cleanup_override(
                     source_region,
+                    cleanup_box,
+                    other_bounds={
+                        other_id: bounds
+                        for other_id, bounds in source_bounds_by_region.items()
+                        if other_id != source_region.region_id
+                    },
+                    marker=marker,
+                )
+                cleanup_polygon = normalized_box_polygon(cleanup_box)
+                applied_cleanup_override_ids.add(source_region.region_id)
+            reviewed_exclusions = exclusion_boxes.get(source_region.region_id, ())
+            if reviewed_exclusions:
+                _validate_cleanup_exclusions(
+                    source_region,
+                    reviewed_exclusions,
+                    cleanup_polygon=cleanup_polygon,
+                    other_bounds={
+                        other_id: bounds
+                        for other_id, bounds in source_bounds_by_region.items()
+                        if other_id != source_region.region_id
+                    },
+                )
+                applied_cleanup_exclusion_ids.add(source_region.region_id)
+                excluded_source_regions_list.extend(
+                    SourcePolygon(
+                        region_id=(
+                            f"{source_region.region_id}#cleanup-exclusion-{index}"
+                        ),
+                        page_index=source_region.page_index,
+                        polygon=normalized_box_polygon(box),
+                    )
+                    for index, box in enumerate(reviewed_exclusions, start=1)
+                )
+            reviewed_marker_windows = marker_window_boxes.get(
+                source_region.region_id, ()
+            )
+            if reviewed_marker_windows:
+                _validate_marker_cleanup_windows(
+                    source_region,
+                    reviewed_marker_windows,
+                    cleanup_polygon=cleanup_polygon,
+                    marker=marker,
+                    reviewed_exclusions=reviewed_exclusions,
+                    image_size=source_image_size,
+                )
+                applied_marker_cleanup_ids.add(source_region.region_id)
+            cleanup_regions_list.append(
+                CleanupRegion(
+                    region_id=source_region.region_id,
+                    page_index=source_region.page_index,
+                    polygon=cleanup_polygon,
                     excluded_boxes=(
-                        (marker.box,) if marker is not None else ()
+                        ((marker.box,) if marker is not None else ())
+                        + reviewed_exclusions
                     ),
+                    reinclude_boxes=reviewed_marker_windows,
                 )
             )
             dispositions_list.append(
@@ -212,13 +365,66 @@ def render_page_proof(
                 disposition=Disposition.PRESERVED,
             )
         )
+    applied_override_ids = {
+        placement.region_id
+        for placement in placements_list
+        if placement.replacement_box_override is not None
+    }
+    unapplied_overrides = sorted(set(overrides) - applied_override_ids)
+    if unapplied_overrides:
+        raise ValueError(
+            "placement overrides require translated Japanese regions: "
+            f"{unapplied_overrides}"
+        )
+    applied_orientation_override_ids = {
+        placement.region_id
+        for placement in placements_list
+        if placement.region_id in orientation_overrides
+    }
+    unapplied_orientation_overrides = sorted(
+        set(orientation_overrides) - applied_orientation_override_ids
+    )
+    if unapplied_orientation_overrides:
+        raise ValueError(
+            "placement orientation overrides require translated Japanese regions: "
+            f"{unapplied_orientation_overrides}"
+        )
+    unapplied_cleanup_overrides = sorted(
+        set(cleanup_boxes) - applied_cleanup_override_ids
+    )
+    if unapplied_cleanup_overrides:
+        raise ValueError(
+            "cleanup overrides require translated Japanese regions: "
+            f"{unapplied_cleanup_overrides}"
+        )
+    unapplied_cleanup_exclusions = sorted(
+        set(exclusion_boxes) - applied_cleanup_exclusion_ids
+    )
+    if unapplied_cleanup_exclusions:
+        raise ValueError(
+            "cleanup exclusions require translated Japanese regions: "
+            f"{unapplied_cleanup_exclusions}"
+        )
+    unapplied_marker_cleanup = sorted(
+        set(marker_window_boxes) - applied_marker_cleanup_ids
+    )
+    if unapplied_marker_cleanup:
+        raise ValueError(
+            "marker cleanup overrides require translated Japanese regions: "
+            f"{unapplied_marker_cleanup}"
+        )
     placements = tuple(placements_list)
     translated_source_regions = tuple(translated_source_regions_list)
     dispositions = tuple(dispositions_list)
     cleanup_regions = tuple(cleanup_regions_list)
     translated_region_ids = {region.region_id for region in translated_source_regions}
-    protected_source_regions = tuple(
-        region for region in source_regions if region.region_id not in translated_region_ids
+    protected_source_regions = (
+        tuple(
+            region
+            for region in source_regions
+            if region.region_id not in translated_region_ids
+        )
+        + tuple(excluded_source_regions_list)
     )
 
     destination = Path(output_pdf)
@@ -343,6 +549,228 @@ def render_page_proof(
     return artifact
 
 
+def _validate_cleanup_override(
+    region: SourcePolygon,
+    box: NormalizedBox,
+    *,
+    other_bounds: Mapping[str, tuple[float, float, float, float]],
+    marker: ProtectedMarker | None,
+) -> None:
+    """Reject a reviewed cleanup mask that could erase pixels it does not own."""
+
+    label = f"cleanup override for region {region.region_id!r}"
+    outside = [
+        (point.x, point.y)
+        for point in region.polygon.points
+        if not (
+            box.left - _CLEANUP_OVERRIDE_TOLERANCE
+            <= point.x
+            <= box.right + _CLEANUP_OVERRIDE_TOLERANCE
+            and box.top - _CLEANUP_OVERRIDE_TOLERANCE
+            <= point.y
+            <= box.bottom + _CLEANUP_OVERRIDE_TOLERANCE
+        )
+    ]
+    if outside:
+        raise ValueError(
+            f"{label} does not contain its original OCR polygon points: {outside}"
+        )
+    left, top, right, bottom = region.polygon.bounds
+    excessive = sorted(
+        f"{edge} by {amount:.4f}"
+        for edge, amount in (
+            ("left", left - box.left),
+            ("top", top - box.top),
+            ("right", box.right - right),
+            ("bottom", box.bottom - bottom),
+        )
+        if amount > _MAX_CLEANUP_OVERRIDE_EXPANSION + _CLEANUP_OVERRIDE_TOLERANCE
+    )
+    if excessive:
+        raise ValueError(
+            f"{label} expands the original OCR polygon by more than "
+            f"{_MAX_CLEANUP_OVERRIDE_EXPANSION:g} normalized: " + ", ".join(excessive)
+        )
+    overlapped = sorted(
+        other_id
+        for other_id, bounds in other_bounds.items()
+        if _box_overlaps_bounds(box, bounds)
+    )
+    if overlapped:
+        raise ValueError(f"{label} overlaps other OCR regions: {overlapped}")
+    if marker is not None and _box_overlaps_bounds(
+        box,
+        (marker.box.left, marker.box.top, marker.box.right, marker.box.bottom),
+    ):
+        raise ValueError(f"{label} overlaps its region's detected protected marker")
+
+
+def _validate_cleanup_exclusions(
+    region: SourcePolygon,
+    boxes: Sequence[NormalizedBox],
+    *,
+    cleanup_polygon: NormalizedPolygon,
+    other_bounds: Mapping[str, tuple[float, float, float, float]],
+) -> None:
+    """Reject a reviewed exclusion that protects pixels its region does not own.
+
+    An exclusion only preserves source pixels. It must therefore intersect the
+    exact mask that would otherwise erase them, and may reach past that mask by
+    at most one antialiasing margin so the cleanup feather cannot nibble the
+    protected ink. It must never reach another region.
+    """
+
+    label = f"cleanup exclusion for region {region.region_id!r}"
+    left, top, right, bottom = cleanup_polygon.bounds
+    for index, box in enumerate(boxes, start=1):
+        if not _box_overlaps_bounds(box, (left, top, right, bottom)):
+            raise ValueError(
+                f"{label} #{index} does not intersect its effective cleanup polygon"
+            )
+        excessive = sorted(
+            f"{edge} by {amount:.4f}"
+            for edge, amount in (
+                ("left", left - box.left),
+                ("top", top - box.top),
+                ("right", box.right - right),
+                ("bottom", box.bottom - bottom),
+            )
+            if amount > _MAX_CLEANUP_EXCLUSION_MARGIN + _CLEANUP_OVERRIDE_TOLERANCE
+        )
+        if excessive:
+            raise ValueError(
+                f"{label} #{index} extends more than "
+                f"{_MAX_CLEANUP_EXCLUSION_MARGIN:g} normalized beyond its effective "
+                "cleanup polygon: " + ", ".join(excessive)
+            )
+        overlapped = sorted(
+            other_id
+            for other_id, bounds in other_bounds.items()
+            if _box_overlaps_bounds(box, bounds)
+        )
+        if overlapped:
+            raise ValueError(
+                f"{label} #{index} overlaps other OCR regions: {overlapped}"
+            )
+    for first_index, first in enumerate(boxes, start=1):
+        for second_index, second in enumerate(
+            boxes[first_index:], start=first_index + 1
+        ):
+            if _box_overlaps_bounds(
+                first, (second.left, second.top, second.right, second.bottom)
+            ):
+                raise ValueError(
+                    f"{label} #{first_index} overlaps exclusion #{second_index}"
+                )
+
+
+def _validate_marker_cleanup_windows(
+    region: SourcePolygon,
+    boxes: Sequence[NormalizedBox],
+    *,
+    cleanup_polygon: NormalizedPolygon,
+    marker: ProtectedMarker | None,
+    reviewed_exclusions: Sequence[NormalizedBox],
+    image_size: tuple[int, int],
+) -> None:
+    """Reject a reviewed marker cleanup window that could erase protected ink.
+
+    A window re-enables the base cleanup mask inside the padding that protects one
+    marker this stage inferred from the source pixels. It is therefore checked in
+    exact image geometry: every restored pixel must be one the padding removed from
+    a mask this region already owned, never a marker component pixel, and never a
+    pixel some other reviewed decision ordered preserved.
+    """
+
+    label = f"marker cleanup window for region {region.region_id!r}"
+    if marker is None or marker.evidence != "image_inferred":
+        raise ValueError(
+            f"{label} requires a protected marker this page inferred from its own "
+            "source pixels"
+        )
+    base = (
+        np.asarray(cleanup_polygon_mask(image_size, cleanup_polygon), dtype=np.uint8)
+        > 0
+    )
+    component = marker.component_bbox_px
+    padding = normalized_box_pixel_bounds(image_size, marker.box)
+    protected = np.zeros(base.shape, dtype=bool)
+    protected[padding[1] : padding[3], padding[0] : padding[2]] = True
+    exclusion_bounds = [
+        normalized_box_pixel_bounds(image_size, box) for box in reviewed_exclusions
+    ]
+    window_bounds: list[tuple[int, int, int, int]] = []
+    for index, box in enumerate(boxes, start=1):
+        bounds = normalized_box_pixel_bounds(image_size, box)
+        if _pixel_boxes_intersect(bounds, component):
+            raise ValueError(
+                f"{label} #{index} at {bounds} overlaps the exact marker component "
+                f"pixels {component}"
+            )
+        if not _pixel_boxes_intersect(bounds, padding):
+            raise ValueError(
+                f"{label} #{index} at {bounds} does not reach its region's detected "
+                f"protected marker box {padding}"
+            )
+        for exclusion_index, exclusion in enumerate(exclusion_bounds, start=1):
+            if _pixel_boxes_intersect(bounds, exclusion):
+                raise ValueError(
+                    f"{label} #{index} overlaps reviewed cleanup exclusion "
+                    f"#{exclusion_index} at {exclusion}"
+                )
+        for other_index, other in enumerate(window_bounds, start=1):
+            if _pixel_boxes_intersect(bounds, other):
+                raise ValueError(f"{label} #{index} overlaps window #{other_index}")
+        window = np.zeros(base.shape, dtype=bool)
+        window[bounds[1] : bounds[3], bounds[0] : bounds[2]] = True
+        outside = window & ~base
+        if outside.any():
+            raise ValueError(
+                f"{label} #{index} reaches outside its effective cleanup polygon at "
+                f"{_mask_pixel_bounds(outside)}"
+            )
+        restored = window & base
+        if not restored.any():
+            raise ValueError(f"{label} #{index} restores no cleanup pixels")
+        beyond = restored & ~protected
+        if beyond.any():
+            raise ValueError(
+                f"{label} #{index} restores pixels the protected marker never "
+                f"removed at {_mask_pixel_bounds(beyond)}"
+            )
+        window_bounds.append(bounds)
+
+
+def _pixel_boxes_intersect(
+    first: tuple[int, int, int, int], second: tuple[int, int, int, int]
+) -> bool:
+    """Compare two half-open pixel boxes, so touching edges never intersect."""
+
+    return (
+        first[0] < second[2]
+        and second[0] < first[2]
+        and first[1] < second[3]
+        and second[1] < first[3]
+    )
+
+
+def _mask_pixel_bounds(mask: np.ndarray) -> tuple[int, int, int, int]:
+    ys, xs = np.nonzero(mask)
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def _box_overlaps_bounds(
+    box: NormalizedBox, bounds: tuple[float, float, float, float]
+) -> bool:
+    left, top, right, bottom = bounds
+    return (
+        box.left < right - _CLEANUP_OVERRIDE_TOLERANCE
+        and left < box.right - _CLEANUP_OVERRIDE_TOLERANCE
+        and box.top < bottom - _CLEANUP_OVERRIDE_TOLERANCE
+        and top < box.bottom - _CLEANUP_OVERRIDE_TOLERANCE
+    )
+
+
 def _detect_protected_marker(
     source_pixels: np.ndarray,
     region: SourcePolygon,
@@ -421,11 +849,6 @@ def _detect_protected_marker(
     evidence: Literal["matched_token", "image_inferred"]
     if matched_edge is not None:
         candidates = [candidate for candidate in candidates if candidate[0] == matched_edge]
-        if len(candidates) != 1:
-            raise ValueError(
-                f"region {region.region_id!r} has ambiguous or missing saturated "
-                f"component for matched marker {matched_token!r}"
-            )
         evidence = "matched_token"
     else:
         candidates = [
@@ -440,15 +863,62 @@ def _detect_protected_marker(
                 and candidate[1][2] >= region_right
             )
         ]
-        if not candidates:
-            return None
-        if len(candidates) != 1:
-            raise ValueError(
-                f"region {region.region_id!r} has ambiguous saturated edge components"
-            )
         evidence = "image_inferred"
 
-    edge, component_box, saturated_core = candidates[0]
+    classified_candidates: list[
+        tuple[
+            Literal["leading", "trailing"],
+            list[tuple[int, int]],
+            list[tuple[int, int]],
+            Literal["left_triangle", "right_triangle"],
+            tuple[int, int, int, int],
+        ]
+    ] = []
+    expected_shape = (
+        "left_triangle"
+        if matched_token == "◀"
+        else "right_triangle" if matched_token == "▶" else None
+    )
+    for edge, _, saturated_core in candidates:
+        try:
+            component = _grow_marker_component(crop, saturated_core)
+        except ValueError:
+            if matched_edge is not None:
+                raise
+            continue
+        shape = _classify_marker_shape(component)
+        if shape == "unclassified" or (
+            expected_shape is not None and shape != expected_shape
+        ):
+            continue
+        grown_xs = [point[0] + left for point in component]
+        grown_ys = [point[1] + top for point in component]
+        component_box = (
+            min(grown_xs),
+            min(grown_ys),
+            max(grown_xs) + 1,
+            max(grown_ys) + 1,
+        )
+        if (
+            component_box[2] - component_box[0] > 48
+            or component_box[3] - component_box[1] > 48
+        ):
+            continue
+        classified_candidates.append(
+            (edge, saturated_core, component, shape, component_box)
+        )
+
+    if matched_edge is not None and len(classified_candidates) != 1:
+        raise ValueError(
+            f"region {region.region_id!r} has ambiguous or missing saturated "
+            f"component for matched marker {matched_token!r}"
+        )
+    if not classified_candidates:
+        return None
+    if len(classified_candidates) != 1:
+        return None
+
+    edge, saturated_core, component, shape, component_box = classified_candidates[0]
     core_pixels = np.asarray(
         [crop[y, x] for x, y in saturated_core], dtype=np.uint8
     )
@@ -456,23 +926,6 @@ def _detect_protected_marker(
         round(value)
         for value in np.median(core_pixels.astype(np.int16), axis=0)
     )
-    component = _grow_marker_component(crop, saturated_core)
-    grown_xs = [point[0] + left for point in component]
-    grown_ys = [point[1] + top for point in component]
-    component_box = (
-        min(grown_xs),
-        min(grown_ys),
-        max(grown_xs) + 1,
-        max(grown_ys) + 1,
-    )
-    if (
-        component_box[2] - component_box[0] > 48
-        or component_box[3] - component_box[1] > 48
-    ):
-        raise ValueError(
-            f"region {region.region_id!r} marker growth reached adjacent content"
-        )
-    shape = _classify_marker_shape(component)
     safe_padding = 2
     box = NormalizedBox(
         left=max(0, component_box[0] - safe_padding) / width,
