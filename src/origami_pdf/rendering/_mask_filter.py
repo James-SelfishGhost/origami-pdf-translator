@@ -1,6 +1,21 @@
 from __future__ import annotations
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
+
+
+def _apply_max_filter(mask: Image.Image, size: int) -> Image.Image:
+    rank_filter = ImageFilter.MaxFilter(size)
+    width, height = mask.size
+    if width >= size and height >= size:
+        return mask.filter(rank_filter)
+
+    # Pillow 12.3.0 can raise SIGFPE on Linux when a rank-filter kernel is
+    # larger than either image dimension. Zero is neutral for an L-mode max
+    # filter, so padding by the radius preserves the full-frame result.
+    radius = size // 2
+    padded = ImageOps.expand(mask, border=radius, fill=0)
+    filtered = padded.filter(rank_filter)
+    return filtered.crop((radius, radius, radius + width, radius + height))
 
 
 def max_filter_l_mask(mask: Image.Image, size: int) -> Image.Image:
@@ -29,11 +44,10 @@ def max_filter_l_mask(mask: Image.Image, size: int) -> Image.Image:
         min(width, support[2] + radius),
         min(height, support[3] + radius),
     )
-    rank_filter = ImageFilter.MaxFilter(size)
     if crop_box == (0, 0, width, height):
-        return mask.filter(rank_filter)
+        return _apply_max_filter(mask, size)
 
-    filtered_crop = mask.crop(crop_box).filter(rank_filter)
+    filtered_crop = _apply_max_filter(mask.crop(crop_box), size)
     result = Image.new("L", mask.size, 0)
     result.paste(filtered_crop, crop_box)
     return result
