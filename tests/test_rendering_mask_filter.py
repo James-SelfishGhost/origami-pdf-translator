@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter
 
 import origami_pdf.rendering.audit as audit_module
 import origami_pdf.rendering.typeset as typeset_module
@@ -20,16 +20,9 @@ from origami_pdf.rendering.typeset import TypesetConfig
 
 
 def _full_frame_max_filter(mask: Image.Image, size: int) -> Image.Image:
-    width, height = mask.size
-    rank_filter = ImageFilter.MaxFilter(size)
-    if width >= size and height >= size:
-        return mask.filter(rank_filter)
-
-    radius = size // 2
-    padded = ImageOps.expand(mask, border=radius, fill=0)
-    return padded.filter(rank_filter).crop(
-        (radius, radius, radius + width, radius + height)
-    )
+    if size == 1:
+        return mask.copy()
+    return mask.filter(ImageFilter.MaxFilter(size))
 
 
 def _assert_matches_full_frame(mask: Image.Image, size: int) -> None:
