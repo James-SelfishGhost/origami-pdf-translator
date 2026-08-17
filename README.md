@@ -80,6 +80,24 @@ Create `.env` in the project root. It is ignored by Git:
 OPENROUTER_API_KEY=sk-or-v1-your-key-here
 ```
 
+Launch the local browser workspace:
+
+```bash
+uv run origami-pdf serve --run-root runs
+```
+
+It binds only to `127.0.0.1`. Upload or reopen a PDF, inspect source previews,
+save Common/Advanced settings, and start/stop/resume the same persisted
+full-book workflow used by the CLI. Without an API key, import, previews,
+configuration, rendering, and OCR remain available; the run stops with an
+actionable credential block before the first provider request. A fresh book
+also pauses before translation until its document-bound glossary is reviewed.
+
+The refresh control updates a bounded OpenRouter capability cache for selected
+model context/output/reasoning controls. It does not replace pinned pricing or
+infer route/ZDR support; failed refreshes leave manual IDs usable and marked
+unverified.
+
 Inspect and OCR one representative page:
 
 ```bash

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol
 
 from pydantic import Field, field_validator, model_validator
 
@@ -48,12 +48,32 @@ MAX_BOOK_PAGES = 10_000
 MAX_STAGE_WORKERS = 32
 MAX_STAGE_ATTEMPTS = 8
 _MAX_LEDGER_BYTES = 64 * 1024 * 1024
+_MAX_REPORT_BYTES = 16 * 1024 * 1024
 
 RelativePath = Annotated[str, Field(min_length=1)]
 
 
 class FullBookError(RuntimeError):
     """Raised when a full-book run cannot proceed against its persisted ledger."""
+
+
+class FullBookCancelled(FullBookError):
+    """Raised by one scheduler layer that observed a cooperative stop signal.
+
+    Cancellation is never a page failure: the layer that raises this has not
+    submitted the work it was about to submit, so the affected ledger entry
+    returns to its exact pre-attempt state and remains resumable.
+    """
+
+
+class Cancellation(Protocol):
+    """One cooperative stop signal shared by both scheduler layers.
+
+    Implementations must be safe to poll from every worker thread and must
+    never report a cancelled signal as uncancelled again.
+    """
+
+    def is_cancelled(self) -> bool: ...
 
 
 class BookStage(StrEnum):
@@ -327,6 +347,9 @@ class FullBookRunReport(StrictModel):
     executed_attempts: Annotated[int, Field(ge=0)] = 0
     failures: tuple[StageFailure, ...] = ()
     reviews: tuple[StageReview, ...] = ()
+    incomplete_pages: tuple[int, ...] = ()
+    dispatched_stages: tuple[BookStage, ...] | None = None
+    cancelled: bool = False
 
     @field_validator("started_at", "updated_at")
     @classmethod
@@ -337,17 +360,39 @@ class FullBookRunReport(StrictModel):
     def summary_is_consistent(self) -> FullBookRunReport:
         _require_page_subset(self.selected_pages, self.page_count, "selected_pages")
         _require_page_subset(self.completed_pages, self.page_count, "completed_pages")
+        _require_page_subset(self.incomplete_pages, self.page_count, "incomplete_pages")
         selected = set(self.selected_pages)
         if not selected.issuperset(self.completed_pages):
             raise ValueError("completed pages must be selected pages")
+        if not selected.issuperset(self.incomplete_pages):
+            raise ValueError("incomplete pages must be selected pages")
+        if set(self.completed_pages) & set(self.incomplete_pages):
+            raise ValueError("a page cannot be both completed and incomplete")
         reported = [failure.page_index for failure in self.failures]
         reported.extend(review.page_index for review in self.reviews)
         if not selected.issuperset(reported):
             raise ValueError("reported stages must belong to the selected pages")
+        if self.dispatched_stages is not None:
+            dispatched = list(self.dispatched_stages)
+            if not dispatched:
+                raise ValueError("a run report must dispatch at least one stage")
+            if dispatched != sorted(set(dispatched), key=_STAGE_POSITION.__getitem__):
+                raise ValueError(
+                    "dispatched stages must be unique and in canonical pipeline order"
+                )
         if self.status is RunProgressState.RUNNING:
             raise ValueError("a run report cannot be running")
-        if (self.status is RunProgressState.FAILED) != bool(self.failures):
-            raise ValueError("stage failures must match a failed run")
+        # Unsettled selected work is always reported as incomplete, so no
+        # interrupted or undispatched run can claim a terminal disposition.
+        if bool(self.incomplete_pages) != (self.status is RunProgressState.INCOMPLETE):
+            raise ValueError("unsettled selected pages must match an incomplete run")
+        if self.status is RunProgressState.FAILED and not self.failures:
+            raise ValueError("a failed run requires at least one failed stage")
+        if self.failures and self.status not in {
+            RunProgressState.FAILED,
+            RunProgressState.INCOMPLETE,
+        }:
+            raise ValueError("stage failures must match a failed or incomplete run")
         if self.status is RunProgressState.NEEDS_REVIEW and not self.reviews:
             raise ValueError("a review run requires at least one reviewed stage")
         if self.status is RunProgressState.COMPLETE and (
@@ -508,6 +553,17 @@ def read_ledger(path: str | Path) -> FullBookLedger:
     return FullBookLedger.model_validate_json(payload)
 
 
+def read_report(path: str | Path) -> FullBookRunReport:
+    """Read one bounded, strictly validated run report artifact."""
+
+    artifact = Path(path)
+    with artifact.open("rb") as stream:
+        payload = stream.read(_MAX_REPORT_BYTES + 1)
+    if len(payload) > _MAX_REPORT_BYTES:
+        raise ValueError(f"report artifact exceeds {_MAX_REPORT_BYTES} bytes")
+    return FullBookRunReport.model_validate_json(payload)
+
+
 def load_ledger(
     spec: FullBookRunSpec, run_root: str | Path, *, clock: Clock = utc_now
 ) -> FullBookLedger:
@@ -586,14 +642,38 @@ def stage_output_is_reusable(
         return False
 
 
+def dispatched_stage_prefix(
+    spec: FullBookRunSpec, stages: Sequence[BookStage] | None
+) -> tuple[BookStage, ...]:
+    """Return the leading configured stages one invocation may dispatch.
+
+    Restricting dispatch is how a blocked prerequisite still executes the local
+    stages it can prove: the ledger keeps every configured stage, and the
+    undispatched entries stay pending instead of becoming failures.
+    """
+
+    if stages is None:
+        return spec.stages
+    prefix = tuple(stages)
+    if not prefix:
+        raise ValueError("a dispatch must cover at least one configured stage")
+    if spec.stages[: len(prefix)] != prefix:
+        raise ValueError(
+            "dispatched stages must be a leading prefix of the configured stages"
+        )
+    return prefix
+
+
 def run_full_book(
     spec: FullBookRunSpec,
     run_root: str | Path,
     *,
     worker: StageWorker,
     clock: Clock = utc_now,
+    cancellation: Cancellation | None = None,
+    stages: Sequence[BookStage] | None = None,
 ) -> FullBookRunReport:
-    """Execute every configured stage across every selected page, stage by stage.
+    """Execute the dispatched stages across every selected page, stage by stage.
 
     Scheduling is stage-major: one configured stage settles for every selected
     page before the next stage is dispatched, and selected reference pages settle
@@ -604,30 +684,62 @@ def run_full_book(
     transition, verified finished outputs are reused without invoking the worker,
     and one deterministic report is written once every started page has settled.
     Pages outside `spec.execute_pages` are persisted untouched.
+
+    `stages` restricts dispatch to a leading prefix of the configured stages;
+    `cancellation` is polled before this layer submits each page-stage. Both
+    leave the remaining ledger entries pending, so the report reports
+    `INCOMPLETE` and the aggregate progress artifact is not finalized: an
+    interrupted or deliberately partial run can never claim a terminal state.
     """
 
     root = Path(run_root).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
+    dispatched = dispatched_stage_prefix(spec, stages)
     state = _RunState(load_ledger(spec, root, clock=clock), root, clock=clock)
     batches = dispatch_batches(spec)
+    stopped = _stop_requested(cancellation)
     with ThreadPoolExecutor(
         max_workers=spec.max_workers, thread_name_prefix="full-book"
     ) as pool:
-        for stage in spec.stages:
+        for stage in dispatched:
             # Reference pages are a prerequisite barrier within every stage:
             # each selected reference page settles this stage before any
             # remaining page starts it.
             for batch in batches:
-                futures: list[Future[None]] = [
-                    pool.submit(_run_page_stage, state, worker, page_index, stage)
-                    for page_index in batch
-                ]
+                futures: list[Future[None]] = []
+                for page_index in batch:
+                    # The outer layer must observe the stop signal before it
+                    # submits more work, not only before it starts a stage.
+                    if _stop_requested(cancellation):
+                        stopped = True
+                        break
+                    futures.append(
+                        pool.submit(
+                            _run_page_stage,
+                            state,
+                            worker,
+                            page_index,
+                            stage,
+                            cancellation,
+                        )
+                    )
+                # Already-submitted page work settles and persists before this
+                # invocation reports its cutoff.
                 wait(futures, return_when=ALL_COMPLETED)
                 for future in futures:
                     error = future.exception()
                     if error is not None:
                         raise error
-    return state.finalize()
+                stopped = stopped or state.cancelled or _stop_requested(cancellation)
+                if stopped:
+                    break
+            if stopped:
+                break
+    return state.finalize(dispatched_stages=dispatched, cancelled=stopped)
+
+
+def _stop_requested(cancellation: Cancellation | None) -> bool:
+    return cancellation is not None and cancellation.is_cancelled()
 
 
 class _RunState:
@@ -647,6 +759,7 @@ class _RunState:
         self._pages = {page.page_index: page for page in ledger.pages}
         self._reused = 0
         self._attempts = 0
+        self._cancelled = False
         with self._lock:
             self._progress = create_progress(
                 self.spec.document_id,
@@ -664,6 +777,19 @@ class _RunState:
             if entry.stage is stage:
                 return entry
         raise KeyError(stage)
+
+    @property
+    def cancelled(self) -> bool:
+        """Report an inner dispatcher stop observed by a submitted page task."""
+
+        with self._lock:
+            return self._cancelled
+
+    def mark_cancelled(self) -> None:
+        """Tell the outer scheduler that provider dispatch stopped cooperatively."""
+
+        with self._lock:
+            self._cancelled = True
 
     def record_stage(
         self, page_index: int, build: Callable[[datetime], StageEntry]
@@ -684,6 +810,21 @@ class _RunState:
                 self._attempts += 1
             self._persist_ledger()
         return stored
+
+    def restore_unsubmitted_stage(self, page_index: int, entry: StageEntry) -> None:
+        """Restore exact pre-attempt evidence after dispatch stops before submission."""
+
+        with self._lock:
+            page = self._pages[page_index]
+            self._pages[page_index] = PageLedger(
+                page_index=page_index,
+                stages=tuple(
+                    entry if current.stage is entry.stage else current
+                    for current in page.stages
+                ),
+            )
+            self._attempts -= 1
+            self._persist_ledger()
 
     def count_reuse(self) -> None:
         with self._lock:
@@ -709,24 +850,40 @@ class _RunState:
             error=error,
         )
 
-    def finalize(self) -> FullBookRunReport:
-        """Write the deterministic report, then finalize the aggregate progress."""
+    def finalize(
+        self,
+        *,
+        dispatched_stages: tuple[BookStage, ...],
+        cancelled: bool,
+    ) -> FullBookRunReport:
+        """Write the deterministic report, then finalize settled progress.
+
+        An incomplete invocation still writes its report, because that report is
+        the persisted cutoff evidence a resume reads. Its aggregate progress
+        artifact deliberately stays running: finalizing it would claim that
+        unsettled pages had reached a terminal state. A stopped invocation may
+        leave a page's operational progress running even when its ledger settled,
+        so it is never finalized either.
+        """
 
         with self._lock:
             report = _build_report(
                 self._snapshot(),
                 reused_stages=self._reused,
                 executed_attempts=self._attempts,
+                dispatched_stages=dispatched_stages,
+                cancelled=cancelled,
             )
             atomic_write_json(self.root / REPORT_ARTIFACT_NAME, report)
-            self._progress = finalize_progress(
-                self._progress,
-                result_artifact=REPORT_ARTIFACT_NAME,
-                report_artifact=None,
-                final_status=report.status,
-                clock=self._now,
-            )
-            self._persist_progress()
+            if report.status is not RunProgressState.INCOMPLETE and not cancelled:
+                self._progress = finalize_progress(
+                    self._progress,
+                    result_artifact=REPORT_ARTIFACT_NAME,
+                    report_artifact=None,
+                    final_status=report.status,
+                    clock=self._now,
+                )
+                self._persist_progress()
         return report
 
     def _mark_page(
@@ -833,10 +990,17 @@ def ledger_stage_input(
 
 
 def _run_page_stage(
-    state: _RunState, worker: StageWorker, page_index: int, stage: BookStage
+    state: _RunState,
+    worker: StageWorker,
+    page_index: int,
+    stage: BookStage,
+    cancellation: Cancellation | None = None,
 ) -> None:
     spec = state.spec
     label = page_index + 1
+    if _stop_requested(cancellation):
+        # A queued page that never started leaves its pending entry untouched.
+        return
     if stage is spec.stages[0]:
         state.mark_page_running(page_index, f"page {label} starting")
     resolved = stage_input(spec, state.entry, page_index, stage)
@@ -854,15 +1018,22 @@ def _run_page_stage(
         state.count_reuse()
     else:
         state.mark_page_running(page_index, f"page {label} {stage.value}")
-        entry = _attempt_stage(
-            state,
-            worker,
-            page_index,
-            _restartable(entry, resolved.identity, config_identity),
-            input_identity=resolved.identity,
-            config_identity=config_identity,
-            input_artifact=resolved.artifact,
-        )
+        try:
+            entry = _attempt_stage(
+                state,
+                worker,
+                page_index,
+                entry,
+                input_identity=resolved.identity,
+                config_identity=config_identity,
+                input_artifact=resolved.artifact,
+                cancellation=cancellation,
+            )
+        except FullBookCancelled:
+            # An unsubmitted attempt is not evidence: the prior entry is restored
+            # and this invocation reports its cutoff instead of a failure.
+            state.mark_cancelled()
+            return
     if entry.state is StageState.FAILED:
         state.mark_page_finished(
             page_index,
@@ -909,15 +1080,24 @@ def _attempt_stage(
     input_identity: str,
     config_identity: str,
     input_artifact: str | None,
+    cancellation: Cancellation | None = None,
 ) -> StageEntry:
     """Attempt one stage until it finishes or exhausts its bounded attempts."""
 
     spec = state.spec
     stage = entry.stage
+    entry = _restartable(entry, input_identity, config_identity)
     if entry.state is StageState.FAILED and not entry.retryable:
         # A failure the worker never declared retryable is final for this identity.
         return entry
     while entry.attempts < spec.max_attempts:
+        if _stop_requested(cancellation):
+            # Never spend a bounded attempt this invocation has been told to
+            # stop before submitting.
+            raise FullBookCancelled(
+                f"page {page_index + 1} {stage.value} stopped before its attempt"
+            )
+        persisted_entry = entry
         attempt = entry.attempts + 1
         state.record_stage(
             page_index,
@@ -930,19 +1110,26 @@ def _attempt_stage(
                 config_identity=config_identity,
             ),
         )
-        outcome = _invoke(
-            worker,
-            StageTask(
-                spec=spec,
-                run_root=state.root,
-                page_index=page_index,
-                stage=stage,
-                attempt=attempt,
-                input_identity=input_identity,
-                config_identity=config_identity,
-                input_artifact=input_artifact,
-            ),
-        )
+        try:
+            outcome = _invoke(
+                worker,
+                StageTask(
+                    spec=spec,
+                    run_root=state.root,
+                    page_index=page_index,
+                    stage=stage,
+                    attempt=attempt,
+                    input_identity=input_identity,
+                    config_identity=config_identity,
+                    input_artifact=input_artifact,
+                ),
+            )
+        except FullBookCancelled:
+            # The inner dispatcher stopped before submitting provider work.
+            # Discard only this invocation's provisional RUNNING transition;
+            # every field on the prior settled attempt remains authoritative.
+            state.restore_unsubmitted_stage(page_index, persisted_entry)
+            raise
         entry = state.record_stage(
             page_index,
             lambda now, attempt=attempt, outcome=outcome: finished_stage_entry(
@@ -955,6 +1142,7 @@ def _attempt_stage(
                 updated_at=now,
             ),
         )
+        persisted_entry = entry
         if entry.state is not StageState.FAILED or not entry.retryable:
             break
     return entry
@@ -1013,6 +1201,9 @@ def _invoke(worker: StageWorker, task: StageTask) -> StageOutcome:
     # One page's worker failure must never discard a sibling page's evidence.
     try:
         outcome = worker(task)
+    except FullBookCancelled:
+        # A cooperative stop is not this page's evidence; restore its prior state.
+        raise
     except Exception as error:  # noqa: BLE001 - bounded per-stage isolation
         return StageOutcome(
             status=StageOutcomeStatus.FAILED,
@@ -1217,14 +1408,42 @@ def _legacy_empty_vision_sources_are_clear(
         return False
 
 
+def page_is_unsettled(page: PageLedger, *, vision_completed: bool) -> bool:
+    """Report whether one page still owes work that nothing has settled.
+
+    A page is unsettled only while its first unaccepted stage is pending or
+    running. A page whose earliest unaccepted stage failed or needs review is
+    settled: its remaining pending entries are blocked by recorded evidence,
+    not by interrupted or undispatched work.
+    """
+
+    for entry in page.stages:
+        if entry.state is StageState.COMPLETE:
+            continue
+        if (
+            entry.stage is BookStage.REVISE
+            and entry.state is StageState.NEEDS_REVIEW
+            and vision_completed
+        ):
+            continue
+        return entry.state in {StageState.PENDING, StageState.RUNNING}
+    return False
+
+
 def _build_report(
-    ledger: FullBookLedger, *, reused_stages: int, executed_attempts: int
+    ledger: FullBookLedger,
+    *,
+    reused_stages: int,
+    executed_attempts: int,
+    dispatched_stages: tuple[BookStage, ...] | None = None,
+    cancelled: bool = False,
 ) -> FullBookRunReport:
     spec = ledger.spec
     selected = spec.selected_pages
     failures: list[StageFailure] = []
     reviews: list[StageReview] = []
     completed: list[int] = []
+    incomplete: list[int] = []
     for page_index in selected:
         page = ledger.pages[page_index]
         vision_completed = any(
@@ -1254,7 +1473,9 @@ def _build_report(
                         detail=_required_detail(page_index, entry),
                     )
                 )
-        if all(
+        if page_is_unsettled(page, vision_completed=vision_completed):
+            incomplete.append(page_index)
+        elif all(
             entry.state is StageState.COMPLETE
             or (
                 entry.stage is BookStage.REVISE
@@ -1264,7 +1485,9 @@ def _build_report(
             for entry in page.stages
         ):
             completed.append(page_index)
-    if failures:
+    if incomplete:
+        status = RunProgressState.INCOMPLETE
+    elif failures:
         status = RunProgressState.FAILED
     elif reviews:
         status = RunProgressState.NEEDS_REVIEW
@@ -1282,6 +1505,9 @@ def _build_report(
         executed_attempts=executed_attempts,
         failures=tuple(failures),
         reviews=tuple(reviews),
+        incomplete_pages=tuple(incomplete),
+        dispatched_stages=dispatched_stages,
+        cancelled=cancelled,
     )
 
 

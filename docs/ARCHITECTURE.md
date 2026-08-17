@@ -607,6 +607,14 @@ Review all pages initially. Later, evidence may justify sampling high-confidence
 
 Cleanup consumes accepted region dispositions. Typesetting consumes only accepted English. Both emit previews before PDF assembly.
 
+The proof PDF reuses the one-page source reference as its background. Cleanup is
+embedded as a sparse, transparent overlay containing cleaned pixels only inside
+approved cleanup masks, followed by searchable vector English.
+Unchanged source pixels therefore retain their original compressed PDF streams
+instead of being decoded, upscaled to 300 dpi, and losslessly re-encoded. The
+full cleaned PNG remains a first-class audit artifact; compact PDF packaging
+does not change the approved cleanup mask or audit geometry.
+
 Reviewed geometry decisions are applied in this stage and validated before any
 pixel changes:
 
@@ -629,6 +637,7 @@ pixel changes:
   is already represented by the named translated region but whose pixels lie
   outside its OCR polygon. It must name a translated Japanese owner, stay within
   the bounded area and distance limits, and may overlap another OCR region only
+
   when that region was explicitly adjudicated as a non-standalone false positive.
 
 A marker window therefore cannot reach a pixel the approved polygon did not
@@ -653,6 +662,17 @@ Required audit families:
 - **structure:** page count/order/boxes and readable PDF;
 - **searchability:** extractable English text; and
 - **reproducibility:** source/artifact hashes, Python/`uv` and lock state, OS/architecture/hardware, selected backend and probe result, package/runtime/model versions, config, warnings, fallbacks, and waivers.
+
+For compact proofs, the visual-integrity baseline is the original one-page
+source-reference PDF rasterized at the canonical page-image dimensions. This
+avoids treating an extra ReportLab decode/re-encode cycle as source truth on
+pages whose point dimensions do not map to an integer raster scale.
+
+Post-clean OCR detections confined at least 80% to a source region already
+reviewed as `false_positive` are recorded and excluded from residue blocking.
+Partial overlaps and detections in every other preserved region remain blocking;
+this prevents OCR hallucinations on photographed product labels from defeating
+an explicit human-reviewed disposition.
 
 The first visually accepted Milestone 3 sample is PDF page 13:
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
@@ -753,6 +773,7 @@ origami-pdf benchmark-vision-crops OCR.json SOURCE.png --page ... --region ... -
 origami-pdf apply-revisions TRANSLATION.json REVISIONS.json ...
 origami-pdf render-page-proof SOURCE.pdf SOURCE.png OCR.json REVIEWED.json ...
 origami-pdf render-packet SOURCE.pdf SPEC.json --output-dir ...
+origami-pdf serve --run-root runs --port ...
 origami-pdf serve-run RUN_DIR --port ...
 origami-pdf run-book RUN_DIR ...
 origami-pdf review-book RUN_DIR
@@ -789,6 +810,59 @@ The dashboard refreshes persisted queue state after writes and reruns, but it is
 not a second scheduler or finalizer. CLI orchestration retains the same stage
 boundaries, content-hash resume behavior, P0/P1 queue gate, complete-page
 requirement, and final document audits.
+
+`serve` is the browser-first run-root entry point. It uses the same
+`execute_book_run()` service as `run-book`; it is not a second pipeline. A raw,
+bounded `application/pdf` upload is staged privately, hashed, imported through
+the immutable content-addressed run contract, and given a baseline coverage
+decision plus strict `full-book/run.request.json`. Pre-6.5 runs receive the
+default-equivalent request once, with a visible warning, so their existing
+ledger/report can be projected only when its exact stage spec still matches.
+
+`RunRequest` binds document/page identity, `BookWorkflowConfig`,
+`ProofRunConfig`, `FinalizerConfig`, per-stage context/output/reasoning
+controls, model/pricing observations, and privacy acknowledgements. The
+versioned `utf8-byte-envelope-v1` planner bounds the complete canonical
+context-bearing request envelope before dispatch. Provider-reported usage
+remains measured evidence rather than permission to exceed that bound.
+
+The server's bounded, credential-free OpenRouter catalog refresh is an
+observation cache, not authority. It records only provider-reported context,
+output, and reasoning fields; project-pinned prices remain authoritative, and
+route/ZDR availability stays unknown unless endpoint evidence proves it.
+Request saves discard browser-supplied snapshots and bind only selected models
+from that server cache. Manual IDs remain usable with an unverified warning.
+Catalog failures do not block local work or polling.
+
+`RunCoordinator` persists document state in `full-book/run.job.json` and retry
+decisions in `full-book/run.retry.json`. Request saves, start, and settlement
+share the per-run coordinator/mutation boundary; active saves are rejected,
+and settlement verifies request hash plus generation before it can replace job
+state. Cooperative cancellation reaches both the outer page scheduler and
+inner provider dispatch; already-submitted work settles, while no newly
+observed work is submitted after stop. An inner cancellation restores the
+latest settled entry exactly, including prior billable attempts, identities,
+and errors. Restart reconciliation trusts only the request, exact ledger spec,
+report, audit, and artifacts on disk. Missing credentials, observed route
+unavailability, or a missing reviewed document-bound glossary are explicit
+blocked states; permitted local stages remain reusable and network-stage
+ledger entries stay pending.
+
+Progress usage is reconstructed only from identity-checked persisted
+translation/review evidence. It separates request, prompt/input,
+completion/output, reasoning, and total tokens. For each token component,
+missing evidence makes that aggregate unknown instead of zero; cache hits and
+recorded costs retain their exact manifest values.
+
+The run-root API serves packaged HTML/CSS/JavaScript, strict settings,
+ledger-derived progress, bounded source thumbnails/page previews, the existing
+run-scoped review routes, and confined artifacts. PDFium cache-miss rendering
+is serialized at the adapter boundary so a contact sheet cannot fan out
+unsafe concurrent renders; cached preview reads remain concurrent. Review
+drafts are offered only with full source fallback, and the accepted PDF link is
+projected only from a passing audit whose recorded PDF resolves inside the
+content-addressed run. `serve-run` remains the direct single-run recovery
+editor.
 
 ## 10. Configuration
 

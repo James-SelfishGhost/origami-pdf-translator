@@ -1085,7 +1085,6 @@ def test_cleanup_exclusion_is_its_own_reviewed_decision() -> None:
             reason="Duplicate supplemental cleanup.",
         )
 
-
     with pytest.raises(ValidationError, match="cleanup exclusion boxes must be"):
         PacketLayoutRevision(
             page_index=0,

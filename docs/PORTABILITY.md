@@ -6,7 +6,7 @@ Origami PDF Translator targets **Python 3.12 managed by `uv`** on two platform f
 
 | Profile | Architecture | Hardware | Current verification state |
 |---|---|---|---|
-| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR packet, seven-page cleanup/typesetting/assembly/audit packet, and local review-editor mechanics verified; human full-book review, accepted output, broader-book, and production gates remain open |
+| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR/accepted seven-page packet, one audited full-book artifact, and local review/run-root browser mechanics verified; broader-book human quality and production gates remain open |
 | Deployment | Linux on x86_64 | Ryzen CPU and an AMD GPU expected to have 12+ GB VRAM | Exact CPU, GPU, distribution, driver, runtime, and every project workflow remain unverified on the target host |
 
 The portable core is CPU-first. PDF inspection, page rendering, manifests, deterministic cleanup, vector typesetting, assembly, and audits must work without CUDA, Metal/MPS, ROCm, or an accelerator-specific Python wheel. CUDA is never a project requirement.
@@ -54,28 +54,44 @@ At run start, record enough information to explain backend selection and reprodu
 
 Detection is observational. It must not modify drivers, install system runtimes, download weights, or convert an unavailable accelerator into an implicit dependency-resolution attempt. Logs and manifests must distinguish “not requested,” “not detected,” “unsupported,” and “probe failed.”
 
-## Local review editor portability
+## Local browser workflow portability
 
-The Milestone 6 editor is browser- and operating-system-neutral by design. Its
-server uses Python's standard-library HTTP stack; its client uses ordinary
-HTML, CSS, DOM, and `fetch` APIs. Review authority remains in strict JSON and PDF
-artifacts under the selected run, not IndexedDB, local storage, a browser
-profile, an OS keychain, or a platform-specific desktop integration. The
-browser can therefore reconnect or change without becoming a migration
-boundary.
+The Milestone 6 editor and Milestone 6.5 run-root workbench are browser- and
+operating-system-neutral by design. Their servers use Python's standard-library
+HTTP stack; their clients use packaged HTML, CSS, DOM, and `fetch` APIs with no
+Node build/runtime dependency. Review and execution authority remains in strict
+JSON/PDF artifacts under the content-addressed run, not IndexedDB, local
+storage, a browser profile, an OS keychain, or a platform-specific desktop
+integration.
 
-That design is not a cross-platform verification claim. The editor and its
-write/conflict/rerun mechanisms have been exercised only on the current macOS
-M5 Pro profile. Linux x86_64, Windows, and additional browser profiles remain
-unverified until the same loopback routes, artifact previews, optimistic
-conflicts, atomic persistence, queue refresh, and one-page proof path are run
-there.
+On 2026-08-17 the run-root workbench was exercised in Chromium on the M5 Pro at
+desktop and narrow widths. The browser imported the real 114-page sample,
+reported the content-addressed run, rendered source pages 1, 74, and 114,
+round-tripped a seven-page selection plus context/output/reasoning-budget
+settings, started the CPU render/OCR path, stopped cooperatively, reconstructed
+the stopped state after a server restart, resumed without replaying completed
+local work, and settled with all seven OCR pages complete at the intentional
+missing-glossary block. The same loopback server opened the strict review
+editor and exposed HEAD-verified review-draft and accepted-PDF routes for the
+existing audited full-book run. This is browser/orchestration evidence, not a
+new OCR, translation, or human-quality claim.
 
-The server is fixed to `127.0.0.1`, confines artifact paths to one run, serves
-only allow-listed data types, never executes artifact HTML, and applies
+Linux x86_64, Windows, and additional browser profiles remain unverified until
+the same import, preview, settings, coordinator restart, artifact confinement,
+review, and download surfaces are exercised there. Browser-neutral source code
+is not a platform verification result.
+
+Live model-capability refresh is optional, credential-free OpenRouter metadata
+I/O with a short byte/time bound. The cached observation never replaces pinned
+pricing or invents route/ZDR support, and a timeout or schema change leaves the
+manual model ID explicitly unverified rather than blocking local stages. This
+network observation adds no platform-support claim.
+
+Both servers remain fixed to `127.0.0.1`, confine artifact paths to one run,
+serve only allow-listed data types, never execute artifact HTML, and apply
 same-origin/no-referrer/content-security headers. Those privacy constraints are
-part of the local design, not evidence that the editor is safe as a hosted or
-multi-user service.
+part of the local design, not evidence that either server is suitable as a
+hosted or multi-user service.
 
 Local `apply_revision` and `proof` reruns do not choose a remote model.
 Semantic `review` reruns remain separately gated by the persisted
@@ -83,7 +99,8 @@ Semantic `review` reruns remain separately gated by the persisted
 credentials/routing, configured model availability, privacy mode, and price
 policy. Missing or invalid configuration is an explicit unavailable result,
 not an inferred provider fallback. These model, provider, network, and target
-platform gates remain open, as do human review and accepted-PDF gates.
+platform gates remain open for any new or changed run; an existing accepted
+artifact does not waive them or establish broader human-quality acceptance.
 
 ## Deployment profiles
 

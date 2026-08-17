@@ -419,6 +419,331 @@ claims.
 - [x] Opened the resulting candidate with independent PDF viewer engines and
   recorded explicit human acceptance.
 
+## Milestone 6.5 — Browser-first local workflow
+
+**Status: implemented and verified on the current M5 Pro profile
+(2026-08-17).** The web app is now the normal entry point after the local
+server starts. The browser may start, observe, stop, resume, and review work,
+but persisted run artifacts remain authoritative. The CLI remains available
+for automation and recovery; this milestone does not fork the pipeline into a
+second browser-only implementation.
+
+### Product flow
+
+1. Start `origami-pdf serve`, which binds only to `127.0.0.1` and opens a
+   run-library page. Keep `serve-run RUN_DIR` as a direct recovery/debugging
+   entry point.
+2. Drop or choose a PDF. The server streams it into a private temporary file,
+   hashes it, creates or reopens the content-addressed run, preserves the
+   immutable `source.pdf`, and runs preflight.
+3. Show the cover quickly, then fill a page contact sheet as bounded preview
+   images become available. Selecting a page opens a larger source preview.
+4. Configure the run. Common controls stay visible; every supported
+   user-facing run setting remains available under Advanced.
+5. Start translation. The same full-book stage worker runs in the background
+   while the browser shows exact persisted stage/page progress, current work,
+   retries, cache reuse, token usage, and recorded cost.
+6. When automated work settles, move directly into the existing review
+   workspace. Findings may produce a review draft without killing the run.
+   Only the accepted final PDF remains subject to the existing audit gates.
+
+### Settings
+
+Persist a strict, versioned `full-book/run.request.json` before execution. It
+is the authoritative configuration artifact and contains:
+
+- `BookWorkflowConfig` for rendering, OCR, model, routing, chunking, reference,
+  scheduling, and retry choices;
+- a new strict `ProofRunConfig` containing `CleanupConfig`, `TypesetConfig`,
+  post-clean OCR, and proof-render settings; and
+- a new strict `FinalizerConfig` containing only supported audit tolerances,
+  with the fixed acceptance floors enforced by its schema.
+
+The request also binds the source document, requested and prerequisite pages,
+model capability/pricing snapshots, and any privacy acknowledgement. The proof
+stage hashes the complete `ProofRunConfig`; final audit/finalizer provenance
+hashes the complete `FinalizerConfig`. Unsaved browser state is never runnable
+configuration.
+
+The main setup surface exposes:
+
+- ZDR on/off, with ZDR on by default and a plain explanation of what changes;
+- translation, semantic-review, and corrective-fallback models;
+- maximum request context, maximum output tokens, and reasoning control;
+- OCR profile/device, raster DPI, and optional bounded crop correction;
+- API concurrency, local page workers, and bounded attempts; and
+- the selected page range, with the whole book as the default.
+
+Advanced settings expose every remaining supported run control:
+
+- translation/review prompt versions and reference pages;
+- translation and review region chunk sizes;
+- separate model limits when translation and review should differ;
+- reasoning disabled, model-supported effort, or a direct thinking-token
+  budget;
+- custom price policies for models without project-pinned pricing;
+- corrective-vision route, output-token, timeout, and crop settings;
+- cleanup and typesetting controls with validated ranges: font choice,
+  font-size/scale, leading/padding, expansion/relocation, feathering, and
+  background/ink sampling;
+- configurable audit tolerances, without allowing any value below the fixed
+  geometry, 6 pt readability, residue, or visual-integrity acceptance floors;
+  and
+- informational review-queue inclusion.
+
+A partial page selection automatically includes every configured reference page
+needed by translation. The UI labels these as prerequisites and separates them
+from the pages the user requested; it may reuse already-settled reference
+artifacts, but it may not silently omit an unsettled prerequisite.
+
+The model picker reads and caches OpenRouter model metadata. It shows context
+length, pricing snapshot, reasoning controls, and route availability for the
+selected privacy mode. Manual model IDs remain possible. The app records an
+unverified capability warning instead of inventing support.
+
+`request_context_limit_tokens` is a per-model-stage planning limit, not a
+post-hoc prompt truncation switch. Each request records
+`input_token_estimator_version = "utf8-byte-envelope-v1"`. For text stages,
+the deterministic planning bound counts one token per UTF-8 byte of the entire
+canonical context-bearing request envelope: message roles/content, the system
+prompt, inserted glossary/page context, and strict response schema. It then
+adds a fixed 4,096-token provider chat-template reserve plus 256 tokens per
+message for separators or model-specific wrappers not visible in the request.
+For vision, add the existing versioned model-specific image-token estimate
+rather than counting base64 bytes. Authentication and routing headers are
+outside model context and are excluded.
+
+The request builder chunks regions before a network call so this bound plus
+`max_output_tokens` fits the selected context window. Provider-reported prompt
+tokens are persisted as measured usage but never used retroactively to justify
+an oversized request. If an eligible provider still rejects the exact request
+for context length before producing a generation, rechunk it more narrowly
+without truncating content; a one-region rejection becomes an inspectable
+configuration block. A future native tokenizer or changed envelope reserve
+must use a new estimator version that enters configuration/cache identity.
+`max_output_tokens` maps to OpenRouter `max_tokens` and covers both reasoning
+and the visible strict-JSON response.
+
+Each model stage persists one `ReasoningConfig`:
+
+- a non-reasoning model omits the `reasoning` object;
+- optional reasoning disabled sends `effort: "none"` with `exclude: true`;
+- effort mode sends the exact supported effort with `exclude: true`;
+- budget mode sends `max_tokens: N` with `exclude: true`; and
+- a model whose metadata says reasoning is mandatory cannot select disabled.
+
+A direct reasoning budget must fit inside the output ceiling and leave the
+schema-output reserve calculated for the requested regions. The response
+records reported reasoning tokens when the provider supplies them; otherwise
+that field remains unknown rather than estimated. Measured provider cost wins;
+fallback estimation prices the complete completion-token count as output.
+Model, context, output, reasoning, routing, and prompt choices enter
+stage/cache identity.
+
+Secrets still come only from `OPENROUTER_API_KEY` or a later OS-key-store
+adapter. The UI reports whether credentials are available but never reads a
+secret back into browser state, persists it, or includes it in logs.
+
+### Execution and progress
+
+- Add a run-root server API for listing runs, accepting one local upload,
+  reading/writing the run request, starting/stopping/resuming one run, and
+  projecting progress. Every route remains same-origin, loopback-only, bounded,
+  and path-confined.
+- Stream uploads instead of reading a PDF into memory. Enforce local
+  file-size/page-count limits, atomically adopt the hashed source snapshot, and
+  reopen an identical prior run rather than duplicate or overwrite it.
+- Call the orchestration library directly from a background coordinator; do
+  not shell out to the CLI. Reuse the per-run mutation lock so review edits,
+  page reruns, and whole-book execution cannot race.
+- Persist the submitted request and job state before starting work. On server
+  restart, recover from the full-book ledger, progress artifacts, request
+  hashes, and cache; browser memory never decides whether work completed.
+- Before dispatching any network-backed stage, probe credential and selected
+  route availability. If unavailable, persist the document job as
+  `blocked_credentials` or `blocked_route` and leave its next page-stage ledger
+  entries pending; do not invoke the worker and do not turn configuration
+  absence into a final page failure. Resume repeats the probe after the
+  environment or request changes.
+- Project plain stages in pipeline order. Render, Read Japanese, Translate,
+  Review, Correct, and Build pages map respectively to the ledger's `render`,
+  `ocr`, `translate`, `revise`, optional `vision_correct`, and `proof` entries;
+  each shows exact page counts by ledger state. Correct shows `Not configured`
+  when absent. Prepare, Audit, and Finish are document-level states from the
+  persisted job/preflight, aggregate audit, and finalizer artifacts; they show
+  one state rather than invented page counts.
+- Show a page contact sheet with per-page state. The selected page shows its
+  source immediately and the best available English proof or labeled working
+  overlay as soon as one exists.
+- Show elapsed time, current page/stage, retries, cache hits, request/token
+  counts, and measured cost from persisted manifests. Do not promise an ETA
+  until enough completed work exists to calculate one honestly.
+- `Stop after current work` is cooperative. Persist `stopping`, propagate one
+  cancellation signal through the outer page scheduler and the inner
+  translation/review dispatchers, let already-submitted calls/page writes
+  settle, and check the signal before either layer dequeues or submits more
+  work. The stopped job records the exact cutoff and remains resumable.
+- `Retry eligible failures` writes an atomic retry decision naming each exact
+  failed stage entry, prior attempt count, input/config identities, reviewer
+  reason, and a fresh bounded attempt allowance. Only failures classified
+  retryable, or entries invalidated by a changed upstream artifact/config, are
+  reset. Final invariant failures remain review items and cannot be replayed by
+  repeatedly clicking retry. Accepted API work remains reusable.
+- Keep no-store polling for the first implementation. Server-sent events or a
+  frontend build system add no required behavior here.
+
+### User experience
+
+- Use a quiet paper-workbench layout: run library, page contact sheet, large
+  page preview, and a fold-line stage rail. The source pages are the dominant
+  visual material; cards and decorative dashboard chrome are not.
+- Keep Common and Advanced settings on one page with short labels and inline
+  consequences. Do not create a multi-step approval wizard.
+- Warnings do not block upload, preview, configuration, or review. Hard stops
+  are limited to conditions where execution cannot be correct: invalid PDF,
+  unsafe/unwritable storage, impossible token limits, missing credentials when
+  a network stage starts, unsupported selected backend, or a concurrent
+  canonical mutation.
+- Translation/review/proof findings settle as `needs_review` and lead to an
+  inspectable review draft. They do not abort unrelated pages. Existing
+  geometry, residue, searchability, and visual-integrity checks still gate the
+  label “accepted”; the UI must not weaken or hide them.
+- Keep text short, controls keyboard accessible, focus visible, and status
+  distinguishable without color. Use precise actions such as `Start
+  translation`, `Stop after current work`, `Resume`, `Review findings`, and
+  `Download accepted PDF`.
+
+### Implementation slices
+
+1. **Contracts:** add the versioned run-request/job/retry models,
+   `ProofRunConfig`, `FinalizerConfig`, and per-stage context/output/reasoning
+   settings; feed the complete values into OpenRouter payloads, request
+   planning, proof/finalizer configuration hashes, provenance, and cache
+   identity.
+2. **Run library and upload:** add `serve`, the run list, streamed local
+   import/deduplication, preflight, and progressive source previews.
+3. **Settings:** add model metadata/capability projection, Common/Advanced
+   forms, strict server validation, and atomic request persistence.
+4. **Runner:** add the in-process background coordinator, cancellation checks
+   in both scheduler layers, explicit retry-reset decisions, prerequisite-page
+   expansion, and ledger-derived progress/cost APIs.
+5. **Review and finish:** route settled runs into the Milestone 6 editor,
+   preserve working-preview labels, enforce source-fallback coverage for a
+   complete review draft, expose audit state, and offer the accepted artifact
+   only when the existing finalizer passes.
+6. **Interface and documentation cleanup:** move the growing inline
+   HTML/CSS/JavaScript out of the Python module into packaged static resources
+   without adding a Node build chain; apply the paper-workbench layout and
+   responsive/accessible behavior; then update `ARCHITECTURE.md` and
+   `PORTABILITY.md` to describe the run-root coordinator and its verified
+   platform boundary.
+
+### Non-goals
+
+- No hosted service, remote binding, accounts, authentication system, or
+  multi-user scheduler.
+- No browser-owned database, service worker, IndexedDB authority, or hidden
+  configuration defaults that differ from the persisted request.
+- No automatic production-model selection and no new OCR, translation, or
+  inpainting quality claim.
+- No API-key storage in run artifacts and no whole-PDF upload to OpenRouter.
+  Optional vision correction continues to send only explicitly enabled,
+  bounded crops.
+- No UI controls for internal schema caps or safety constants that are not
+  genuine supported run choices.
+
+### Acceptance
+
+- Starting `origami-pdf serve` opens the run library, and restarting the server
+  reconstructs every visible run state from disk.
+- Uploading the 114-page sample through the real browser creates/reopens the
+  expected content-addressed run, reports 114 pages, preserves the exact source
+  hash and read-only snapshot, and renders correct previews for PDF pages 1,
+  74, and 114.
+- Common and Advanced settings round-trip through
+  `full-book/run.request.json`. `BookWorkflowConfig`, `ProofRunConfig`, and
+  `FinalizerConfig` reproduce the same stage/finalizer identities as the
+  equivalent library/CLI configuration; model request settings reproduce the
+  same outbound payload and cache identity.
+- The UI derives valid reasoning controls from selected-model metadata and
+  serializes disabled, effort, budget, and mandatory reasoning exactly as
+  specified above. It rejects only impossible combinations, such as a budget
+  outside the model-supported range, a budget that leaves no schema-response
+  reserve, or an output reservation that leaves no input context.
+- On a fresh run, selecting one non-reference page visibly adds the configured
+  reference prerequisites, executes or reuses them before the requested page,
+  and does not misreport them as user-selected work.
+- With no API key, upload, preflight, previews, and configuration still work.
+  At the first network stage the coordinator records `blocked_credentials`,
+  leaves translation ledger entries pending, and shows one actionable message.
+  Adding the key and choosing Resume continues without a retry reset.
+- A browser-started seven-page representative run exercises the actual M5 Pro
+  CPU pipeline. Page-scoped rail counts agree with the persisted ledger,
+  optional Correct shows `Not configured`, document-level states agree with
+  their preflight/audit/finalizer artifacts, and retries, cache hits, tokens,
+  measured cost, and source/proof previews agree with persisted evidence.
+- Terminating the server during that representative run and then resuming does
+  not repeat completed local stages or persisted accepted billable requests.
+  Cooperative stop lets already-submitted work settle, then both scheduler
+  layers dispatch nothing after observing the stop signal and leave no false
+  `complete` state. Retry tests prove eligible exhausted failures receive only
+  the newly recorded allowance and final invariant failures remain settled.
+- A page failure or `needs_review` result remains visible, does not discard
+  sibling-page evidence, and opens in the existing review editor. A full-book
+  run may offer a warning-labeled review draft only after every source page has
+  a canonical source-render fallback. A page subset offers its page artifacts
+  but clearly reports that no complete-book draft exists. An accepted PDF is
+  not offered until the unchanged production finalizer passes.
+- The existing accepted 114-page run opens without migration loss, its review
+  artifacts remain editable through the strict Milestone 6 routes, and its
+  accepted PDF remains downloadable with the recorded SHA-256.
+- Browser verification covers the real upload, settings, run, reconnect,
+  stop/resume, review handoff, and download surfaces in Chromium at desktop and
+  narrow widths, including keyboard navigation, visible focus, and non-color
+  status text.
+- Targeted contract tests cover upload confinement/deduplication, request and
+  proof/finalizer configuration identity, model-capability mapping, the
+  versioned text/image token bound and usage accounting, credential/route
+  pre-dispatch blocking, prerequisite expansion, two-layer stop propagation,
+  retry classification/reset, mutation exclusion, recovery, source-fallback
+  coverage, and page/document progress projection. The representative-page
+  smoke artifacts remain the behavioral proof; tests alone do not close the
+  milestone.
+
+### Verification record
+
+- Chromium imported the real 114-page sample, preserved the expected
+  content-addressed identity and read-only snapshot, and rendered source pages
+  1, 74, and 114 through bounded page/thumbnail caches.
+- A seven-page request round-tripped reference prerequisites, context/output
+  bounds, explicit reasoning budget, ZDR acknowledgement rules, and the
+  complete strict request. The browser-started M5 Pro CPU run stopped
+  cooperatively, survived a server restart, resumed without replaying
+  completed local work, completed OCR for all seven selected pages, and
+  settled at the expected reviewed-glossary gate before any translation call.
+- A controlled OpenRouter catalog refresh observed GLM 5.2's live context,
+  output ceiling, and supported reasoning efforts while preserving the
+  project's pinned price policy. The saved request contains only server-cached
+  observations for selected models; route/ZDR availability remains unknown
+  when the catalog does not prove it. Failed refreshes retain the explicit
+  unverified manual-ID path.
+- The strict review editor opened from that blocked state. The existing
+  audited 114-page run reopened in the run library as accepted; confined HEAD
+  requests returned the recorded review draft and accepted PDF without
+  downloading either large artifact into browser memory.
+- Desktop and 390-pixel Chromium checks found no horizontal overflow, kept
+  source/status/action text non-color-dependent, and exposed a visible
+  three-pixel keyboard focus outline.
+- `uv run pytest` passes all 754 tests. `ruff check`, `ruff format --check`,
+  `pyright`, and `node --check src/origami_pdf/web/app.js` pass. Focused
+  contracts include active request/save exclusion, generation-safe settlement,
+  exact retry-attempt preservation, route-unavailable local-only execution,
+  strict configured contrast, reasoning-token aggregation, usage projection,
+  trusted model snapshots, and response-path confinement.
+- This closes the macOS M5 Pro browser/coordinator slice only. Linux x86_64,
+  AMD/ROCm, additional browsers, and broader translation-quality claims remain
+  later gates.
+
 ## Milestone 7 — Linux x86_64 hardware portability gate
 
 This milestone requires access to the actual deployment host. Until then, its hardware identity and all AMD acceleration results remain unverified.
@@ -449,6 +774,8 @@ This milestone requires access to the actual deployment host. Until then, its ha
 - Add input profiles for full-page scans, mixed PDFs, vertical text, and degraded scans.
 - Build rights-cleared regression fixtures for each profile.
 - Tune layout/cleanup policies without hard-coding the first book.
+- Validate overlap-based reconciliation of reviewed OCR false positives on a
+  second book before treating it as a general residue-audit policy.
 - Reassess dependency/model licenses before any broader distribution.
 
 ### Acceptance

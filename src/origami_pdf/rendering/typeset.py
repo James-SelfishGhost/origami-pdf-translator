@@ -13,13 +13,16 @@ from typing import Any, Literal, cast
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from pypdf import PdfReader, PdfWriter
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
 from ._mask_filter import max_filter_l_mask
+from .cleanup import _cleanup_mask
 from .models import (
+    CleanupRegion,
     NormalizedBox,
     NormalizedPoint,
     NormalizedPolygon,
@@ -142,6 +145,8 @@ def typeset_page(
     page_width_pt: float,
     page_height_pt: float,
     *,
+    source_reference_pdf: str | Path | None = None,
+    cleanup_regions: Iterable[CleanupRegion | SourcePolygon | Any] = (),
     protected_regions: Iterable[SourcePolygon | Any] = (),
     config: TypesetConfig | None = None,
 ) -> TypesetResult:
@@ -150,6 +155,9 @@ def typeset_page(
     source_path = Path(source_image)
     image_path = Path(cleaned_image)
     output_path = Path(output_pdf)
+    reference_path = (
+        None if source_reference_pdf is None else Path(source_reference_pdf)
+    )
     typeset_config = config or TypesetConfig()
     normalized_placements = [
         coerce_text_placement(placement) for placement in placements
@@ -157,6 +165,12 @@ def typeset_page(
     normalized_protected = [
         coerce_source_polygon(region) for region in protected_regions
     ]
+    normalized_cleanup = tuple(
+        region
+        if isinstance(region, CleanupRegion)
+        else CleanupRegion.from_source(coerce_source_polygon(region))
+        for region in cleanup_regions
+    )
     _validate_placement_set(normalized_placements)
     _validate_image_aspect(
         image_path,
@@ -249,21 +263,48 @@ def typeset_page(
             pagesize=(page_width_pt, page_height_pt),
             invariant=1,
         )
-        document.drawImage(
-            ImageReader(str(image_path)),
-            0,
-            0,
-            width=page_width_pt,
-            height=page_height_pt,
-            preserveAspectRatio=False,
-            mask="auto",
-        )
+        if reference_path is None:
+            document.drawImage(
+                ImageReader(str(image_path)),
+                0,
+                0,
+                width=page_width_pt,
+                height=page_height_pt,
+                preserveAspectRatio=False,
+                mask="auto",
+            )
+        else:
+            cleaning_overlay = _sparse_cleaning_overlay(
+                source_pixels,
+                image_path,
+                normalized_cleanup,
+            )
+            if cleaning_overlay is not None:
+                document.drawImage(
+                    ImageReader(cleaning_overlay),
+                    0,
+                    0,
+                    width=page_width_pt,
+                    height=page_height_pt,
+                    preserveAspectRatio=False,
+                    mask="auto",
+                )
         document.setFillColorRGB(0, 0, 0)
         for placement_layout in layouts:
             _draw_layout(document, placement_layout, font_name)
         document.showPage()
         document.save()
-        os.replace(temporary_path, output_path)
+        if reference_path is None:
+            os.replace(temporary_path, output_path)
+        else:
+            _merge_page_overlay(
+                reference_path,
+                temporary_path,
+                output_path,
+                page_width_pt=page_width_pt,
+                page_height_pt=page_height_pt,
+            )
+            temporary_path.unlink(missing_ok=True)
     except Exception:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -308,6 +349,146 @@ def typeset_page(
         )
     resolved = tuple(resolved_items)
     return TypesetResult(output_pdf=output_path, placements=resolved)
+
+
+def _sparse_cleaning_overlay(
+    source_pixels: np.ndarray[Any, np.dtype[np.uint8]],
+    cleaned_path: Path,
+    cleanup_regions: Sequence[CleanupRegion],
+) -> Image.Image | None:
+    try:
+        with Image.open(cleaned_path) as cleaned_opened:
+            cleaned_opened.load()
+            cleaned_pixels = np.asarray(cleaned_opened.convert("RGB"), dtype=np.uint8)
+            changed = np.any(source_pixels != cleaned_pixels, axis=2)
+            if not changed.any():
+                return None
+            height, width = changed.shape
+            support = np.zeros_like(changed)
+            for region in cleanup_regions:
+                support |= (
+                    np.asarray(_cleanup_mask((width, height), region), dtype=np.uint8)
+                    > 0
+                )
+            if np.any(changed & ~support):
+                raise TypesettingError(
+                    "cleaned pixels fall outside the approved cleanup masks"
+                )
+            overlay = np.zeros((*changed.shape, 4), dtype=np.uint8)
+            overlay[support, :3] = cleaned_pixels[support]
+            overlay[support, 3] = 255
+    except TypesettingError:
+        raise
+    except Exception as error:
+        raise TypesettingError(
+            f"cannot build sparse cleaning overlay: {error}"
+        ) from error
+    return Image.fromarray(overlay, mode="RGBA")
+
+
+def _merge_page_overlay(
+    source_reference_pdf: Path,
+    overlay_pdf: Path,
+    output_pdf: Path,
+    *,
+    page_width_pt: float,
+    page_height_pt: float,
+) -> None:
+    if source_reference_pdf.resolve() == output_pdf.resolve():
+        raise TypesettingError("typeset output must not overwrite its source reference")
+
+    merged_path: Path | None = None
+    writer: PdfWriter | None = None
+    try:
+        with (
+            source_reference_pdf.open("rb") as source_handle,
+            overlay_pdf.open("rb") as overlay_handle,
+        ):
+            source_reader = PdfReader(source_handle, strict=True)
+            overlay_reader = PdfReader(overlay_handle, strict=True)
+            if len(source_reader.pages) != 1:
+                raise PlacementGeometryError(
+                    "source reference PDF must contain exactly one page"
+                )
+            if len(overlay_reader.pages) != 1:
+                raise PlacementGeometryError(
+                    "typesetting overlay PDF must contain exactly one page"
+                )
+            source_page = source_reader.pages[0]
+            overlay_page = overlay_reader.pages[0]
+            _validate_pdf_page_geometry(
+                source_page,
+                page_width_pt=page_width_pt,
+                page_height_pt=page_height_pt,
+                label="source reference",
+            )
+            _validate_pdf_page_geometry(
+                overlay_page,
+                page_width_pt=page_width_pt,
+                page_height_pt=page_height_pt,
+                label="typesetting overlay",
+            )
+            writer = PdfWriter(clone_from=source_reader)
+            writer.pages[0].merge_page(overlay_page)
+            with tempfile.NamedTemporaryFile(
+                prefix=f".{output_pdf.name}.",
+                suffix=".pdf",
+                dir=output_pdf.parent,
+                delete=False,
+            ) as merged:
+                merged_path = Path(merged.name)
+                writer.write(merged)
+
+        with merged_path.open("rb") as merged_handle:
+            merged_reader = PdfReader(merged_handle, strict=True)
+            if len(merged_reader.pages) != 1:
+                raise TypesettingError(
+                    "merged typeset PDF does not contain exactly one page"
+                )
+            _validate_pdf_page_geometry(
+                merged_reader.pages[0],
+                page_width_pt=page_width_pt,
+                page_height_pt=page_height_pt,
+                label="merged typeset",
+            )
+        os.replace(merged_path, output_pdf)
+    except (PlacementGeometryError, TypesettingError):
+        raise
+    except Exception as error:
+        raise TypesettingError(
+            f"cannot merge source reference and typesetting overlay: {error}"
+        ) from error
+    finally:
+        if writer is not None:
+            writer.close()
+        if merged_path is not None:
+            merged_path.unlink(missing_ok=True)
+
+
+def _validate_pdf_page_geometry(
+    page: Any,
+    *,
+    page_width_pt: float,
+    page_height_pt: float,
+    label: str,
+) -> None:
+    expected = (0.0, 0.0, page_width_pt, page_height_pt)
+    media_box = tuple(float(value) for value in page.mediabox)
+    crop_box = tuple(float(value) for value in page.cropbox)
+    if any(
+        not math.isclose(actual, wanted, rel_tol=0.0, abs_tol=1e-6)
+        for actual, wanted in zip(media_box, expected, strict=True)
+    ):
+        raise PlacementGeometryError(
+            f"{label} media box does not match the typeset page geometry"
+        )
+    if any(
+        not math.isclose(actual, wanted, rel_tol=0.0, abs_tol=1e-6)
+        for actual, wanted in zip(crop_box, expected, strict=True)
+    ):
+        raise PlacementGeometryError(
+            f"{label} crop box does not match the typeset page geometry"
+        )
 
 
 def resolve_font(required_text: str, config: TypesetConfig) -> str:

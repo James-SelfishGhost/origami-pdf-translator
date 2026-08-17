@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import Any
+from pathlib import Path
 
 from typer.main import get_command
 from typer.testing import CliRunner
 
 from origami_pdf import cli
-from origami_pdf.progress import RunProgressState
-from origami_pdf.review_queue import ReviewQueueStatus
 from origami_pdf.translation import DEFAULT_CORRECTIVE_FALLBACK_MODEL
 
 RUNNER = CliRunner()
@@ -59,23 +56,11 @@ def test_review_book_help_exposes_deterministic_queue_inputs() -> None:
     assert "--secondary-ocr-backend" in result.output
 
 
-def test_finalization_uses_canonical_stage_report_not_advisory_queue() -> None:
-    complete: Any = SimpleNamespace(
-        status=RunProgressState.COMPLETE,
-        failures=(),
-        reviews=(),
-    )
-    advisory_queue: Any = SimpleNamespace(status=ReviewQueueStatus.BLOCKED)
+def test_run_book_delegates_to_the_shared_execution_service() -> None:
+    """The CLI must not own a second whole-book orchestration path."""
 
-    assert cli._book_run_finalization_blockers(complete, advisory_queue) == []
-
-    incomplete: Any = SimpleNamespace(
-        status=RunProgressState.NEEDS_REVIEW,
-        failures=(object(),),
-        reviews=(object(),),
-    )
-    assert cli._book_run_finalization_blockers(incomplete, advisory_queue) == [
-        "full-book run status is needs_review",
-        "1 failed stage outcome(s) remain",
-        "1 review-blocked stage outcome(s) remain",
-    ]
+    source = Path(cli.__file__).read_text(encoding="utf-8")
+    assert "execute_book_run(context.run_dir, request)" in source
+    assert "run_full_book(" not in source
+    assert "BookStageWorker(" not in source
+    assert "finalize_book(" not in source

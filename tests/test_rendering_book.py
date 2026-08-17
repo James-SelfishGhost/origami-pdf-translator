@@ -380,6 +380,8 @@ def stub_render_page_proof(
         bundle_dir: Path,
         post_clean_ocr_json: Path | None = None,
         typeset_config: Any = None,
+        cleanup_config: Any = None,
+        audit_tolerances: Any = None,
         placement_overrides: Any = None,
         placement_orientation_overrides: Any = None,
         cleanup_overrides: Any = None,

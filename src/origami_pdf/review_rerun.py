@@ -73,6 +73,7 @@ from .review_queue import (
     write_review_queue,
 )
 from .run import sha256_file
+from .run_request import read_run_request, run_request_path
 from .translation.glossary import GlossaryArtifact
 from .translation.openrouter import (
     MAX_OUTPUT_TOKENS,
@@ -1122,12 +1123,18 @@ def _proof(
         revision_json=Path(_relative(root, paths.revision_json)),
         scorecard_json=Path(_relative(root, paths.scorecard_json)),
     )
+    request_path = run_request_path(root)
+    request = read_run_request(request_path) if request_path.is_file() else None
     proof = render_proof(
         source_pdf,
         page_input,
         root,
         decision=decision,
-        typeset_config=None,
+        typeset_config=None if request is None else request.proof.typeset_config(),
+        cleanup_config=None if request is None else request.proof.cleanup_config(),
+        audit_tolerances=(
+            None if request is None else request.finalizer.audit_tolerances()
+        ),
         ocr_backend=ocr_backend,
         input_root=root,
     )

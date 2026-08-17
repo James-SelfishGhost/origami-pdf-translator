@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal, overload
+from typing import Annotated, Literal, cast, overload
 
 from dotenv import load_dotenv
 from pydantic import Field, JsonValue, ValidationError, model_validator
@@ -17,6 +17,7 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 from origami_pdf.manifest import Sha256, atomic_write_json
 from origami_pdf.ocr import OCRPage, OCRRegion, read_ocr_page
 
+from ..full_book import Cancellation, FullBookCancelled
 from .cache import translation_cache_key
 from .glossary import GlossaryApplicabilityOverride, GlossaryArtifact
 from .models import (
@@ -33,15 +34,21 @@ from .models import (
 from .openrouter import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_PROMPT_VERSION,
+    DEFAULT_REASONING_CONFIG,
+    INPUT_TOKEN_ESTIMATOR_VERSION,
     MAX_REQUEST_ITEMS,
     ModelPricePolicy,
+    ModelReasoningCapability,
     OpenRouterTranslator,
+    ReasoningConfig,
     TranslationConfigurationError,
+    TranslationContextError,
     TranslationError,
     TranslationHTTPError,
     TranslationLengthError,
     TranslationSchemaError,
     resolve_model_price_policy,
+    translation_context_tokens,
 )
 
 _IMAGE_MEDIA_TYPES = {
@@ -304,6 +311,20 @@ def read_translation_packet_manifest(path: Path) -> TranslationPacketManifest:
     return TranslationPacketManifest.model_validate_json(payload)
 
 
+def read_translation_artifact(path: Path) -> TranslationArtifact:
+    """Read one bounded, strictly validated translated page."""
+
+    artifact_path = Path(path)
+    with artifact_path.open("rb") as stream:
+        payload = stream.read(_MAX_TRANSLATION_ARTIFACT_BYTES + 1)
+    if len(payload) > _MAX_TRANSLATION_ARTIFACT_BYTES:
+        raise ValueError(
+            f"translation artifact exceeds {_MAX_TRANSLATION_ARTIFACT_BYTES} bytes: "
+            f"{path}"
+        )
+    return TranslationArtifact.model_validate_json(payload)
+
+
 def build_translation_request(
     page: OCRPage,
     *,
@@ -410,6 +431,11 @@ def _translate_with_bisection(
     except TranslationLengthError:
         if len(request.items) == 1:
             raise
+    except TranslationContextError:
+        # An eligible provider rejected the exact request for context length
+        # before generating anything. Rechunk more narrowly; never truncate.
+        if len(request.items) == 1:
+            raise
     except TranslationSchemaError as exc:
         if len(request.items) == 1 or not exc.model_response:
             raise
@@ -441,6 +467,9 @@ def _translate_with_bisection(
     usage = None
     if any(item is not None for item in usages):
         usage = UsageMetadata(
+            requests=_sum_optional(
+                [item.requests if item is not None else None for item in usages]
+            ),
             prompt_tokens=_sum_optional(
                 [item.prompt_tokens if item is not None else None for item in usages]
             ),
@@ -449,6 +478,9 @@ def _translate_with_bisection(
                     item.completion_tokens if item is not None else None
                     for item in usages
                 ]
+            ),
+            reasoning_tokens=_sum_optional(
+                [item.reasoning_tokens if item is not None else None for item in usages]
             ),
             total_tokens=_sum_optional(
                 [item.total_tokens if item is not None else None for item in usages]
@@ -479,6 +511,9 @@ def translate_ocr_page(
     zdr: bool = True,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     max_regions_per_request: int = DEFAULT_MAX_REGIONS_PER_REQUEST,
+    reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+    reasoning_capability: ModelReasoningCapability | None = None,
+    request_context_limit_tokens: int | None = None,
     allow_unpriced_model: bool = False,
     price_policy: ModelPricePolicy | None = None,
     fallback_model: str | None = None,
@@ -504,7 +539,12 @@ def translate_ocr_page(
         glossary=glossary,
         page_title=page_title,
     )
-    chunk_requests = _chunk_requests(request, max_regions_per_request)
+    chunk_requests = _context_bound_chunks(
+        _chunk_requests(request, max_regions_per_request),
+        prompt_version=prompt_version,
+        max_output_tokens=max_output_tokens,
+        request_context_limit_tokens=request_context_limit_tokens,
+    )
     request_sha256 = _request_sha256(
         request,
         page=page,
@@ -516,6 +556,8 @@ def translate_ocr_page(
         max_regions_per_request=(
             max_regions_per_request if len(chunk_requests) > 1 else None
         ),
+        reasoning=reasoning,
+        request_context_limit_tokens=request_context_limit_tokens,
     )
     destination = Path(output_path)
     existing = _cached_artifact(destination, page, request_sha256)
@@ -532,6 +574,8 @@ def translate_ocr_page(
         max_output_tokens=max_output_tokens,
         max_regions_per_request=max_regions_per_request,
         price_policy=effective_price_policy,
+        reasoning=reasoning,
+        request_context_limit_tokens=request_context_limit_tokens,
     )
     chunks = [
         _cached_chunk_artifact(
@@ -559,6 +603,9 @@ def translate_ocr_page(
                     max_tokens=max_output_tokens,
                     allow_unpriced_model=allow_unpriced_model,
                     price_policy=price_policy,
+                    reasoning=reasoning,
+                    reasoning_capability=reasoning_capability,
+                    request_context_limit_tokens=request_context_limit_tokens,
                 )
             )
             fallback = (
@@ -570,6 +617,8 @@ def translate_ocr_page(
                         max_tokens=max_output_tokens,
                         allow_unpriced_model=allow_unpriced_model,
                         price_policy=fallback_price_policy,
+                        reasoning=reasoning,
+                        request_context_limit_tokens=request_context_limit_tokens,
                     )
                 )
                 if fallback_model is not None
@@ -626,12 +675,22 @@ def translate_ocr_packet(
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     max_api_concurrency: int = DEFAULT_MAX_API_CONCURRENCY,
     max_regions_per_request: int = DEFAULT_MAX_REGIONS_PER_REQUEST,
+    reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+    reasoning_capability: ModelReasoningCapability | None = None,
+    request_context_limit_tokens: int | None = None,
     allow_unpriced_model: bool = False,
     price_policy: ModelPricePolicy | None = None,
     fallback_model: str | None = None,
     fallback_price_policy: ModelPricePolicy | None = None,
+    cancellation: Cancellation | None = None,
 ) -> TranslationPacketManifest:
-    """Translate an ordered OCR packet with resumable region chunks."""
+    """Translate an ordered OCR packet with resumable region chunks.
+
+    `cancellation` is a cooperative stop signal: an already-submitted request
+    settles and persists its chunk artifact, and no further page or region chunk
+    is dispatched once the signal is observed. A stopped packet raises
+    `FullBookCancelled` so no caller mistakes it for a settled batch.
+    """
 
     if not ocr_paths:
         raise ValueError("at least one OCR page is required")
@@ -690,10 +749,15 @@ def translate_ocr_packet(
         for index, page in enumerate(pages)
     ]
     chunk_requests = [
-        _chunk_requests_with_glossary(
-            request,
-            glossary=glossary,
-            max_regions_per_request=max_regions_per_request,
+        _context_bound_chunks(
+            _chunk_requests_with_glossary(
+                request,
+                glossary=glossary,
+                max_regions_per_request=max_regions_per_request,
+            ),
+            prompt_version=prompt_version,
+            max_output_tokens=max_output_tokens,
+            request_context_limit_tokens=request_context_limit_tokens,
         )
         for request in requests
     ]
@@ -709,6 +773,8 @@ def translate_ocr_packet(
             max_regions_per_request=(
                 max_regions_per_request if len(page_chunks) > 1 else None
             ),
+            reasoning=reasoning,
+            request_context_limit_tokens=request_context_limit_tokens,
             glossary_applicability=glossary.overrides_for_page(page.page_index),
         )
         for page, request, page_chunks in zip(
@@ -726,6 +792,8 @@ def translate_ocr_packet(
             max_output_tokens=max_output_tokens,
             max_regions_per_request=max_regions_per_request,
             price_policy=effective_price_policy,
+            reasoning=reasoning,
+            request_context_limit_tokens=request_context_limit_tokens,
         )
         for page, page_chunks, request_sha256 in zip(
             pages, chunk_requests, request_hashes, strict=True
@@ -832,6 +900,8 @@ def translate_ocr_packet(
             def _open_translator(
                 requested_model: str,
                 requested_price_policy: ModelPricePolicy | None,
+                *,
+                capability: ModelReasoningCapability | None = None,
             ) -> OpenRouterTranslator:
                 return stack.enter_context(
                     OpenRouterTranslator(
@@ -841,11 +911,16 @@ def translate_ocr_packet(
                         max_tokens=max_output_tokens,
                         allow_unpriced_model=allow_unpriced_model,
                         price_policy=requested_price_policy,
+                        reasoning=reasoning,
+                        reasoning_capability=capability,
+                        request_context_limit_tokens=request_context_limit_tokens,
                     )
                 )
 
             worker_count = min(max_api_concurrency, len(pages_to_call))
-            estimator = _open_translator(model, price_policy)
+            estimator = _open_translator(
+                model, price_policy, capability=reasoning_capability
+            )
             fallback_estimator = (
                 _open_translator(fallback_model, fallback_price_policy)
                 if fallback_model is not None
@@ -881,14 +956,24 @@ def translate_ocr_packet(
             lock = threading.Lock()
             blocked = False
 
+            cancelled = False
+
+            def _stop_requested() -> bool:
+                return cancellation is not None and cancellation.is_cancelled()
+
             def _drain_pending(
                 worker: OpenRouterTranslator,
                 fallback_worker: OpenRouterTranslator | None,
             ) -> None:
-                nonlocal blocked
+                nonlocal blocked, cancelled
                 while True:
                     with lock:
                         if blocked:
+                            return
+                        # Never dequeue another page after the stop signal.
+                        if _stop_requested():
+                            cancelled = True
+                            blocked = True
                             return
                         index = next(pending, None)
                     if index is None:
@@ -896,6 +981,13 @@ def translate_ocr_packet(
                     try:
                         page_actual_cost = 0.0
                         for chunk_index in missing_chunks[index]:
+                            if _stop_requested():
+                                # Chunks already answered are persisted, so this
+                                # page resumes from its own cached evidence.
+                                with lock:
+                                    cancelled = True
+                                    blocked = True
+                                return
                             result = _translate_with_bisection(
                                 worker,
                                 fallback_worker,
@@ -993,6 +1085,11 @@ def translate_ocr_packet(
                 ]
             for worker_future in worker_futures:
                 worker_future.result()
+            if cancelled and not page_errors:
+                # A real page failure is evidence and still wins below.
+                raise FullBookCancelled(
+                    "packet translation stopped before submitting more requests"
+                )
 
     if page_errors:
         ordered_failures = [
@@ -1053,12 +1150,16 @@ def _request_sha256(
     max_output_tokens: int,
     price_policy: ModelPricePolicy,
     max_regions_per_request: int | None = None,
+    reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+    request_context_limit_tokens: int | None = None,
     glossary_applicability: Sequence[GlossaryApplicabilityOverride] = (),
 ) -> str:
     privacy_settings = _request_privacy_settings(
         zdr=zdr,
         max_output_tokens=max_output_tokens,
         price_policy=price_policy,
+        reasoning=reasoning,
+        request_context_limit_tokens=request_context_limit_tokens,
     )
     if max_regions_per_request is not None:
         privacy_settings["max_regions_per_request"] = max_regions_per_request
@@ -1089,8 +1190,19 @@ def _request_privacy_settings(
     zdr: bool,
     max_output_tokens: int,
     price_policy: ModelPricePolicy,
+    reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+    request_context_limit_tokens: int | None = None,
 ) -> dict[str, JsonValue]:
-    return {
+    """Describe every routing and request choice that can change a response.
+
+    A reasoning control equal to the historical dispatch default and an absent
+    context limit contribute nothing, so a run configured the way this codebase
+    has always dispatched keeps the request identities its artifacts record. Any
+    deliberate change enters the identity, along with the estimator version that
+    produced the planning bound.
+    """
+
+    settings: dict[str, JsonValue] = {
         "max_input_price_per_million_tokens": (
             price_policy.input_usd_per_million_tokens
         ),
@@ -1103,6 +1215,72 @@ def _request_privacy_settings(
         "tools": False,
         "zdr": zdr,
     }
+    if not reasoning.is_dispatch_default:
+        settings["reasoning"] = cast(dict[str, JsonValue], reasoning.identity())
+    if request_context_limit_tokens is not None:
+        settings["input_token_estimator_version"] = INPUT_TOKEN_ESTIMATOR_VERSION
+        settings["request_context_limit_tokens"] = request_context_limit_tokens
+    return settings
+
+
+def _context_bound_chunks(
+    chunks: Sequence[TranslationRequest],
+    *,
+    prompt_version: str,
+    max_output_tokens: int,
+    request_context_limit_tokens: int | None,
+) -> list[TranslationRequest]:
+    """Rechunk region groups until each planned request fits its context window.
+
+    Splitting never truncates content: a group that does not fit is divided into
+    smaller exact groups. One region that still does not fit is a configuration
+    block a reviewer can inspect, never a shortened prompt.
+    """
+
+    if request_context_limit_tokens is None:
+        return list(chunks)
+    planned: list[TranslationRequest] = []
+    for chunk in chunks:
+        planned.extend(
+            _fit_translation_chunk(
+                chunk,
+                prompt_version=prompt_version,
+                max_output_tokens=max_output_tokens,
+                request_context_limit_tokens=request_context_limit_tokens,
+            )
+        )
+    return planned
+
+
+def _fit_translation_chunk(
+    request: TranslationRequest,
+    *,
+    prompt_version: str,
+    max_output_tokens: int,
+    request_context_limit_tokens: int,
+) -> list[TranslationRequest]:
+    planned_tokens = translation_context_tokens(request, prompt_version=prompt_version)
+    if planned_tokens + max_output_tokens <= request_context_limit_tokens:
+        return [request]
+    if len(request.items) == 1:
+        raise TranslationContextError(
+            f"region {request.items[0].region_id} on page "
+            f"{request.context.page_index + 1} plans {planned_tokens} input tokens "
+            f"plus {max_output_tokens} output tokens, which exceeds the "
+            f"{request_context_limit_tokens}-token context limit "
+            f"({INPUT_TOKEN_ESTIMATOR_VERSION})"
+        )
+    split_at = len(request.items) // 2
+    return [
+        fitted
+        for items in (request.items[:split_at], request.items[split_at:])
+        for fitted in _fit_translation_chunk(
+            request.model_copy(update={"items": list(items)}),
+            prompt_version=prompt_version,
+            max_output_tokens=max_output_tokens,
+            request_context_limit_tokens=request_context_limit_tokens,
+        )
+    ]
 
 
 def _validate_max_regions_per_request(value: int) -> None:
@@ -1191,6 +1369,8 @@ def _chunk_request_hashes(
     max_output_tokens: int,
     max_regions_per_request: int,
     price_policy: ModelPricePolicy,
+    reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+    request_context_limit_tokens: int | None = None,
 ) -> list[str]:
     chunk_count = len(requests)
     hashes: list[str] = []
@@ -1199,6 +1379,8 @@ def _chunk_request_hashes(
             zdr=zdr,
             max_output_tokens=max_output_tokens,
             price_policy=price_policy,
+            reasoning=reasoning,
+            request_context_limit_tokens=request_context_limit_tokens,
         )
         privacy_settings.update(
             {
@@ -1396,6 +1578,9 @@ def _merge_translation_chunks(
         merged_usage = None
         if any(usage is not None for usage in usages):
             merged_usage = UsageMetadata(
+                requests=_sum_optional(
+                    [usage.requests if usage is not None else None for usage in usages]
+                ),
                 prompt_tokens=_sum_optional(
                     [
                         usage.prompt_tokens if usage is not None else None
@@ -1405,6 +1590,12 @@ def _merge_translation_chunks(
                 completion_tokens=_sum_optional(
                     [
                         usage.completion_tokens if usage is not None else None
+                        for usage in usages
+                    ]
+                ),
+                reasoning_tokens=_sum_optional(
+                    [
+                        usage.reasoning_tokens if usage is not None else None
                         for usage in usages
                     ]
                 ),

@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Origami PDF workbench</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">Skip to workspace</a>
+  <header class="masthead">
+    <div><p class="eyebrow">Local paper workbench</p><h1>Origami PDF</h1></div>
+    <div class="connection-line">
+      <span id="connection-status" class="status-mark" data-state="loading" role="status">Connecting</span>
+      <span id="credentials-status" class="utility-text">Credentials: checking</span>
+    </div>
+  </header>
+
+  <div id="global-error" class="notice notice-error" role="alert" hidden>
+    <strong>Workspace error</strong><span id="global-error-text"></span>
+    <button id="dismiss-error" class="text-button" type="button">Dismiss</button>
+  </div>
+
+  <main id="workspace" class="workspace">
+    <aside class="library" aria-labelledby="library-title">
+      <div class="section-heading">
+        <div><p class="eyebrow">Run library</p><h2 id="library-title">Local books</h2></div>
+        <button id="refresh-runs" class="icon-button" type="button" aria-label="Refresh run library and model metadata" title="Refresh run library and model metadata">↻</button>
+      </div>
+      <label id="drop-zone" class="drop-zone" for="pdf-input" tabindex="0">
+        <input id="pdf-input" type="file" accept="application/pdf,.pdf">
+        <strong>Drop a PDF</strong><span>or choose a local file</span>
+        <span id="upload-status" class="utility-text" role="status"></span>
+      </label>
+      <div id="library-loading" class="loading-row" role="status">Reading local runs…</div>
+      <div id="library-empty" class="empty-state" hidden><strong>No imported books</strong><span>Choose a PDF to create a content-addressed run.</span></div>
+      <ol id="run-list" class="run-list" aria-label="Imported books"></ol>
+    </aside>
+
+    <section class="desk" aria-labelledby="run-title">
+      <div id="no-run" class="desk-empty">
+        <div class="empty-sheet" aria-hidden="true"></div>
+        <h2>Select or import a book</h2>
+        <p>The source stays local and immutable. Configuration and progress come from persisted run artifacts.</p>
+      </div>
+      <div id="run-workspace" hidden>
+        <header class="run-header">
+          <div><p id="run-document-id" class="eyebrow mono"></p><h2 id="run-title">Book workspace</h2><p id="run-state-line" class="run-state-line">Reading persisted state…</p></div>
+          <div class="run-actions" aria-label="Run actions">
+            <button id="save-request" class="button button-secondary" type="button">Save settings</button>
+            <button id="start-run" class="button button-primary" type="button">Start translation</button>
+            <button id="stop-run" class="button button-secondary" type="button" hidden>Stop after current work</button>
+            <button id="resume-run" class="button button-primary" type="button" hidden>Resume</button>
+            <button id="retry-run" class="button button-secondary" type="button" hidden>Retry eligible failures</button>
+            <a id="terminology-link" class="button button-primary" href="#" hidden>Review terminology</a>
+            <a id="review-link" class="button button-secondary" href="#" hidden>Review findings</a>
+            <button id="build-draft" class="button button-secondary" type="button" hidden>Build review draft</button>
+            <a id="draft-download-link" class="button button-secondary" href="#" download hidden>Download review draft</a>
+            <a id="download-link" class="button button-primary" href="#" download hidden>Download accepted PDF</a>
+          </div>
+        </header>
+
+        <section class="fold-rail-wrap" aria-labelledby="progress-title">
+          <div class="rail-heading"><div><p class="eyebrow">Persisted execution</p><h3 id="progress-title">Stage rail</h3></div><p id="poll-status" class="utility-text" aria-live="polite">Waiting for state</p></div>
+          <ol id="stage-rail" class="fold-rail">
+            <li data-stage="prepare"><span class="fold-node">◇</span><b>Prepare</b><span class="stage-value">Waiting</span></li>
+            <li data-stage="render"><span class="fold-node">◇</span><b>Render</b><span class="stage-value">Waiting</span></li>
+            <li data-stage="ocr"><span class="fold-node">◇</span><b>Read Japanese</b><span class="stage-value">Waiting</span></li>
+            <li data-stage="translate"><span class="fold-node">◇</span><b>Translate</b><span class="stage-value">Waiting</span></li>
+            <li data-stage="revise"><span class="fold-node">◇</span><b>Review</b><span class="stage-value">Waiting</span></li>
+            <li data-stage="vision_correct"><span class="fold-node">◇</span><b>Correct</b><span class="stage-value">Not configured</span></li>
+            <li data-stage="proof"><span class="fold-node">◇</span><b>Build pages</b><span class="stage-value">Waiting</span></li>
+            <li data-stage="audit"><span class="fold-node">◇</span><b>Audit</b><span class="stage-value">Waiting</span></li>
+            <li data-stage="finish"><span class="fold-node">◇</span><b>Finish</b><span class="stage-value">Waiting</span></li>
+          </ol>
+          <dl id="run-metrics" class="run-metrics">
+            <div><dt>Current work</dt><dd id="metric-current">None</dd></div><div><dt>Elapsed</dt><dd id="metric-elapsed">—</dd></div>
+            <div><dt>Retries</dt><dd id="metric-retries">0</dd></div><div><dt>Cache hits</dt><dd id="metric-cache">0</dd></div>
+            <div><dt>Requests</dt><dd id="metric-requests">0</dd></div><div><dt>Tokens</dt><dd id="metric-tokens">Unknown</dd></div>
+            <div><dt>Recorded cost</dt><dd id="metric-cost">Unknown</dd></div>
+          </dl>
+        </section>
+
+        <section class="page-workbench" aria-labelledby="preview-title">
+          <header class="preview-heading">
+            <div><p id="page-position" class="eyebrow">No page selected</p><h3 id="preview-title" tabindex="-1">Source and proof</h3></div>
+            <div class="preview-nav"><button id="previous-page" class="icon-button" type="button" aria-label="Previous page">←</button><span id="selected-page-state" class="status-mark" data-state="pending">Pending</span><button id="next-page" class="icon-button" type="button" aria-label="Next page">→</button></div>
+          </header>
+          <div class="page-pair">
+            <figure class="page-pane"><figcaption><strong>Source</strong><span>Immutable PDF page</span></figcaption><div id="source-preview" class="page-viewer" aria-live="polite"><p class="viewer-empty">Select a page to load its source preview.</p></div></figure>
+            <figure class="page-pane"><figcaption><strong>Best available English</strong><span id="proof-label">No draft</span></figcaption><div id="proof-preview" class="page-viewer"><p class="viewer-empty">A labeled working proof appears when persisted.</p></div></figure>
+          </div>
+        </section>
+
+        <section class="contact-sheet-section" aria-labelledby="contact-title">
+          <div class="section-heading"><div><p class="eyebrow">Page contact sheet</p><h3 id="contact-title">Book pages</h3></div><p id="page-selection-note" class="utility-text"></p></div>
+          <div id="contact-loading" class="loading-row" role="status">Reading page ledger…</div>
+          <div id="contact-empty" class="empty-state" hidden><strong>No page previews yet</strong><span>Preflight will add bounded source previews here.</span></div>
+          <ol id="contact-sheet" class="contact-sheet" aria-label="Book pages"></ol>
+        </section>
+      </div>
+    </section>
+
+    <aside id="settings-panel" class="settings" aria-labelledby="settings-title">
+      <div class="section-heading settings-heading"><div><p class="eyebrow">Persisted request</p><h2 id="settings-title">Run settings</h2></div><span id="save-state" class="utility-text" role="status">No run selected</span></div>
+      <form id="request-form" autocomplete="off">
+        <fieldset id="settings-disabled" disabled>
+          <section class="settings-section" aria-labelledby="common-title">
+            <div class="section-heading compact"><h3 id="common-title">Common</h3><span id="request-version" class="utility-text mono"></span></div>
+            <label class="toggle-field"><span><strong>Zero data retention</strong><small>Restricts routing to available ZDR endpoints. The key stays in the server environment.</small></span><input type="checkbox" data-path="workflow.zdr"></label>
+            <div class="privacy-acknowledgements">
+              <label class="toggle-field compact-toggle"><span><strong>Allow acknowledged non-ZDR route</strong><small>Required only when ZDR is off. This records consent; it does not select a route.</small></span><input type="checkbox" data-path="privacy.non_zdr_route_acknowledged"></label>
+              <label class="toggle-field compact-toggle"><span><strong>Allow acknowledged crop upload</strong><small>Required for corrective vision. Only configured bounded crops may be sent.</small></span><input type="checkbox" data-path="privacy.bounded_crop_upload_acknowledged"></label>
+              <div class="field-grid halves">
+                <label class="field"><span>Acknowledged by</span><input type="text" data-path="privacy.acknowledged_by" autocomplete="off"></label>
+                <label class="field"><span>Acknowledged at (ISO 8601)</span><input type="text" data-path="privacy.acknowledged_at" placeholder="2026-08-17T12:00:00Z" spellcheck="false"></label>
+              </div>
+            </div>
+            <div class="field-group"><h4>Models</h4>
+              <label class="field"><span>Translation</span><input type="text" data-path="workflow.translation_model" list="model-options" spellcheck="false"></label><p class="model-note" data-model-note="translation" role="status"></p>
+              <label class="field"><span>Semantic review</span><input type="text" data-path="workflow.review_model" list="model-options" spellcheck="false"></label><p class="model-note" data-model-note="review" role="status"></p>
+              <label class="field"><span>Corrective fallback</span><input type="text" data-path="workflow.fallback_model" list="model-options" spellcheck="false"></label><p class="model-note" data-model-note="fallback" role="status"></p>
+            </div>
+            <div class="field-group"><h4>Request limits</h4>
+              <div class="field-grid thirds"><label class="field"><span>Stage</span><select id="limit-stage"><option value="translation">Translation</option><option value="review">Review</option><option value="fallback">Fallback</option></select></label><label class="field"><span>Context tokens</span><input id="context-limit" type="number" min="1" step="1"></label><label class="field"><span>Output tokens</span><input id="output-limit" type="number" min="1" step="1"></label></div>
+              <div id="reasoning-controls" class="reasoning-block"><label class="field"><span>Reasoning</span><select id="reasoning-mode"><option value="unavailable">Unavailable</option><option value="disabled">Disabled</option><option value="effort">Effort</option><option value="budget">Token budget</option></select></label><label id="reasoning-effort-field" class="field" hidden><span>Effort</span><select id="reasoning-effort"><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Maximum</option></select></label><label id="reasoning-budget-field" class="field" hidden><span>Thinking tokens</span><input id="reasoning-budget" type="number" min="1" step="1"></label><p id="reasoning-note" class="field-note">Model metadata determines which modes are available.</p></div>
+              <p id="estimator-note" class="field-note mono"></p>
+            </div>
+            <div class="field-group"><h4>Source and OCR</h4>
+              <label class="field"><span>Requested pages</span><input id="requested-pages" type="text" inputmode="numeric" placeholder="All pages, or 1-8, 12, 20-24"></label><p id="prerequisite-pages" class="field-note">Reference prerequisites are derived when settings are saved.</p>
+              <div class="field-grid thirds"><label class="field"><span>OCR profile</span><select data-path="workflow.ocr_backend"><option value="yomitoku">YomiToku</option></select></label><label class="field"><span>Device</span><input type="text" data-path="workflow.ocr_device" spellcheck="false"></label><label class="field"><span>Raster DPI</span><input type="number" data-path="workflow.dpi" min="72" max="600" step="1"></label></div>
+              <label class="toggle-field compact-toggle"><span><strong>Lite OCR profile</strong></span><input type="checkbox" data-path="workflow.ocr_lite"></label>
+              <label class="toggle-field compact-toggle"><span><strong>Bounded crop vision correction</strong><small>Sends only eligible, bounded crops when a supported route is configured.</small></span><input id="vision-toggle" type="checkbox"></label>
+            </div>
+            <div class="field-group"><h4>Concurrency</h4><div class="field-grid halves"><label class="field"><span>API calls</span><input type="number" data-path="workflow.max_api_concurrency" min="1" step="1"></label><label class="field"><span>Local page workers</span><input type="number" data-path="workflow.max_page_workers" min="1" step="1"></label></div></div>
+          </section>
+
+          <details class="advanced"><summary>Advanced settings</summary><div class="advanced-body">
+            <section class="field-group"><h4>Prompts and references</h4>
+              <label class="field"><span>Translation prompt version</span><input type="text" data-path="workflow.translation_prompt_version" spellcheck="false"></label><label class="field"><span>Review prompt version</span><input type="text" data-path="workflow.review_prompt_version" spellcheck="false"></label><label class="field"><span>Reference pages</span><input id="reference-pages" type="text" inputmode="numeric" placeholder="1, 9, 10"></label>
+              <div class="field-grid halves"><label class="field"><span>Translation regions / request</span><input type="number" data-path="workflow.max_regions_per_request" min="1" step="1"></label><label class="field"><span>Review regions / request</span><input type="number" data-path="workflow.max_regions_per_review_request" min="1" step="1"></label></div><label class="field"><span>Attempts per stage</span><input type="number" data-path="workflow.max_attempts" min="1" step="1"></label>
+            </section>
+            <section class="field-group"><h4>Custom price policies</h4><p class="field-note">Leave a policy empty to use project-pinned pricing. Values are USD per million tokens.</p><div id="price-policies"></div></section>
+            <section id="vision-settings" class="field-group" hidden><h4>Corrective vision route</h4><p class="field-note">Every route, output, timeout, pricing, and crop-accounting field below is persisted. Availability comes from model metadata.</p><div id="vision-fields" class="generated-fields"></div></section>
+            <section class="field-group"><h4>Cleanup and proof render</h4><div id="proof-fields" class="generated-fields"></div></section>
+            <section class="field-group"><h4>Final audit</h4><p class="field-note">Server validation enforces fixed acceptance floors. Lower values cannot weaken the audit.</p><div id="finalizer-fields" class="generated-fields"></div></section>
+            <section class="field-group"><h4>Review queue</h4><label class="toggle-field compact-toggle"><span><strong>Include informational findings</strong><small>Controls review-queue inclusion only. It does not change audit acceptance.</small></span><input type="checkbox" data-path="include_informational_queue_items"></label></section>
+            <section class="field-group"><h4>Complete request</h4><p class="field-note">All supported request fields, including fields added by newer servers, remain visible and editable here. Secrets must never be entered.</p><label class="field"><span>Strict request JSON</span><textarea id="request-json" class="json-editor mono" rows="16" spellcheck="false"></textarea></label><button id="apply-json" class="button button-secondary" type="button">Apply JSON to form</button></section>
+          </div></details>
+        </fieldset>
+      </form>
+    </aside>
+  </main>
+  <div id="action-status" class="action-status" role="status" aria-live="polite" hidden></div>
+  <datalist id="model-options"></datalist>
+</body>
+</html>

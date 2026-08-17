@@ -20,7 +20,9 @@ from ._mask_filter import max_filter_l_mask
 from .cleanup import _cleanup_mask
 from .models import (
     CleanupRegion,
+    Disposition,
     NormalizedBox,
+    NormalizedPolygon,
     RegionDisposition,
     RenderingModel,
     ResolvedTextPlacement,
@@ -87,6 +89,7 @@ def audit_pdf(
     raster_height_px: int | None = None,
     box_tolerance_pt: float = 0.01,
     minimum_font_size_pt: float = 6.0,
+    minimum_text_contrast_ratio: float = 4.5,
 ) -> AuditReport:
     dispositions = tuple(changed_regions)
     placements = tuple(resolved_placements)
@@ -101,6 +104,16 @@ def audit_pdf(
         else tuple(coerce_source_polygon(region) for region in protected_regions)
     )
     boxes = None if replacement_boxes is None else tuple(replacement_boxes)
+    false_positive_region_ids = {
+        item.region_id
+        for item in dispositions
+        if item.disposition is Disposition.FALSE_POSITIVE
+    }
+    reviewed_false_positives = tuple(
+        region
+        for region in protected or ()
+        if region.region_id in false_positive_region_ids
+    )
     checks = (
         audit_readability(output_pdf),
         audit_page_boxes(source_pdf, output_pdf, tolerance_pt=box_tolerance_pt),
@@ -112,16 +125,18 @@ def audit_pdf(
             expected_page_index=raster_page_index,
             expected_width_px=raster_width_px,
             expected_height_px=raster_height_px,
+            reviewed_false_positive_regions=reviewed_false_positives,
         ),
         audit_region_dispositions(dispositions, expected_regions),
         audit_minimum_font_size(placements, minimum_font_size_pt),
-        audit_text_contrast(placements),
+        audit_text_contrast(placements, minimum_text_contrast_ratio),
         audit_protected_overlap(placements, protected),
         audit_visual_integrity(
             source_image,
             output_pdf,
             cleanup_regions,
             boxes,
+            source_reference_pdf=source_pdf,
         ),
     )
     return AuditReport(status=_overall_status(checks), checks=checks)
@@ -274,6 +289,7 @@ def audit_raster_japanese_residue(
     expected_page_index: int | None = None,
     expected_width_px: int | None = None,
     expected_height_px: int | None = None,
+    reviewed_false_positive_regions: Sequence[SourcePolygon] = (),
 ) -> AuditCheck:
     if normalized_ocr_json is None:
         return AuditCheck(
@@ -291,10 +307,21 @@ def audit_raster_japanese_residue(
             blocking=True,
             message=f"cannot inspect normalized post-clean OCR: {error}",
         )
+    japanese_regions = [
+        region for region in page.regions if _JAPANESE_PATTERN.search(region.text)
+    ]
+    unreviewed_regions = [
+        region
+        for region in japanese_regions
+        if not _overlaps_reviewed_false_positive(
+            region.polygon,
+            reviewed_false_positive_regions,
+        )
+    ]
     matches = sorted(
         {
             character
-            for region in page.regions
+            for region in unreviewed_regions
             for character in _JAPANESE_PATTERN.findall(region.text)
         }
     )
@@ -325,11 +352,18 @@ def audit_raster_japanese_residue(
             blocking=True,
             message=f"raster OCR found Japanese residue: {preview!r}",
         )
+    ignored_count = len(japanese_regions) - len(unreviewed_regions)
+    message = "raster OCR found no Japanese Unicode ranges"
+    if ignored_count:
+        message += (
+            f"; ignored {ignored_count} detection(s) confined to reviewed "
+            "false-positive source regions"
+        )
     return AuditCheck(
         name="raster_japanese_residue",
         status=AuditStatus.PASS,
         blocking=True,
-        message="raster OCR found no Japanese Unicode ranges",
+        message=message,
     )
 
 
@@ -394,6 +428,7 @@ def audit_text_contrast(
 ) -> AuditCheck:
     if minimum_ratio <= 1:
         raise ValueError("minimum text contrast ratio must be above 1")
+    minimum_ratio = max(4.5, minimum_ratio)
     failing = sorted(
         (
             placement.region_id,
@@ -519,6 +554,8 @@ def audit_visual_integrity(
     output_pdf: str | Path | None = None,
     cleanup_regions: Iterable[CleanupRegion | SourcePolygon | object] | None = None,
     replacement_boxes: Sequence[NormalizedBox] | None = None,
+    *,
+    source_reference_pdf: str | Path | None = None,
 ) -> AuditCheck:
     if (
         source_image is None
@@ -541,14 +578,19 @@ def audit_visual_integrity(
         with Image.open(source_image) as source_opened:
             source_opened.load()
             canonical_size = source_opened.size
-        source = _rasterize_image_reference(
-            Path(source_image),
-            Path(output_pdf),
-            canonical_size,
+        source = (
+            _rasterize_image_reference(
+                Path(source_image),
+                Path(output_pdf),
+                canonical_size,
+            )
+            if source_reference_pdf is None
+            else _rasterize_single_page_pdf_unchecked(
+                Path(source_reference_pdf),
+                canonical_size,
+            )
         )
-        _assert_canonical_raster_size(
-            "source-image reference", source.size, canonical_size
-        )
+        _assert_canonical_raster_size("source reference", source.size, canonical_size)
         output = _rasterize_single_page_pdf_unchecked(Path(output_pdf), canonical_size)
         _assert_canonical_raster_size("final PDF", output.size, canonical_size)
         if source.size != output.size:
@@ -644,6 +686,32 @@ def _box_box_overlap_area(first: NormalizedBox, second: NormalizedBox) -> float:
     if width <= 0 or height <= 0:
         return 0.0
     return width * height
+
+
+
+def _overlaps_reviewed_false_positive(
+    polygon: object,
+    reviewed_regions: Sequence[SourcePolygon],
+) -> bool:
+    bounds = NormalizedPolygon.from_value(polygon).bounds
+    candidate = NormalizedBox(
+        left=bounds[0],
+        top=bounds[1],
+        right=bounds[2],
+        bottom=bounds[3],
+    )
+    candidate_area = (candidate.right - candidate.left) * (
+        candidate.bottom - candidate.top
+    )
+    return any(
+        _box_polygon_overlap_area(
+            candidate,
+            tuple((point.x, point.y) for point in reviewed.polygon.points),
+        )
+        / candidate_area
+        >= 0.8
+        for reviewed in reviewed_regions
+    )
 
 
 def _box_polygon_overlap_area(

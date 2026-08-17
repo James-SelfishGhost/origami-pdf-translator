@@ -39,6 +39,8 @@ from .full_book import (
     MAX_STAGE_ATTEMPTS,
     MAX_STAGE_WORKERS,
     BookStage,
+    Cancellation,
+    FullBookCancelled,
     FullBookRunSpec,
     StageConfiguration,
     StageOutcome,
@@ -57,6 +59,7 @@ from .ocr import OCRBackend, OCRPage, read_ocr_page, write_ocr_page
 from .pdf import render_pdf_pages
 from .progress import normalize_relative_path
 from .rendering.audit import AuditStatus
+from .rendering.cleanup import CleanupConfig
 from .rendering.packet import PacketPageInput
 from .rendering.proof_aggregate import effective_pages, residue_waiver_check
 from .rendering.typeset import TypesetConfig
@@ -74,15 +77,20 @@ from .translation.openrouter import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_OPENROUTER_MODEL,
     DEFAULT_PROMPT_VERSION,
+    DEFAULT_REASONING_CONFIG,
     DEFAULT_REVIEW_PROMPT_VERSION,
+    INPUT_TOKEN_ESTIMATOR_VERSION,
+    MAX_MODEL_CONTEXT_TOKENS,
     MAX_OUTPUT_TOKENS,
     MAX_REQUEST_ITEMS,
     ModelPricePolicy,
+    ReasoningConfig,
     TranslationHTTPError,
     TranslationLengthError,
     TranslationSchemaError,
     TranslationTransportError,
     resolve_model_price_policy,
+    schema_response_reserve_tokens,
 )
 from .translation.review import DEFAULT_MAX_REGIONS_PER_REVIEW_REQUEST
 from .translation.workflow import (
@@ -96,6 +104,10 @@ from .translation.workflow import (
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .rendering.book import BookDecisionFile, BookPageProof
+
+    # `run_request` binds this module's configuration into the authoritative run
+    # request, so its models are imported for typing only and resolved lazily.
+    from .run_request import FinalizerConfig, ProofRunConfig
     from .translation.review import TranslationReviewPacketManifest
 
 SOURCE_PAGE_DIRNAME = "pages"
@@ -279,6 +291,13 @@ class BookWorkflowConfig(StrictModel):
     max_regions_per_request: Annotated[int, Field(ge=1, le=MAX_REQUEST_ITEMS)] = (
         DEFAULT_MAX_REGIONS_PER_REQUEST
     )
+    translation_max_output_tokens: (
+        Annotated[int, Field(ge=1, le=MAX_OUTPUT_TOKENS)] | None
+    ) = None
+    translation_request_context_limit_tokens: (
+        Annotated[int, Field(ge=1, le=MAX_MODEL_CONTEXT_TOKENS)] | None
+    ) = None
+    translation_reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG
 
     review_model: NonEmptyString = DEFAULT_OPENROUTER_MODEL
     review_prompt_version: NonEmptyString = DEFAULT_REVIEW_PROMPT_VERSION
@@ -286,6 +305,13 @@ class BookWorkflowConfig(StrictModel):
     max_regions_per_review_request: Annotated[
         int, Field(ge=1, le=MAX_REQUEST_ITEMS)
     ] = DEFAULT_MAX_REGIONS_PER_REVIEW_REQUEST
+    review_max_output_tokens: (
+        Annotated[int, Field(ge=1, le=MAX_OUTPUT_TOKENS)] | None
+    ) = None
+    review_request_context_limit_tokens: (
+        Annotated[int, Field(ge=1, le=MAX_MODEL_CONTEXT_TOKENS)] | None
+    ) = None
+    review_reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG
     vision_corrective: VisionCorrectiveConfig | None = None
 
     zdr: bool = True
@@ -312,6 +338,56 @@ class BookWorkflowConfig(StrictModel):
         if self.fallback_model is None and self.fallback_price_policy is not None:
             raise ValueError("fallback_price_policy requires fallback_model")
         return self
+
+    @model_validator(mode="after")
+    def request_settings_leave_room_for_a_response(self) -> BookWorkflowConfig:
+        """Reject only impossible request settings, before any network call."""
+
+        for stage, output_tokens, context_limit, reasoning in (
+            (
+                "translation",
+                self.effective_translation_max_output_tokens,
+                self.translation_request_context_limit_tokens,
+                self.translation_reasoning,
+            ),
+            (
+                "review",
+                self.effective_review_max_output_tokens,
+                self.review_request_context_limit_tokens,
+                self.review_reasoning,
+            ),
+        ):
+            if context_limit is not None and output_tokens >= context_limit:
+                raise ValueError(
+                    f"{stage} reserves {output_tokens} output tokens, which leaves no "
+                    f"input context inside its {context_limit}-token limit"
+                )
+            if reasoning.mode == "budget":
+                assert reasoning.max_tokens is not None
+                reserve = schema_response_reserve_tokens(1)
+                if reasoning.max_tokens + reserve > output_tokens:
+                    raise ValueError(
+                        f"a {reasoning.max_tokens}-token {stage} reasoning budget "
+                        f"leaves no {reserve}-token schema-response reserve inside "
+                        f"{output_tokens} output tokens"
+                    )
+        return self
+
+    @property
+    def effective_translation_max_output_tokens(self) -> int:
+        """Return the output ceiling translation requests actually dispatch."""
+
+        if self.translation_max_output_tokens is None:
+            return self.max_output_tokens
+        return self.translation_max_output_tokens
+
+    @property
+    def effective_review_max_output_tokens(self) -> int:
+        """Return the output ceiling semantic-review requests actually dispatch."""
+
+        if self.review_max_output_tokens is None:
+            return self.max_output_tokens
+        return self.review_max_output_tokens
 
     @property
     def ocr_artifact_name(self) -> str:
@@ -428,11 +504,54 @@ def _ocr_config_payload(
     }
 
 
+def _glossary_payload(glossary: GlossaryArtifact | None) -> dict[str, object]:
+    """Describe the accepted glossary a network stage would bind.
+
+    A run whose reviewed terminology has not settled yet still needs a complete,
+    resumable spec so its local stages can execute. Such a run reports an
+    explicitly unbound glossary rather than inventing one, and the resulting
+    stage identity deliberately differs from every bound identity.
+    """
+
+    if glossary is None:
+        return {"document_id": None, "identity": None, "version": None}
+    return {
+        "document_id": glossary.document_id,
+        "identity": glossary_identity(glossary),
+        "version": glossary.glossary_version,
+    }
+
+
+def _request_settings_payload(
+    *,
+    reasoning: ReasoningConfig,
+    max_output_tokens: int,
+    request_context_limit_tokens: int | None,
+) -> dict[str, object]:
+    """Describe one stage's request settings, omitting the historical defaults.
+
+    A stage configured the way this codebase has always dispatched contributes
+    nothing here, so an existing run's stage identities stay exactly as its
+    persisted ledger recorded them. Any deliberate reasoning, per-stage output,
+    or context-planning choice enters the identity together with the estimator
+    version that produced the planning bound.
+    """
+
+    settings: dict[str, object] = {}
+    if not reasoning.is_dispatch_default:
+        settings["reasoning"] = reasoning.identity()
+    if request_context_limit_tokens is not None:
+        settings["input_token_estimator_version"] = INPUT_TOKEN_ESTIMATOR_VERSION
+        settings["request_context_limit_tokens"] = request_context_limit_tokens
+        settings["planned_max_output_tokens"] = max_output_tokens
+    return settings
+
+
 def _translate_config_payload(
     config: BookWorkflowConfig,
     *,
     document_id: str,
-    glossary: GlossaryArtifact,
+    glossary: GlossaryArtifact | None,
     price_policy: ModelPricePolicy,
     fallback_price_policy: ModelPricePolicy | None,
 ) -> dict[str, object]:
@@ -443,11 +562,7 @@ def _translate_config_payload(
             "reference_pages": list(config.reference_pages),
             "scope": "whole-run-source-order",
         },
-        "glossary": {
-            "document_id": glossary.document_id,
-            "identity": glossary_identity(glossary),
-            "version": glossary.glossary_version,
-        },
+        "glossary": _glossary_payload(glossary),
         "fallback": (
             {
                 "model": config.fallback_model,
@@ -459,7 +574,14 @@ def _translate_config_payload(
         ),
         "images": False,
         "max_regions_per_request": config.max_regions_per_request,
-        "max_output_tokens": config.max_output_tokens,
+        "max_output_tokens": config.effective_translation_max_output_tokens,
+        **_request_settings_payload(
+            reasoning=config.translation_reasoning,
+            max_output_tokens=config.effective_translation_max_output_tokens,
+            request_context_limit_tokens=(
+                config.translation_request_context_limit_tokens
+            ),
+        ),
         "translation_execution_policy": TRANSLATION_EXECUTION_POLICY_VERSION,
         "model": config.translation_model,
         "price_policy": _price_payload(price_policy),
@@ -474,7 +596,7 @@ def _revise_config_payload(
     config: BookWorkflowConfig,
     *,
     document_id: str,
-    glossary: GlossaryArtifact,
+    glossary: GlossaryArtifact | None,
     price_policy: ModelPricePolicy,
 ) -> dict[str, object]:
     return {
@@ -483,14 +605,15 @@ def _revise_config_payload(
             "context": "halo-ocr-pages",
             "scope": "whole-run-source-order",
         },
-        "glossary": {
-            "document_id": glossary.document_id,
-            "identity": glossary_identity(glossary),
-            "version": glossary.glossary_version,
-        },
+        "glossary": _glossary_payload(glossary),
         "images": False,
         "max_regions_per_review_request": config.max_regions_per_review_request,
-        "max_output_tokens": config.max_output_tokens,
+        "max_output_tokens": config.effective_review_max_output_tokens,
+        **_request_settings_payload(
+            reasoning=config.review_reasoning,
+            max_output_tokens=config.effective_review_max_output_tokens,
+            request_context_limit_tokens=config.review_request_context_limit_tokens,
+        ),
         "model": config.review_model,
         "price_policy": _price_payload(price_policy),
         "prompt_version": config.review_prompt_version,
@@ -505,7 +628,7 @@ def _vision_corrective_config_payload(
     config: BookWorkflowConfig,
     *,
     document_id: str,
-    glossary: GlossaryArtifact,
+    glossary: GlossaryArtifact | None,
     review_price_policy: ModelPricePolicy,
 ) -> dict[str, object]:
     corrective = config.vision_corrective
@@ -518,12 +641,23 @@ def _vision_corrective_config_payload(
             "whole_pages": False,
         },
         "semantic_review": {
-            "glossary_identity": glossary_identity(glossary),
-            "glossary_version": glossary.glossary_version,
+            "glossary_identity": (
+                None if glossary is None else glossary_identity(glossary)
+            ),
+            "glossary_version": (
+                None if glossary is None else glossary.glossary_version
+            ),
             "max_regions_per_review_request": (config.max_regions_per_review_request),
             "corrective_review_policy": VISION_CORRECTIVE_STAGE_POLICY_VERSION,
             "revision_application_policy": REVISION_APPLICATION_POLICY_VERSION,
-            "max_output_tokens": config.max_output_tokens,
+            "max_output_tokens": config.effective_review_max_output_tokens,
+            **_request_settings_payload(
+                reasoning=config.review_reasoning,
+                max_output_tokens=config.effective_review_max_output_tokens,
+                request_context_limit_tokens=(
+                    config.review_request_context_limit_tokens
+                ),
+            ),
             "model": config.review_model,
             "price_policy": _price_payload(review_price_policy),
             "prompt_version": config.review_prompt_version,
@@ -543,12 +677,27 @@ def _proof_config_payload(
     *,
     document_id: str,
     proof_config_sha256: str,
+    finalizer: FinalizerConfig | None = None,
 ) -> dict[str, object]:
-    return {
+    """Describe one page proof's complete configuration identity.
+
+    The finalizer's audit tolerances shape the audit a page proof records, so a
+    non-default finalizer invalidates exactly the proofs audited under the old
+    tolerances. A default finalizer contributes nothing, which keeps an existing
+    run's persisted proof identities unchanged.
+    """
+
+    payload: dict[str, object] = {
         "post_clean_ocr": _ocr_config_payload(config, document_id=document_id),
         "proof_config_sha256": proof_config_sha256,
         "source_sha256": document_id,
     }
+    if finalizer is not None:
+        from .run_request import FinalizerConfig as _FinalizerConfig
+
+        if finalizer != _FinalizerConfig():
+            payload["finalizer_config_sha256"] = finalizer.config_sha256()
+    return payload
 
 
 _STAGE_ADAPTERS: Mapping[BookStage, str] = {
@@ -566,9 +715,11 @@ def build_full_book_spec(
     *,
     document_id: str,
     page_count: int,
-    glossary: GlossaryArtifact,
+    glossary: GlossaryArtifact | None,
     stages: Sequence[BookStage] | None = None,
     execute_pages: Sequence[int] | None = None,
+    proof: ProofRunConfig | None = None,
+    finalizer: FinalizerConfig | None = None,
     proof_config_sha256: str | None = None,
 ) -> FullBookRunSpec:
     """Bind one configuration to one document as an exact, resumable run spec.
@@ -578,11 +729,23 @@ def build_full_book_spec(
     glossary identities, the renderer and OCR adapter metadata, the model,
     prompt version, ZDR flag, resolved pricing and provider routing, the batch
     composition policy, and the reviewed proof decision digest.
+
+    `glossary` is `None` only while a run's reviewed terminology has not settled.
+    The spec still describes every configured stage so the local stages remain
+    resumable, and every glossary-bound stage identity records that it is
+    unbound instead of borrowing another document's terminology.
+
+    A `proof` configuration is bound by its own complete digest, and a
+    `finalizer` configuration is bound because its audit tolerances shape the
+    per-page audit a proof records. Both default to the library defaults, whose
+    identities are exactly what an existing run's persisted proofs already
+    record. `proof_config_sha256` remains available for a caller that has already
+    derived that digest, but it cannot be combined with `proof`.
     """
 
     if page_count < 1 or page_count > MAX_BOOK_PAGES:
         raise ValueError(f"page_count outside the supported range: {page_count}")
-    if glossary.document_id != document_id:
+    if glossary is not None and glossary.document_id != document_id:
         raise ValueError(
             f"the accepted glossary belongs to another document: {glossary.document_id}"
         )
@@ -648,15 +811,24 @@ def build_full_book_spec(
             review_price_policy=review_price,
         )
     if BookStage.PROOF in selected_stages:
+        if proof is not None and proof_config_sha256 is not None:
+            raise ValueError(
+                "supply either a ProofRunConfig or an already-derived "
+                "proof_config_sha256, not both"
+            )
         resolved_proof = proof_config_sha256
         if resolved_proof is None:
-            from .rendering.book import book_proof_config_sha256
+            if proof is not None:
+                resolved_proof = proof.proof_config_sha256()
+            else:
+                from .rendering.book import book_proof_config_sha256
 
-            resolved_proof = book_proof_config_sha256(None)
+                resolved_proof = book_proof_config_sha256(None)
         payloads[BookStage.PROOF] = _proof_config_payload(
             config,
             document_id=document_id,
             proof_config_sha256=resolved_proof,
+            finalizer=finalizer,
         )
 
     stage_configs = tuple(
@@ -814,12 +986,15 @@ class TranslatePacket(Protocol):
         prompt_version: str,
         zdr: bool,
         max_output_tokens: int,
+        reasoning: ReasoningConfig,
+        request_context_limit_tokens: int | None,
         max_api_concurrency: int,
         max_regions_per_request: int,
         allow_unpriced_model: bool,
         price_policy: ModelPricePolicy | None,
         fallback_model: str | None,
         fallback_price_policy: ModelPricePolicy | None,
+        cancellation: Cancellation | None,
     ) -> TranslationPacketManifest: ...
 
 
@@ -838,10 +1013,13 @@ class ReviewPacket(Protocol):
         prompt_version: str,
         zdr: bool,
         max_output_tokens: int,
+        reasoning: ReasoningConfig,
+        request_context_limit_tokens: int | None,
         max_api_concurrency: int,
         max_regions_per_review_request: int,
         allow_unpriced_model: bool,
         price_policy: ModelPricePolicy | None,
+        cancellation: Cancellation | None,
     ) -> TranslationReviewPacketManifest: ...
 
 
@@ -860,11 +1038,14 @@ class ReviewWithVision(Protocol):
         prompt_version: str,
         zdr: bool,
         max_output_tokens: int,
+        reasoning: ReasoningConfig,
+        request_context_limit_tokens: int | None,
         max_api_concurrency: int,
         max_regions_per_review_request: int,
         allow_unpriced_model: bool,
         price_policy: ModelPricePolicy | None,
         vision_evidence_paths: Mapping[int, Path],
+        cancellation: Cancellation | None,
     ) -> TranslationReviewPacketManifest: ...
 
 
@@ -894,6 +1075,8 @@ class RenderBookPageProof(Protocol):
         *,
         decision: BookDecisionFile | None,
         typeset_config: TypesetConfig | None,
+        cleanup_config: CleanupConfig | None,
+        audit_tolerances: Mapping[str, float] | None,
         ocr_backend: OCRBackend | None,
         input_root: str | Path | None,
     ) -> BookPageProof: ...
@@ -1012,9 +1195,11 @@ class BookStageWorker:
         spec: FullBookRunSpec,
         run_root: str | Path,
         source_pdf: str | Path,
-        glossary: GlossaryArtifact,
+        glossary: GlossaryArtifact | None,
         decision: BookDecisionFile | None = None,
         typeset_config: TypesetConfig | None = None,
+        cleanup_config: CleanupConfig | None = None,
+        audit_tolerances: Mapping[str, float] | None = None,
         render_pages: RenderPages | None = None,
         ocr_backend_factory: Callable[[], OCRBackend] | None = None,
         translate_packet: TranslatePacket | None = None,
@@ -1022,8 +1207,9 @@ class BookStageWorker:
         review_with_vision: ReviewWithVision | None = None,
         correct_vision: CorrectVision | None = None,
         render_proof: RenderBookPageProof | None = None,
+        cancellation: Cancellation | None = None,
     ) -> None:
-        if glossary.document_id != spec.document_id:
+        if glossary is not None and glossary.document_id != spec.document_id:
             raise BookWorkflowError(
                 "the accepted glossary belongs to another document: "
                 f"{glossary.document_id}"
@@ -1041,6 +1227,8 @@ class BookStageWorker:
         self._glossary = glossary
         self._decision = decision
         self._typeset_config = typeset_config
+        self._cleanup_config = cleanup_config
+        self._audit_tolerances = audit_tolerances
         self._render_pages: RenderPages = render_pages or render_pdf_pages
         self._ocr_backend_factory = ocr_backend_factory or (
             lambda: _default_ocr_backend(config)
@@ -1056,6 +1244,7 @@ class BookStageWorker:
             correct_vision or run_vision_corrective_stage
         )
         self._render_proof = render_proof
+        self._cancellation = cancellation
 
         self._backend: OCRBackend | None = None
         self._backend_lock = threading.Lock()
@@ -1091,6 +1280,9 @@ class BookStageWorker:
             )
         try:
             return handler(task)
+        except FullBookCancelled:
+            # A cooperative stop is never one page's failure evidence.
+            raise
         except Exception as error:  # noqa: BLE001 - one page's failure is evidence
             return StageOutcome(
                 status=StageOutcomeStatus.FAILED,
@@ -1111,6 +1303,33 @@ class BookStageWorker:
 
     def _paths(self, page_index: int) -> BookPagePaths:
         return self._config.page_paths(self._root, page_index)
+
+    def _raise_if_cancelled(self, what: str) -> None:
+        """Stop before this layer submits provider work it was asked not to.
+
+        Every already-submitted call inside a running batch still settles and
+        persists its own artifacts; this guard only refuses to start more.
+        """
+
+        if self._cancellation is not None and self._cancellation.is_cancelled():
+            raise FullBookCancelled(f"stopped before dispatching {what}")
+
+    @property
+    def _bound_glossary(self) -> GlossaryArtifact:
+        """Return the accepted glossary every network stage must bind.
+
+        A run whose reviewed terminology has not settled never dispatches these
+        stages, so reaching this guard means a caller tried to translate or
+        review without the prerequisite rather than that any glossary is
+        optional here.
+        """
+
+        if self._glossary is None:
+            raise BookWorkflowError(
+                "this stage requires the run's accepted glossary; the reviewed "
+                "terminology pages have not settled"
+            )
+        return self._glossary
 
     def ocr_backend(self) -> OCRBackend:
         """Return this run's single OCR backend, constructing it on first use."""
@@ -1275,6 +1494,9 @@ class BookStageWorker:
     def _translate(self, task: StageTask) -> StageOutcome:
         with self._translation_lock:
             if self._translation is None:
+                # The stop signal is observed inside the batch lock, so a page
+                # waiting for the shared batch never starts a new one either.
+                self._raise_if_cancelled("the whole-book translation batch")
                 self._translation = self._run_translation_batch()
         return self._translation.outcome_for(task.page_index, BookStage.TRANSLATE)
 
@@ -1326,18 +1548,30 @@ class BookStageWorker:
             manifest = self._translate_packet(
                 ocr_paths,
                 output_dir=output_dir,
-                glossary=self._glossary,
+                glossary=self._bound_glossary,
                 model=self._config.translation_model,
                 prompt_version=self._config.translation_prompt_version,
                 zdr=self._config.zdr,
-                max_output_tokens=self._config.max_output_tokens,
+                max_output_tokens=(
+                    self._config.effective_translation_max_output_tokens
+                ),
+                reasoning=self._config.translation_reasoning,
+                request_context_limit_tokens=(
+                    self._config.translation_request_context_limit_tokens
+                ),
                 max_api_concurrency=self._config.max_api_concurrency,
                 max_regions_per_request=self._config.max_regions_per_request,
                 allow_unpriced_model=self._config.allow_unpriced_model,
                 price_policy=self._config.translation_price_policy,
                 fallback_model=self._config.fallback_model,
                 fallback_price_policy=self._config.fallback_price_policy,
+                cancellation=self._cancellation,
             )
+        except FullBookCancelled:
+            # The inner dispatcher stopped between requests. Every settled page
+            # artifact and chunk cache entry it already wrote stays on disk, so
+            # this batch is retried from that persisted evidence on resume.
+            raise
         except Exception as error:  # noqa: BLE001 - persist evidence, then report
             recovered = self._recover_translations(targets)
             self._write_batch_manifest(
@@ -1467,6 +1701,7 @@ class BookStageWorker:
     def _revise(self, task: StageTask) -> StageOutcome:
         with self._review_lock:
             if self._review is None:
+                self._raise_if_cancelled("the whole-book semantic review batch")
                 self._review = self._run_review_batch()
         return self._review.outcome_for(task.page_index, BookStage.REVISE)
 
@@ -1512,19 +1747,27 @@ class BookStageWorker:
                 [self._paths(page).ocr_json for page in targets],
                 [self._paths(page).translation_json for page in targets],
                 output_dir=output_dir,
-                glossary=self._glossary,
+                glossary=self._bound_glossary,
                 model=self._config.review_model,
                 context_ocr_paths=self._review_context(targets),
                 prompt_version=self._config.review_prompt_version,
                 zdr=self._config.zdr,
-                max_output_tokens=self._config.max_output_tokens,
+                max_output_tokens=self._config.effective_review_max_output_tokens,
+                reasoning=self._config.review_reasoning,
+                request_context_limit_tokens=(
+                    self._config.review_request_context_limit_tokens
+                ),
                 max_api_concurrency=self._config.max_api_concurrency,
                 max_regions_per_review_request=(
                     self._config.max_regions_per_review_request
                 ),
                 allow_unpriced_model=self._config.allow_unpriced_model,
                 price_policy=self._config.review_price_policy,
+                cancellation=self._cancellation,
             )
+        except FullBookCancelled:
+            # Reviewed pages and cached chunks already persisted stay reusable.
+            raise
         except Exception as error:  # noqa: BLE001 - persist evidence, then report
             recovered = self._recover_reviews(targets)
             self._write_batch_manifest(
@@ -1659,6 +1902,9 @@ class BookStageWorker:
                 f"page {task.page_index + 1} lacks corrective input: "
                 + ", ".join(missing)
             )
+        self._raise_if_cancelled(
+            f"page {task.page_index + 1} bounded corrective crop vision"
+        )
         report = self._correct_vision(
             paths.ocr_json,
             source_image,
@@ -1701,16 +1947,24 @@ class BookStageWorker:
                 if attempt == 0
                 else paths.vision_semantic_dir / f"verification-{attempt}"
             )
+            self._raise_if_cancelled(
+                f"page {task.page_index + 1} corrective semantic re-review "
+                f"attempt {attempt + 1}"
+            )
             reviewed = self._review_with_vision(
                 [paths.ocr_json],
                 [translation_input],
                 output_dir=output_dir,
-                glossary=self._glossary,
+                glossary=self._bound_glossary,
                 model=self._config.review_model,
                 context_ocr_paths=self._review_context([task.page_index]),
                 prompt_version=self._config.review_prompt_version,
                 zdr=self._config.zdr,
-                max_output_tokens=self._config.max_output_tokens,
+                max_output_tokens=self._config.effective_review_max_output_tokens,
+                reasoning=self._config.review_reasoning,
+                request_context_limit_tokens=(
+                    self._config.review_request_context_limit_tokens
+                ),
                 max_api_concurrency=self._config.max_api_concurrency,
                 max_regions_per_review_request=(
                     self._config.max_regions_per_review_request
@@ -1718,6 +1972,7 @@ class BookStageWorker:
                 allow_unpriced_model=self._config.allow_unpriced_model,
                 price_policy=self._config.review_price_policy,
                 vision_evidence_paths=vision_evidence_paths,
+                cancellation=self._cancellation,
             )
             page = next(
                 (item for item in reviewed.pages if item.page_index == task.page_index),
@@ -1900,6 +2155,8 @@ class BookStageWorker:
             self._root,
             decision=self._decision,
             typeset_config=self._typeset_config,
+            cleanup_config=self._cleanup_config,
+            audit_tolerances=self._audit_tolerances,
             ocr_backend=self.ocr_backend(),
             input_root=self._root,
         )
@@ -1980,8 +2237,8 @@ class BookStageWorker:
             model=model,
             prompt_version=prompt_version,
             zdr=self._config.zdr,
-            glossary_version=self._glossary.glossary_version,
-            glossary_identity=glossary_identity(self._glossary),
+            glossary_version=self._bound_glossary.glossary_version,
+            glossary_identity=glossary_identity(self._bound_glossary),
             requested_pages=tuple(requested),
             pages=tuple(pages),
             cache_hits=(

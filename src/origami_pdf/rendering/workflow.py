@@ -19,7 +19,7 @@ from origami_pdf.run import sha256_file
 from origami_pdf.translation import TranslationArtifact
 
 from .audit import AuditReport, AuditStatus, audit_pdf
-from .cleanup import clean_page, cleanup_polygon_mask
+from .cleanup import CleanupConfig, clean_page, cleanup_polygon_mask
 from .models import (
     CleanupRegion,
     Disposition,
@@ -50,9 +50,7 @@ _CLEANUP_OVERRIDE_TOLERANCE = 1e-9
 _MAX_CLEANUP_EXCLUSION_MARGIN = 0.005
 _MAX_MARKER_DIMENSION_PX = 48
 _MARKER_GROWTH_MARGIN_PX = 16
-_MARKER_SEARCH_PADDING_PX = (
-    _MAX_MARKER_DIMENSION_PX + _MARKER_GROWTH_MARGIN_PX
-)
+_MARKER_SEARCH_PADDING_PX = _MAX_MARKER_DIMENSION_PX + _MARKER_GROWTH_MARGIN_PX
 _MAX_SUPPLEMENTAL_CLEANUP_AREA = 0.01
 _MAX_SUPPLEMENTAL_CLEANUP_DISTANCE = 0.2
 
@@ -85,6 +83,36 @@ class ProofAuditError(RuntimeError):
         )
 
 
+#: The only audit tolerances a run may configure. Every other audit threshold is
+#: a fixed acceptance floor, so an unknown key is a configuration error rather
+#: than a silently ignored setting.
+_CONFIGURABLE_AUDIT_TOLERANCES = frozenset(
+    {"box_tolerance_pt", "minimum_font_size_pt", "minimum_text_contrast_ratio"}
+)
+
+
+def _resolved_audit_tolerances(
+    tolerances: Mapping[str, float] | None,
+) -> Mapping[str, float]:
+    """Validate one configured tolerance mapping against the supported keys."""
+
+    if not tolerances:
+        return {}
+    unknown = sorted(set(tolerances) - _CONFIGURABLE_AUDIT_TOLERANCES)
+    if unknown:
+        raise ValueError(f"unsupported audit tolerances: {unknown}")
+    minimum_font_size_pt = tolerances.get("minimum_font_size_pt")
+    if minimum_font_size_pt is not None and minimum_font_size_pt < 6.0:
+        raise ValueError("minimum_font_size_pt must be at least the 6 pt floor")
+    minimum_text_contrast_ratio = tolerances.get("minimum_text_contrast_ratio")
+    if minimum_text_contrast_ratio is not None and minimum_text_contrast_ratio < 4.5:
+        raise ValueError("minimum_text_contrast_ratio must be at least the 4.5:1 floor")
+    box_tolerance_pt = tolerances.get("box_tolerance_pt")
+    if box_tolerance_pt is not None and box_tolerance_pt < 0.0:
+        raise ValueError("box_tolerance_pt must not be negative")
+    return dict(tolerances)
+
+
 def render_page_proof(
     source_pdf: Path,
     source_image: Path,
@@ -96,6 +124,8 @@ def render_page_proof(
     bundle_dir: Path | None = None,
     post_clean_ocr_json: Path | None = None,
     typeset_config: TypesetConfig | None = None,
+    cleanup_config: CleanupConfig | None = None,
+    audit_tolerances: Mapping[str, float] | None = None,
     placement_overrides: Mapping[str, NormalizedBox] | None = None,
     placement_orientation_overrides: (
         Mapping[str, Literal["horizontal", "vertical"]] | None
@@ -453,10 +483,9 @@ def render_page_proof(
             )
         owner_bounds = source_bounds_by_region[owner_region_id]
         for index, box in enumerate(boxes, start=1):
-            if (
-                (box.right - box.left) * (box.bottom - box.top)
-                > _MAX_SUPPLEMENTAL_CLEANUP_AREA
-            ):
+            if (box.right - box.left) * (
+                box.bottom - box.top
+            ) > _MAX_SUPPLEMENTAL_CLEANUP_AREA:
                 raise ValueError(
                     f"supplemental cleanup for region {owner_region_id!r} #{index} "
                     f"exceeds maximum normalized area "
@@ -499,9 +528,7 @@ def render_page_proof(
                 )
             cleanup_regions_list.append(
                 CleanupRegion(
-                    region_id=(
-                        f"{owner_region_id}#supplemental-cleanup-{index}"
-                    ),
+                    region_id=(f"{owner_region_id}#supplemental-cleanup-{index}"),
                     page_index=ocr_page.page_index,
                     polygon=normalized_box_polygon(box),
                 )
@@ -574,7 +601,9 @@ def render_page_proof(
         source_image,
         cleanup_regions,
         cleaned_image,
+        config=cleanup_config,
     )
+    _write_single_page_reference(Path(source_pdf), ocr_page.page_index, reference_pdf)
     resolved_typeset_config = typeset_config or TypesetConfig()
     typeset_result = typeset_page(
         source_image,
@@ -583,16 +612,18 @@ def render_page_proof(
         destination,
         page_box.width_pt,
         page_box.height_pt,
+        source_reference_pdf=reference_pdf,
+        cleanup_regions=cleanup_regions,
         protected_regions=protected_source_regions,
         config=resolved_typeset_config,
     )
-    _write_single_page_reference(Path(source_pdf), ocr_page.page_index, reference_pdf)
     if (
         sha256_file(Path(source_pdf)) != source_document_id
         or sha256_file(Path(source_image)) != source_image_sha256
     ):
         raise ValueError("source PDF or source image changed during proof rendering")
     audited_output_sha256 = sha256_file(destination)
+    resolved_tolerances = _resolved_audit_tolerances(audit_tolerances)
     audit = audit_pdf(
         reference_pdf,
         destination,
@@ -610,7 +641,15 @@ def render_page_proof(
         raster_page_index=0,
         raster_width_px=ocr_page.width_px,
         raster_height_px=ocr_page.height_px,
-        minimum_font_size_pt=max(6.0, resolved_typeset_config.minimum_font_size_pt),
+        minimum_font_size_pt=max(
+            6.0,
+            resolved_typeset_config.minimum_font_size_pt,
+            resolved_tolerances.get("minimum_font_size_pt", 6.0),
+        ),
+        minimum_text_contrast_ratio=resolved_tolerances.get(
+            "minimum_text_contrast_ratio", 4.5
+        ),
+        box_tolerance_pt=resolved_tolerances.get("box_tolerance_pt", 0.01),
     )
     if (
         sha256_file(Path(source_pdf)) != source_document_id
@@ -948,10 +987,7 @@ def _detect_protected_marker(
             and candidate[1][1] < region_bottom
             and (
                 (candidate[0] == "leading" and candidate[1][0] <= region_left)
-                or (
-                    candidate[0] == "trailing"
-                    and candidate[1][2] >= region_right
-                )
+                or (candidate[0] == "trailing" and candidate[1][2] >= region_right)
             )
         ]
         evidence = "image_inferred"

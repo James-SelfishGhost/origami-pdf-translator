@@ -51,6 +51,7 @@ from .audit import (
     audit_page_boxes,
     audit_readability,
 )
+from .cleanup import CleanupConfig
 from .models import Disposition
 from .packet import (
     PacketLayoutRevision,
@@ -108,7 +109,7 @@ BOOK_POST_CLEAN_OCR_BACKEND = "yomitoku"
 _MAX_PAGE_EVIDENCE_BYTES = 4 * 1024 * 1024
 _MAX_BOOK_JSON_BYTES = 64 * 1024 * 1024
 
-_PROOF_SCHEMA_VERSION = 11
+_PROOF_SCHEMA_VERSION = 12
 
 # The production post-clean pass reads a rendered proof, never the scan, and runs
 # on CPU. These are the same YomiToku lite settings the CLI's default OCR profile
@@ -366,6 +367,7 @@ def book_proof_config_sha256(
     decision: BookDecisionFile | None = None,
     *,
     typeset_config: TypesetConfig | None = None,
+    cleanup_config: CleanupConfig | None = None,
 ) -> str:
     """Return the identity of everything reviewed that shapes any page proof.
 
@@ -375,7 +377,7 @@ def book_proof_config_sha256(
     never shape a rendered page, so they never feed this digest.
     """
 
-    payload = {
+    payload: dict[str, object] = {
         "schema_version": _PROOF_SCHEMA_VERSION,
         "post_clean_ocr_backend": BOOK_POST_CLEAN_OCR_BACKEND,
         "typeset_config": _typeset_identity(typeset_config or TypesetConfig()),
@@ -402,6 +404,15 @@ def book_proof_config_sha256(
             ]
         ),
     }
+    resolved_cleanup = cleanup_config or CleanupConfig()
+    if resolved_cleanup != CleanupConfig():
+        # Cleanup margins entered proof identity after the first accepted book was
+        # produced. Only a non-default choice is folded in, so a default proof
+        # keeps the digest its persisted evidence already records.
+        payload["cleanup_config"] = {
+            field.name: getattr(resolved_cleanup, field.name)
+            for field in fields(resolved_cleanup)
+        }
     canonical = json.dumps(
         payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     ).encode("utf-8")
@@ -428,6 +439,8 @@ def render_book_page_proof(
     *,
     decision: BookDecisionFile | None = None,
     typeset_config: TypesetConfig | None = None,
+    cleanup_config: CleanupConfig | None = None,
+    audit_tolerances: Mapping[str, float] | None = None,
     ocr_backend: OCRBackend | None = None,
     input_root: str | Path | None = None,
 ) -> BookPageProof:
@@ -565,6 +578,8 @@ def render_book_page_proof(
         artifact_path,
         revisions,
         typeset_config,
+        cleanup_config,
+        audit_tolerances,
         post_clean_ocr_json=None,
     )
     if first is None:
@@ -604,6 +619,8 @@ def render_book_page_proof(
         artifact_path,
         revisions,
         typeset_config,
+        cleanup_config,
+        audit_tolerances,
         post_clean_ocr_json=post_clean,
     )
     proof = second if second is not None else first
@@ -1237,6 +1254,8 @@ def _render_pass(
     artifact_path: Path,
     revisions: Sequence[PacketLayoutRevision],
     typeset_config: TypesetConfig | None,
+    cleanup_config: CleanupConfig | None,
+    audit_tolerances: Mapping[str, float] | None,
     *,
     post_clean_ocr_json: Path | None,
 ) -> tuple[PageProofArtifact | None, str | None]:
@@ -1283,6 +1302,8 @@ def _render_pass(
                 bundle_dir=bundle,
                 post_clean_ocr_json=post_clean_ocr_json,
                 typeset_config=typeset_config,
+                cleanup_config=cleanup_config,
+                audit_tolerances=audit_tolerances,
                 placement_overrides=boxes or None,
                 placement_orientation_overrides=orientations or None,
                 cleanup_overrides=cleanup_boxes or None,

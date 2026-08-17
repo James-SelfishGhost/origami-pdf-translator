@@ -19,6 +19,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 from origami_pdf.manifest import Sha256, atomic_write_json
 from origami_pdf.ocr import OCRPage, read_ocr_page
 
+from ..full_book import Cancellation, FullBookCancelled
 from .corrective_vision import semantic_review_vision_evidence
 from .glossary import GlossaryArtifact
 from .models import (
@@ -32,17 +33,23 @@ from .models import (
 )
 from .openrouter import (
     DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_REASONING_CONFIG,
     DEFAULT_REVIEW_PROMPT_VERSION,
+    INPUT_TOKEN_ESTIMATOR_VERSION,
     MAX_REQUEST_ITEMS,
     ModelPricePolicy,
+    ModelReasoningCapability,
     OpenRouterSemanticReviewer,
+    ReasoningConfig,
     RegionReviewOutcome,
     Severity,
     TranslationConfigurationError,
+    TranslationContextError,
     TranslationLengthError,
     TranslationReviewBatchResult,
     TranslationSchemaError,
     resolve_model_price_policy,
+    review_context_tokens,
 )
 from .revisions import (
     TranslationRevisionEntry,
@@ -418,9 +425,13 @@ def review_translation_packet(
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     max_api_concurrency: int = DEFAULT_MAX_API_CONCURRENCY,
     max_regions_per_review_request: int = DEFAULT_MAX_REGIONS_PER_REVIEW_REQUEST,
+    reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+    reasoning_capability: ModelReasoningCapability | None = None,
+    request_context_limit_tokens: int | None = None,
     allow_unpriced_model: bool = False,
     price_policy: ModelPricePolicy | None = None,
     vision_evidence_paths: Mapping[int, Path] | None = None,
+    cancellation: Cancellation | None = None,
 ) -> TranslationReviewPacketManifest:
     """Review one translated packet into revisions, reviewed pages and scorecards.
 
@@ -428,6 +439,11 @@ def review_translation_packet(
     optionally supplies one strict, dedicated crop-vision report per page; its
     findings enter the reviewer request, so the normal page-complete revision
     and scorecard producers remain authoritative.
+
+    ``cancellation`` is a cooperative stop signal. An already-submitted review
+    request settles and persists its chunk artifact; no further region chunk is
+    dispatched once the signal is observed, and the packet then raises
+    `FullBookCancelled` instead of reporting a settled batch.
     """
 
     targets = [Path(path) for path in ocr_paths]
@@ -518,10 +534,15 @@ def review_translation_packet(
         for page, artifact in zip(pages, artifacts_in, strict=True)
     ]
     chunk_requests = [
-        _split_review_request(
-            request,
-            max_regions_per_review_request,
-            glossary=glossary,
+        _context_bound_review_chunks(
+            _split_review_request(
+                request,
+                max_regions_per_review_request,
+                glossary=glossary,
+            ),
+            prompt_version=prompt_version,
+            max_output_tokens=max_output_tokens,
+            request_context_limit_tokens=request_context_limit_tokens,
         )
         for request in requests
     ]
@@ -535,6 +556,8 @@ def review_translation_packet(
             max_output_tokens=max_output_tokens,
             max_regions_per_review_request=max_regions_per_review_request,
             price_policy=effective_price_policy,
+            reasoning=reasoning,
+            request_context_limit_tokens=request_context_limit_tokens,
             effective_glossary_bindings=[
                 (item.region_id, chunk.glossary)
                 for chunk in page_chunks
@@ -559,6 +582,8 @@ def review_translation_packet(
                 max_output_tokens=max_output_tokens,
                 max_regions_per_review_request=max_regions_per_review_request,
                 price_policy=effective_price_policy,
+                reasoning=reasoning,
+                request_context_limit_tokens=request_context_limit_tokens,
             )
             for chunk_index, request in enumerate(page_chunks)
         ]
@@ -647,6 +672,9 @@ def review_translation_packet(
                         max_tokens=max_output_tokens,
                         allow_unpriced_model=allow_unpriced_model,
                         price_policy=price_policy,
+                        reasoning=reasoning,
+                        reasoning_capability=reasoning_capability,
+                        request_context_limit_tokens=request_context_limit_tokens,
                     )
                 )
 
@@ -666,11 +694,18 @@ def review_translation_packet(
             lock = threading.Lock()
             blocked = False
 
+            cancelled = False
+
             def _drain_pending(worker: OpenRouterSemanticReviewer) -> None:
-                nonlocal blocked
+                nonlocal blocked, cancelled
                 while True:
                     with lock:
                         if blocked:
+                            return
+                        # Never dequeue another region chunk after the signal.
+                        if cancellation is not None and cancellation.is_cancelled():
+                            cancelled = True
+                            blocked = True
                             return
                         work = next(pending, None)
                     if work is None:
@@ -718,6 +753,11 @@ def review_translation_packet(
                 ]
             for worker_future in worker_futures:
                 worker_future.result()
+            if cancelled and not page_errors:
+                # A real page failure is evidence and still wins below.
+                raise FullBookCancelled(
+                    "packet review stopped before submitting more requests"
+                )
 
             for page_index, chunk_index in missing_chunks:
                 chunk_artifact = chunk_artifacts[page_index][chunk_index]
@@ -1012,6 +1052,61 @@ def _split_review_request(
     return chunks
 
 
+def _context_bound_review_chunks(
+    chunks: Sequence[TranslationReviewRequest],
+    *,
+    prompt_version: str,
+    max_output_tokens: int,
+    request_context_limit_tokens: int | None,
+) -> list[TranslationReviewRequest]:
+    """Rechunk review groups until each planned request fits its context window."""
+
+    if request_context_limit_tokens is None:
+        return list(chunks)
+    planned: list[TranslationReviewRequest] = []
+    for chunk in chunks:
+        planned.extend(
+            _fit_review_chunk(
+                chunk,
+                prompt_version=prompt_version,
+                max_output_tokens=max_output_tokens,
+                request_context_limit_tokens=request_context_limit_tokens,
+            )
+        )
+    return planned
+
+
+def _fit_review_chunk(
+    request: TranslationReviewRequest,
+    *,
+    prompt_version: str,
+    max_output_tokens: int,
+    request_context_limit_tokens: int,
+) -> list[TranslationReviewRequest]:
+    planned_tokens = review_context_tokens(request, prompt_version=prompt_version)
+    if planned_tokens + max_output_tokens <= request_context_limit_tokens:
+        return [request]
+    if len(request.items) == 1:
+        raise TranslationContextError(
+            f"reviewed region {request.items[0].region_id} on page "
+            f"{request.context.page_index + 1} plans {planned_tokens} input tokens "
+            f"plus {max_output_tokens} output tokens, which exceeds the "
+            f"{request_context_limit_tokens}-token context limit "
+            f"({INPUT_TOKEN_ESTIMATOR_VERSION})"
+        )
+    split_at = len(request.items) // 2
+    return [
+        fitted
+        for items in (request.items[:split_at], request.items[split_at:])
+        for fitted in _fit_review_chunk(
+            _review_subrequest(request, items),
+            prompt_version=prompt_version,
+            max_output_tokens=max_output_tokens,
+            request_context_limit_tokens=request_context_limit_tokens,
+        )
+    ]
+
+
 def _review_chunk_path(destination: Path, page_index: int, chunk_index: int) -> Path:
     root = Path(destination).resolve()
     candidate = (
@@ -1037,26 +1132,39 @@ def _review_request_sha256(
     max_output_tokens: int,
     max_regions_per_review_request: int,
     price_policy: ModelPricePolicy,
+    reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+    request_context_limit_tokens: int | None = None,
     effective_glossary_bindings: Sequence[tuple[str, Sequence[GlossaryEntry]]] = (),
 ) -> str:
-    """Digest every input that can change the review, its routing, or its price."""
+    """Digest every input that can change the review, its routing, or its price.
 
+    A reasoning control equal to the historical dispatch default and an absent
+    context limit contribute nothing, so already-reviewed pages keep the request
+    identities their artifacts record.
+    """
+
+    privacy: dict[str, object] = {
+        "max_input_price_per_million_tokens": (
+            price_policy.input_usd_per_million_tokens
+        ),
+        "max_output_price_per_million_tokens": (
+            price_policy.output_usd_per_million_tokens
+        ),
+        "max_output_tokens": max_output_tokens,
+        "plugins": False,
+        "provider_sort": "throughput",
+        "tools": False,
+        "zdr": zdr,
+    }
+    if not reasoning.is_dispatch_default:
+        privacy["reasoning"] = reasoning.identity()
+    if request_context_limit_tokens is not None:
+        privacy["input_token_estimator_version"] = INPUT_TOKEN_ESTIMATOR_VERSION
+        privacy["request_context_limit_tokens"] = request_context_limit_tokens
     payload = {
         "max_regions_per_review_request": max_regions_per_review_request,
         "model": model,
-        "privacy": {
-            "max_input_price_per_million_tokens": (
-                price_policy.input_usd_per_million_tokens
-            ),
-            "max_output_price_per_million_tokens": (
-                price_policy.output_usd_per_million_tokens
-            ),
-            "max_output_tokens": max_output_tokens,
-            "plugins": False,
-            "provider_sort": "throughput",
-            "tools": False,
-            "zdr": zdr,
-        },
+        "privacy": privacy,
         "prompt_version": prompt_version,
         "request": request.model_dump(mode="json"),
         "source_identity": {
@@ -1097,6 +1205,8 @@ def _review_chunk_request_sha256(
     max_output_tokens: int,
     max_regions_per_review_request: int,
     price_policy: ModelPricePolicy,
+    reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+    request_context_limit_tokens: int | None = None,
 ) -> str:
     page_like_request_sha256 = _review_request_sha256(
         request,
@@ -1107,6 +1217,8 @@ def _review_chunk_request_sha256(
         max_output_tokens=max_output_tokens,
         max_regions_per_review_request=max_regions_per_review_request,
         price_policy=price_policy,
+        reasoning=reasoning,
+        request_context_limit_tokens=request_context_limit_tokens,
     )
     canonical = json.dumps(
         {
@@ -1131,6 +1243,11 @@ def _review_with_bisection(
     try:
         return reviewer.review(request)
     except TranslationLengthError:
+        if len(request.items) == 1:
+            raise
+    except TranslationContextError:
+        # The provider refused the exact request for context length before
+        # generating anything; retry narrower groups without truncating text.
         if len(request.items) == 1:
             raise
     except TranslationSchemaError as exc:
@@ -1216,8 +1333,10 @@ def _summed_review_usage(
         )
 
     return UsageMetadata(
+        requests=total("requests"),
         prompt_tokens=total("prompt_tokens"),
         completion_tokens=total("completion_tokens"),
+        reasoning_tokens=total("reasoning_tokens"),
         total_tokens=total("total_tokens"),
         cost=None,
     )
@@ -1362,9 +1481,13 @@ def _sum_usage_metadata(
         return None
     complete = [usage for usage in usages if usage is not None]
     return UsageMetadata(
+        requests=_sum_optional_ints([usage.requests for usage in complete]),
         prompt_tokens=_sum_optional_ints([usage.prompt_tokens for usage in complete]),
         completion_tokens=_sum_optional_ints(
             [usage.completion_tokens for usage in complete]
+        ),
+        reasoning_tokens=_sum_optional_ints(
+            [usage.reasoning_tokens for usage in complete]
         ),
         total_tokens=_sum_optional_ints([usage.total_tokens for usage in complete]),
         cost=_sum_optional_floats([usage.cost for usage in complete]),

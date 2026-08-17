@@ -307,9 +307,15 @@ class TranslationResult(StrictModel):
 
 
 class UsageMetadata(StrictModel):
+    #: Successfully settled provider responses represented by this usage record.
+    #: Aggregates leave this unknown when any constituent record predates it.
+    requests: Annotated[int, Field(ge=1)] | None = None
     prompt_tokens: Annotated[int, Field(ge=0)] | None = None
     completion_tokens: Annotated[int, Field(ge=0)] | None = None
     total_tokens: Annotated[int, Field(ge=0)] | None = None
+    #: Provider-reported reasoning tokens. Absent metadata stays unknown; it is
+    #: never estimated from the visible completion.
+    reasoning_tokens: Annotated[int, Field(ge=0)] | None = None
     cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
 
 

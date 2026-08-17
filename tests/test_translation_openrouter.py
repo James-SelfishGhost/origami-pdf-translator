@@ -328,16 +328,21 @@ def test_success_retains_allowlisted_provenance_usage_and_cost(
     assert batch.provenance.prompt_version == "prompt-v7"
     assert batch.results[0].translator == batch.provenance
     assert batch.usage is not None
+    assert batch.usage.requests == 1
     assert batch.usage.prompt_tokens == 101
     assert batch.usage.completion_tokens == 37
     assert batch.usage.total_tokens == 138
     assert batch.usage.cost == 0.0012
+    # A provider that reports no reasoning token count leaves it unknown.
+    assert batch.usage.reasoning_tokens is None
     assert batch.cost == 0.0013
     persisted = batch.model_dump(mode="json")
     assert set(persisted["usage"]) == {
+        "requests",
         "prompt_tokens",
         "completion_tokens",
         "total_tokens",
+        "reasoning_tokens",
         "cost",
     }
     assert "response_metadata" not in persisted

@@ -324,6 +324,13 @@ def _install_reviewer(
                             )
                         }
                     ),
+                    usage=UsageMetadata(
+                        requests=1,
+                        prompt_tokens=len(request.items),
+                        completion_tokens=2,
+                        reasoning_tokens=1,
+                        total_tokens=len(request.items) + 2,
+                    ),
                     cost=cost,
                 )
             finally:
@@ -397,6 +404,12 @@ def test_review_bisects_length_and_coverage_limited_chunks(
     assert artifact.result.provenance.provider == (
         "mixed[p0001-r0001,p0001-r0002,p0001-r0003]"
     )
+    assert artifact.result.usage is not None
+    assert artifact.result.usage.requests == 3
+    assert artifact.result.usage.prompt_tokens == 3
+    assert artifact.result.usage.completion_tokens == 6
+    assert artifact.result.usage.reasoning_tokens == 3
+    assert artifact.result.usage.total_tokens == 9
 
 
 def test_review_can_recover_a_missing_english_draft(
@@ -1209,8 +1222,10 @@ def test_review_chunks_nineteen_regions_with_full_context_and_exact_evidence(
                 created=chunk_number,
                 provenance=provenance,
                 usage=UsageMetadata(
+                    requests=1,
                     prompt_tokens=chunk_number,
                     completion_tokens=2,
+                    reasoning_tokens=1,
                     total_tokens=chunk_number + 2,
                     cost=0.0001 * chunk_number,
                 ),
@@ -1250,8 +1265,10 @@ def test_review_chunks_nineteen_regions_with_full_context_and_exact_evidence(
     assert review.result.provenance.provider is None
     assert review.result.provenance.resolved_model == "mixed"
     assert review.result.usage is not None
+    assert review.result.usage.requests == 3
     assert review.result.usage.prompt_tokens == 6
     assert review.result.usage.completion_tokens == 6
+    assert review.result.usage.reasoning_tokens == 3
     assert review.result.usage.total_tokens == 12
     assert review.result.usage.cost == pytest.approx(0.0006)
     assert review.result.cost == pytest.approx(0.006)

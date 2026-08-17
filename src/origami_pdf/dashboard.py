@@ -45,8 +45,8 @@ _SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": (
         "default-src 'none'; base-uri 'none'; form-action 'none'; "
-        "frame-ancestors 'self'; script-src 'unsafe-inline'; "
-        "style-src 'unsafe-inline'; img-src 'self' data:; "
+        "frame-ancestors 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
         "connect-src 'self'; frame-src 'self'; object-src 'self'"
     ),
     "Referrer-Policy": "no-referrer",
@@ -168,7 +168,7 @@ def create_run_server(run_dir: str | Path, port: int = 8000) -> ThreadingHTTPSer
     root = _validated_run_dir(run_dir)
     if not 0 <= port <= 65535:
         raise ValueError("port must be between 0 and 65535")
-    handler = partial(_RunRequestHandler, run_dir=root)
+    handler = partial(RunRequestHandler, run_dir=root)
     server = ThreadingHTTPServer((HOST, port), handler)
     server.daemon_threads = True
     return server
@@ -212,7 +212,28 @@ def _preview_token(path: Path) -> str:
     return f"{metadata.st_mtime_ns:x}-{metadata.st_size:x}"
 
 
-def _render_pdf_preview(path: Path) -> bytes:
+def render_pdf_page_png(
+    path: Path,
+    *,
+    page_index: int = 0,
+    page_count: int | None = None,
+    max_width_px: int = _MAX_PREVIEW_WIDTH_PX,
+    max_height_px: int = _MAX_PREVIEW_HEIGHT_PX,
+) -> bytes:
+    """Render one bounded PNG preview of exactly one page of a local PDF.
+
+    ``page_count`` asserts the exact page count the caller requires, so a
+    single-page proof preview and a whole-book source preview share one bounded
+    renderer without either accepting the other's document shape. The pixel
+    bounds may only be narrowed, never raised above the module ceilings, so a
+    contact-sheet thumbnail and a large page preview stay equally bounded.
+    """
+
+    if not 0 < max_width_px <= _MAX_PREVIEW_WIDTH_PX:
+        raise ValueError("PDF preview width bound is invalid")
+    if not 0 < max_height_px <= _MAX_PREVIEW_HEIGHT_PX:
+        raise ValueError("PDF preview height bound is invalid")
+
     metadata = path.stat()
     if metadata.st_size <= 0 or metadata.st_size > _MAX_PREVIEW_SOURCE_BYTES:
         raise ValueError("PDF preview source is oversized")
@@ -222,9 +243,11 @@ def _render_pdf_preview(path: Path) -> bytes:
     except Exception as error:
         raise ValueError("PDF preview source could not be opened") from error
     try:
-        if len(document) != 1:
-            raise ValueError("PDF previews require exactly one page")
-        page = document[0]
+        if page_count is not None and len(document) != page_count:
+            raise ValueError(f"PDF preview source must have {page_count} pages")
+        if not 0 <= page_index < len(document):
+            raise ValueError("PDF preview page is outside the document")
+        page = document[page_index]
         try:
             width_pt, height_pt = page.get_size()
             if (
@@ -236,8 +259,8 @@ def _render_pdf_preview(path: Path) -> bytes:
                 raise ValueError("PDF preview page geometry is invalid")
             scale = min(
                 2.0,
-                _MAX_PREVIEW_WIDTH_PX / width_pt,
-                _MAX_PREVIEW_HEIGHT_PX / height_pt,
+                max_width_px / width_pt,
+                max_height_px / height_pt,
             )
             if not math.isfinite(scale) or scale <= 0:
                 raise ValueError("PDF preview scale is invalid")
@@ -258,8 +281,8 @@ def _render_pdf_preview(path: Path) -> bytes:
         raise ValueError("PDF preview produced no image")
     try:
         if (
-            image.width > _MAX_PREVIEW_WIDTH_PX + 1
-            or image.height > _MAX_PREVIEW_HEIGHT_PX + 1
+            image.width > max_width_px + 1
+            or image.height > max_height_px + 1
             or image.width * image.height > _MAX_PREVIEW_PIXELS
         ):
             raise ValueError("rendered PDF preview is oversized")
@@ -270,7 +293,7 @@ def _render_pdf_preview(path: Path) -> bytes:
         image.close()
 
 
-class _RunRequestHandler(BaseHTTPRequestHandler):
+class RunRequestHandler(BaseHTTPRequestHandler):
     server_version = "OrigamiRun/1"
 
     def __init__(self, *args: Any, run_dir: Path, **kwargs: Any) -> None:
@@ -298,12 +321,17 @@ class _RunRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self._dispatch_unsupported_method()
 
+    def _review_editor_page(self) -> bytes:
+        """Return the review editor document served at this handler's root."""
+
+        return _DASHBOARD_HTML.encode("utf-8")
+
     def _dispatch(self, *, send_body: bool) -> None:
         target = urlsplit(self.path)
         if target.path == "/":
             self._send(
                 HTTPStatus.OK,
-                _DASHBOARD_HTML.encode("utf-8"),
+                self._review_editor_page(),
                 "text/html; charset=utf-8",
                 cache_control="no-store",
                 send_body=send_body,
@@ -345,7 +373,7 @@ class _RunRequestHandler(BaseHTTPRequestHandler):
                 token = parse_qs(target.query).get("v", [None])[0]
                 if token != _preview_token(artifact):
                     raise ValueError("preview token does not match source metadata")
-                body = _render_pdf_preview(artifact)
+                body = render_pdf_page_png(artifact, page_count=1)
             except Exception:  # noqa: BLE001 -- malformed PDFs are unavailable previews
                 self._send_error(HTTPStatus.NOT_FOUND, "Preview unavailable", send_body)
                 return
@@ -567,13 +595,15 @@ class _RunRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_api_json(HTTPStatus.OK, state, send_body=send_body)
 
-    def _read_json_body(self) -> Any:
+    def _body_length(self, *, content_type: str, limit: int) -> int:
+        """Validate one exact, bounded, non-chunked request framing."""
+
         content_types = self.headers.get_all("Content-Type", [])
         if (
             len(content_types) != 1
-            or content_types[0].partition(";")[0].strip().lower() != "application/json"
+            or content_types[0].partition(";")[0].strip().lower() != content_type
         ):
-            raise ValueError("Content-Type must be application/json")
+            raise ValueError(f"Content-Type must be {content_type}")
         if self.headers.get("Transfer-Encoding") is not None:
             raise ValueError("Transfer-Encoding is not supported")
         content_lengths = self.headers.get_all("Content-Length", [])
@@ -583,10 +613,20 @@ class _RunRequestHandler(BaseHTTPRequestHandler):
         if not encoded_length.isascii() or not encoded_length.isdigit():
             raise ValueError("Content-Length must be a non-negative decimal integer")
         content_length = int(encoded_length)
-        if content_length > _MAX_REVIEW_BODY_BYTES:
+        if content_length > limit:
             self.close_connection = True
-            raise ValueError(f"request body exceeds {_MAX_REVIEW_BODY_BYTES} bytes")
-        return json.loads(self.rfile.read(content_length))
+            raise ValueError(f"request body exceeds {limit} bytes")
+        return content_length
+
+    def _read_json_bytes(self, *, limit: int = _MAX_REVIEW_BODY_BYTES) -> bytes:
+        """Read one bounded JSON request body without interpreting it."""
+
+        return self.rfile.read(
+            self._body_length(content_type="application/json", limit=limit)
+        )
+
+    def _read_json_body(self) -> Any:
+        return json.loads(self._read_json_bytes())
 
     @staticmethod
     def _review_page_index(path: str) -> int | None:

@@ -4,36 +4,28 @@ from __future__ import annotations
 
 import json
 import time
+import webbrowser
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import typer
 
+from .book_service import BookServiceError, execute_book_run, review_queue_summary
+from .book_setup import baseline_book_decision
 from .book_workflow import (
-    BOOK_REVIEW_MANIFEST_NAME,
-    BOOK_TRANSLATION_MANIFEST_NAME,
     REFERENCE_PAGES,
-    BookBatchManifest,
-    BookStageWorker,
     BookWorkflowConfig,
     BookWorkflowError,
-    book_review_dir,
-    book_translation_dir,
-    build_full_book_spec,
 )
 from .config import PipelineConfig
 from .dashboard import HOST, serve_run
 from .full_book import (
-    LEDGER_ARTIFACT_NAME,
     MAX_STAGE_ATTEMPTS,
     MAX_STAGE_WORKERS,
-    REPORT_ARTIFACT_NAME,
     FullBookError,
-    FullBookRunReport,
-    FullBookRunSpec,
-    run_full_book,
 )
 from .manifest import DocumentManifest, RenderManifest, atomic_write_json
+from .mutation_lock import RunMutationLockError
 from .ocr import (
     OCRBackend,
     OCRBackendError,
@@ -48,36 +40,39 @@ from .pdf import (
     PDFError,
     PDFPreflight,
     parse_page_selection,
-    preflight_pdf,
     render_pdf_pages,
 )
-from .progress import PROGRESS_ARTIFACT_NAME, RunProgressState, utc_now
+from .progress import utc_now
 from .rendering import (
-    BOOK_ARTIFACT_NAME,
     BOOK_ROOT_DIR,
-    BookAuditArtifact,
-    BookDecisionFile,
-    BookError,
     PacketError,
     ProofAuditError,
     ReviewDraftError,
     build_review_draft,
-    finalize_book,
-    read_book_decision_file,
     render_packet,
     render_page_proof,
 )
 from .review_queue import (
     DEFAULT_PRIMARY_OCR_BACKEND,
     DEFAULT_SECONDARY_OCR_BACKEND,
-    ReviewPriority,
-    ReviewQueue,
     ReviewQueueError,
     build_review_queue,
     review_queue_path,
     write_review_queue,
 )
-from .run import RunContext, SourceChangedError, create_run, sha256_file
+from .run import (
+    RunContext,
+    SourceChangedError,
+    create_run,
+    import_source_pdf,
+    sha256_file,
+)
+from .run_request import (
+    DEFAULT_GLOSSARY_RELATIVE_PATH,
+    PrivacyAcknowledgement,
+    RunRequestError,
+    default_run_request,
+)
 from .translation import (
     DEFAULT_CORRECTIVE_FALLBACK_MODEL,
     DEFAULT_MAX_API_CONCURRENCY,
@@ -90,7 +85,6 @@ from .translation import (
     PINNED_MODEL_PRICING,
     TRANSLATION_PACKET_MANIFEST_NAME,
     VISION_BENCHMARK_REPORT_NAME,
-    GlossaryArtifact,
     ModelPricePolicy,
     TranslationArtifact,
     TranslationError,
@@ -102,6 +96,7 @@ from .translation import (
     translate_ocr_packet,
     translate_ocr_page,
 )
+from .web_app import app_url, create_app_server
 
 app = typer.Typer(
     name="origami-pdf",
@@ -127,17 +122,7 @@ JsonOption = Annotated[bool, typer.Option("--json", help="Emit machine-readable 
 def _prepare(
     source: Path, config: PipelineConfig
 ) -> tuple[RunContext, PDFPreflight, DocumentManifest]:
-    context = create_run(source, config.run_root)
-    preflight = preflight_pdf(context.source_copy)
-    manifest = DocumentManifest(
-        document_id=context.document_id,
-        source_label=context.source_path.name,
-        source_sha256=context.source_sha256,
-        page_count=preflight.page_count,
-        pages=preflight.pages,
-    )
-    atomic_write_json(context.run_dir / "manifest.json", manifest)
-    return context, preflight, manifest
+    return import_source_pdf(source, config.run_root)
 
 
 def _echo_json(payload: dict[str, Any]) -> None:
@@ -1315,22 +1300,42 @@ def serve_run_command(
         raise _command_error(error, "RUN_DIR") from error
 
 
+@app.command("serve")
+def serve_command(
+    run_root: RunRootOption = Path("runs"),
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1, max=65535, help="Loopback TCP port."),
+    ] = 8000,
+    open_browser: Annotated[
+        bool,
+        typer.Option(
+            "--open/--no-open",
+            help="Open the workbench in the default local browser.",
+        ),
+    ] = True,
+) -> None:
+    """Serve the local browser workbench for every run under one artifact root."""
+
+    url = app_url(port)
+    typer.echo(f"Workbench: {url}")
+    typer.echo(f"Run root: {run_root.expanduser().resolve()}")
+    try:
+        with create_app_server(run_root, port) as server:
+            if open_browser:
+                webbrowser.open(url, new=2, autoraise=True)
+            server.serve_forever()
+    except KeyboardInterrupt:
+        typer.echo("Workbench stopped.")
+    except (OSError, ValueError) as error:
+        raise _command_error(error, "--run-root") from error
+
+
 # --------------------------------------------------------------------------- #
 # Whole-book workflow
 # --------------------------------------------------------------------------- #
 
 BOOK_DECISION_NAME = "book.decision.json"
-ACCEPTED_GLOSSARY_RELATIVE_PATH = "glossary/accepted.json"
-
-_MAX_BOOK_BATCH_MANIFEST_BYTES = 8 * 1024 * 1024
-_BLOCKING_REVIEW_PRIORITIES = (ReviewPriority.P0, ReviewPriority.P1)
-# The baseline decision exists so a run can name every source page it must
-# cover. It is configuration, never a reviewer's acceptance of any page.
-_BASELINE_DECISION_NOTE = (
-    "Baseline whole-book configuration written by init-book-decision. It declares "
-    "exact source page coverage only, and records no review acceptance, no layout "
-    "revision, and no residue waiver."
-)
 
 
 def _confined_book_output(
@@ -1360,53 +1365,21 @@ def _confined_book_output(
     return destination
 
 
-def _accepted_glossary_path(run_dir: Path, glossary_json: Path | None) -> Path:
-    """Return the named glossary, or the run's accepted glossary when it exists."""
+def _run_relative_artifact(run_dir: Path, path: Path, *, label: str) -> str:
+    """Return one run-relative binding for a persisted run input.
 
-    if glossary_json is not None:
-        return glossary_json
-    default_path = run_dir / ACCEPTED_GLOSSARY_RELATIVE_PATH
-    if default_path.is_file():
-        return default_path
-    raise ValueError(
-        f"no accepted glossary exists at {default_path}; name one with --glossary"
-    )
+    The run request is a persisted, path-confined artifact, so every input it
+    names must live inside the content-addressed run it configures.
+    """
 
-
-def _book_glossary(
-    run_dir: Path, glossary_json: Path | None, *, document_id: str
-) -> GlossaryArtifact:
-    """Read one accepted glossary and bind it to this run's own document."""
-
-    glossary = read_glossary(_accepted_glossary_path(run_dir, glossary_json))
-    if glossary.document_id != document_id:
+    run_resolved = run_dir.expanduser().resolve()
+    resolved = path.expanduser().resolve()
+    if not resolved.is_relative_to(run_resolved):
         raise ValueError(
-            f"the accepted glossary belongs to another document: {glossary.document_id}"
+            f"the {label} must live inside the content-addressed run at "
+            f"{run_resolved}; the run request binds run-relative paths only"
         )
-    if not glossary.accepted_entries:
-        raise ValueError(
-            "a whole-book run requires an accepted glossary entry; the reviewed "
-            "terminology pages must settle first"
-        )
-    return glossary
-
-
-def _book_decision(
-    decision_json: Path, *, document_id: str, page_count: int
-) -> BookDecisionFile:
-    """Read one book decision and prove it covers exactly every source page."""
-
-    decision = read_book_decision_file(decision_json)
-    if decision.document_id != document_id:
-        raise ValueError(
-            f"the book decision belongs to another document: {decision.document_id}"
-        )
-    if tuple(decision.page_indexes) != tuple(range(page_count)):
-        raise ValueError(
-            "the book decision must declare exactly source pages 1 through "
-            f"{page_count}; create one with init-book-decision"
-        )
-    return decision
+    return resolved.relative_to(run_resolved).as_posix()
 
 
 def _book_price_policy(
@@ -1436,200 +1409,6 @@ def _book_price_policy(
         input_price_per_million_tokens=input_price_per_million_tokens,
         output_price_per_million_tokens=output_price_per_million_tokens,
     )
-
-
-def _read_book_batch_manifest(path: Path) -> BookBatchManifest | None:
-    """Read one persisted whole-book batch manifest, or None when absent."""
-
-    if not path.is_file():
-        return None
-    with path.open("rb") as stream:
-        payload = stream.read(_MAX_BOOK_BATCH_MANIFEST_BYTES + 1)
-    if len(payload) > _MAX_BOOK_BATCH_MANIFEST_BYTES:
-        raise ValueError(
-            f"book batch manifest exceeds its {_MAX_BOOK_BATCH_MANIFEST_BYTES} "
-            f"byte input limit: {path}"
-        )
-    return BookBatchManifest.model_validate_json(payload)
-
-
-def _book_batch_costs(run_dir: Path) -> dict[str, Any]:
-    """Report both persisted whole-book batch manifests as recorded cost."""
-
-    sources = (
-        ("translate", book_translation_dir(run_dir) / BOOK_TRANSLATION_MANIFEST_NAME),
-        ("revise", book_review_dir(run_dir) / BOOK_REVIEW_MANIFEST_NAME),
-    )
-    costs: dict[str, Any] = {}
-    for label, path in sources:
-        manifest = _read_book_batch_manifest(path)
-        if manifest is None:
-            costs[label] = None
-            continue
-        costs[label] = {
-            "status": manifest.status,
-            "model": manifest.model,
-            "prompt_version": manifest.prompt_version,
-            "zdr": manifest.zdr,
-            "pages": len(manifest.pages),
-            "cache_hits": manifest.cache_hits,
-            "needs_review": manifest.needs_review,
-            "estimated_cost": manifest.estimated_cost,
-            "actual_cost": manifest.actual_cost,
-            "failures": [
-                {
-                    "page": (
-                        None if failure.page_index is None else failure.page_index + 1
-                    ),
-                    "error_type": failure.error_type,
-                    "detail": failure.detail,
-                    "retryable": failure.retryable,
-                }
-                for failure in manifest.failures
-            ],
-            "manifest": str(path),
-        }
-    return costs
-
-
-def _review_queue_summary(queue: ReviewQueue, queue_path: Path) -> dict[str, Any]:
-    """Summarize one derived queue's state, unresolved counts, and blockers."""
-
-    return {
-        "status": queue.status,
-        "include_informational": queue.include_informational,
-        "page_count": queue.page_count,
-        "reviewed_pages": [index + 1 for index in queue.reviewed_pages],
-        "items": len(queue.items),
-        "unresolved_by_priority": {
-            priority.value: queue.counts.by_priority[priority]
-            for priority in ReviewPriority
-        },
-        "unresolved_by_category": {
-            category.value: count
-            for category, count in sorted(
-                queue.counts.by_category.items(), key=lambda entry: entry[0].value
-            )
-        },
-        "blocking_items": [
-            {
-                "priority": item.priority,
-                "category": item.category,
-                "action": item.action,
-                "page": item.page_index + 1,
-                "region_id": item.region_id,
-                "rationale": item.rationale,
-            }
-            for item in queue.items
-            if item.priority in _BLOCKING_REVIEW_PRIORITIES
-        ],
-        "ledger": queue.ledger.artifact,
-        "report": None if queue.report is None else queue.report.artifact,
-        "queue": str(queue_path),
-    }
-
-
-def _book_final_summary(
-    audit: BookAuditArtifact, artifact_path: Path
-) -> dict[str, Any]:
-    """Report one finalized book's audited outputs and blocking checks."""
-
-    return {
-        "status": audit.status,
-        "pages": len(audit.pages),
-        "missing_pages": [index + 1 for index in audit.missing_pages],
-        "book_pdf": audit.book_pdf,
-        "book_pdf_sha256": audit.book_pdf_sha256,
-        "source_reference_pdf": audit.source_reference_pdf,
-        "report_html": audit.report_html,
-        "audit": str(artifact_path),
-        "checks": [
-            {
-                "name": check.name,
-                "status": check.status,
-                "blocking": check.blocking,
-                "message": check.message,
-            }
-            for check in audit.checks
-        ],
-    }
-
-
-def _book_run_summary(
-    *,
-    context: RunContext,
-    spec: FullBookRunSpec,
-    report: FullBookRunReport,
-    queue: ReviewQueue,
-    queue_path: Path,
-) -> dict[str, Any]:
-    """Build the one console summary a whole-book invocation reports."""
-
-    run_dir = context.run_dir
-    return {
-        "document_id": report.document_id,
-        "run_directory": str(run_dir),
-        "pages": {
-            "count": report.page_count,
-            "selected": [index + 1 for index in report.selected_pages],
-            "completed": [index + 1 for index in report.completed_pages],
-            "reference": [index + 1 for index in spec.reference_pages],
-            "subset": spec.execute_pages is not None,
-        },
-        "run": {
-            "status": report.status,
-            "started_at": report.started_at.isoformat(),
-            "updated_at": report.updated_at.isoformat(),
-            "reused_stages": report.reused_stages,
-            "executed_attempts": report.executed_attempts,
-            "failures": [
-                {
-                    "page": failure.page_index + 1,
-                    "stage": failure.stage,
-                    "attempts": failure.attempts,
-                    "detail": failure.detail,
-                }
-                for failure in report.failures
-            ],
-            "reviews": [
-                {
-                    "page": review.page_index + 1,
-                    "stage": review.stage,
-                    "artifact": review.output_artifact,
-                    "detail": review.detail,
-                }
-                for review in report.reviews
-            ],
-        },
-        "artifacts": {
-            "ledger": str(run_dir / LEDGER_ARTIFACT_NAME),
-            "report": str(run_dir / REPORT_ARTIFACT_NAME),
-            "progress": str(run_dir / PROGRESS_ARTIFACT_NAME),
-            "queue": str(queue_path),
-        },
-        "costs": _book_batch_costs(run_dir),
-        "queue": _review_queue_summary(queue, queue_path),
-        "blockers": [],
-        "finalized": False,
-        "final": None,
-    }
-
-
-def _book_run_finalization_blockers(
-    report: FullBookRunReport,
-    queue: ReviewQueue,
-) -> list[str]:
-    """Return canonical pipeline blockers; the derived queue is advisory."""
-
-    _ = queue.status
-    blockers: list[str] = []
-    if report.status is not RunProgressState.COMPLETE:
-        blockers.append(f"full-book run status is {report.status.value}")
-    if report.failures:
-        blockers.append(f"{len(report.failures)} failed stage outcome(s) remain")
-    if report.reviews:
-        blockers.append(f"{len(report.reviews)} review-blocked stage outcome(s) remain")
-    return blockers
 
 
 @app.command("init-book-decision")
@@ -1671,14 +1450,10 @@ def init_book_decision_command(
             label="book decision",
             allow_external_output=allow_external_output,
         )
-        decision = BookDecisionFile(
+        decision = baseline_book_decision(
             document_id=context.document_id,
+            page_count=preflight.page_count,
             reviewer=reviewer,
-            reviewed_at=utc_now(),
-            page_indexes=tuple(range(preflight.page_count)),
-            layout_revisions=(),
-            residue_waivers=(),
-            notes=_BASELINE_DECISION_NOTE,
         )
         atomic_write_json(destination, decision)
         decision_path = destination.expanduser().resolve(strict=True)
@@ -1872,9 +1647,12 @@ def run_book_command(
 ) -> None:
     """Resume one whole book: every stage, then the review queue, then the book.
 
-    Finalization runs only when the canonical stage report settles every source
-    page. The derived review queue remains diagnostic, and a --pages subset is
-    a resumable slice that is never finalized.
+    This builds the same strict run request the local web app persists and hands
+    it to the one shared execution service, so both entry points produce exactly
+    the same stage identities, artifacts, and provenance. Finalization runs only
+    when the canonical stage report settles every source page. The derived
+    review queue remains diagnostic, and a --pages subset is a resumable slice
+    that is never finalized.
     """
 
     try:
@@ -1882,19 +1660,17 @@ def run_book_command(
             source_pdf, PipelineConfig(run_root=run_root, dpi=dpi)
         )
         page_count = preflight.page_count
-        execute_pages = (
-            None if pages is None else tuple(parse_page_selection(pages, page_count))
-        )
         references = (
             REFERENCE_PAGES
             if reference_pages is None
             else tuple(parse_page_selection(reference_pages, page_count))
         )
-        glossary = _book_glossary(
-            context.run_dir, glossary_json, document_id=context.document_id
-        )
-        decision = _book_decision(
-            decision_json, document_id=context.document_id, page_count=page_count
+        vision_corrective = (
+            None
+            if vision_corrective_config_json is None
+            else VisionCorrectiveConfig.model_validate_json(
+                vision_corrective_config_json.read_text(encoding="utf-8")
+            )
         )
         book_config = BookWorkflowConfig(
             dpi=dpi,
@@ -1927,13 +1703,7 @@ def run_book_command(
                 input_price_per_million_tokens=input_price_per_million_tokens,
                 output_price_per_million_tokens=output_price_per_million_tokens,
             ),
-            vision_corrective=(
-                None
-                if vision_corrective_config_json is None
-                else VisionCorrectiveConfig.model_validate_json(
-                    vision_corrective_config_json.read_text(encoding="utf-8")
-                )
-            ),
+            vision_corrective=vision_corrective,
             zdr=zdr,
             max_output_tokens=max_output_tokens,
             allow_unpriced_model=allow_unpriced_model,
@@ -1942,33 +1712,48 @@ def run_book_command(
             max_page_workers=max_page_workers,
             max_attempts=max_attempts,
         )
-        spec = build_full_book_spec(
-            book_config,
+        # A command-line flag is the operator's explicit acknowledgement; the
+        # request records which choice was acknowledged, never who ran it.
+        acknowledged = not zdr or vision_corrective is not None
+        # One helper owns the auto-included reference prerequisites, so the CLI
+        # and the browser derive exactly the same runnable configuration.
+        request = default_run_request(
             document_id=context.document_id,
             page_count=page_count,
-            glossary=glossary,
-            execute_pages=execute_pages,
+            requested_pages=(
+                None
+                if pages is None
+                else tuple(parse_page_selection(pages, page_count))
+            ),
+            workflow=book_config,
+            privacy=PrivacyAcknowledgement(
+                non_zdr_route_acknowledged=not zdr,
+                bounded_crop_upload_acknowledged=vision_corrective is not None,
+                acknowledged_by=(
+                    "origami-pdf run-book command line" if acknowledged else None
+                ),
+                acknowledged_at=utc_now() if acknowledged else None,
+            ),
+            include_informational_queue_items=include_informational,
+            decision_relative_path=_run_relative_artifact(
+                context.run_dir, decision_json, label="book decision"
+            ),
+            glossary_relative_path=(
+                DEFAULT_GLOSSARY_RELATIVE_PATH
+                if glossary_json is None
+                else _run_relative_artifact(
+                    context.run_dir, glossary_json, label="accepted glossary"
+                )
+            ),
         )
-        worker = BookStageWorker(
-            book_config,
-            spec=spec,
-            run_root=context.run_dir,
-            source_pdf=context.source_copy,
-            glossary=glossary,
-            decision=decision,
-        )
-        report = run_full_book(spec, context.run_dir, worker=worker)
-        # Derive the queue for diagnostics before finalization. The canonical
-        # stage report remains the authority for whether the book is complete.
-        queue = build_review_queue(
-            context.run_dir, include_informational=include_informational
-        )
-        queue_path = review_queue_path(context.run_dir)
-        write_review_queue(queue_path, queue)
+        summary = execute_book_run(context.run_dir, request)
     except (
+        BookServiceError,
         BookWorkflowError,
         FullBookError,
         ReviewQueueError,
+        RunMutationLockError,
+        RunRequestError,
         TranslationError,
     ) as error:
         typer.echo(f"Error: {error}", err=True)
@@ -1976,47 +1761,11 @@ def run_book_command(
     except (OSError, ValueError, PDFError, SourceChangedError, RuntimeError) as error:
         raise _command_error(error, "SOURCE_PDF") from error
 
-    summary = _book_run_summary(
-        context=context,
-        spec=spec,
-        report=report,
-        queue=queue,
-        queue_path=queue_path,
-    )
-    blockers = _book_run_finalization_blockers(report, queue)
+    _echo_json(summary)
+    blockers = summary["blockers"]
     if blockers:
-        summary["blockers"] = blockers
-        _echo_json(summary)
         typer.echo(f"Error: {'; '.join(blockers)}", err=True)
         raise typer.Exit(code=1)
-
-    if execute_pages is not None or tuple(report.completed_pages) != tuple(
-        range(page_count)
-    ):
-        summary["finalization_skipped"] = (
-            "whole-book finalization requires every source page; this invocation "
-            f"settled {len(report.completed_pages)} of {page_count}"
-        )
-        _echo_json(summary)
-        return
-
-    audit_path = context.run_dir / BOOK_ROOT_DIR / BOOK_ARTIFACT_NAME
-    try:
-        audit = finalize_book(
-            context.source_copy, context.run_dir, decision_json=decision_json
-        )
-    except BookError as error:
-        summary["blockers"] = [str(error)]
-        summary["final"] = _book_final_summary(error.artifact, error.artifact_path)
-        _echo_json(summary)
-        typer.echo(f"Error: {error}", err=True)
-        raise typer.Exit(code=1) from error
-    except (OSError, ValueError, RuntimeError) as error:
-        raise _command_error(error, "--decision") from error
-
-    summary["finalized"] = True
-    summary["final"] = _book_final_summary(audit, audit_path)
-    _echo_json(summary)
 
 
 @app.command("review-book")
@@ -2060,7 +1809,7 @@ def review_book_command(
     except (OSError, ValueError, RuntimeError) as error:
         raise _command_error(error, "RUN_DIR") from error
 
-    summary = _review_queue_summary(queue, queue_path)
+    summary = review_queue_summary(queue, queue_path)
     summary["document_id"] = queue.document_id
     summary["generated_at"] = queue.generated_at.isoformat()
     summary["run_directory"] = str(root)

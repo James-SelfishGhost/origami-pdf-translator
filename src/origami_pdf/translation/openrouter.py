@@ -15,6 +15,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     ValidationError,
     field_validator,
     model_validator,
@@ -45,6 +46,10 @@ DEFAULT_OPENROUTER_MODEL = "z-ai/glm-5.2"
 DEFAULT_CORRECTIVE_FALLBACK_MODEL = "openai/gpt-5.6-terra"
 DEFAULT_MAX_OUTPUT_TOKENS = 16_384
 MAX_OUTPUT_TOKENS = 128_000
+#: A generous upper bound on any model context window a run may plan against.
+#: It exists to keep a configured planning limit a sane integer, not to claim a
+#: model supports it.
+MAX_MODEL_CONTEXT_TOKENS = 20_000_000
 MAX_REQUEST_ITEMS = 128
 MAX_ITEM_TEXT_UTF8_BYTES = 16 * 1024
 MAX_REQUEST_TEXT_UTF8_BYTES = 256 * 1024
@@ -195,6 +200,328 @@ def resolve_model_price_policy(
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+", flags=re.IGNORECASE)
 
 ReasoningEffort = Literal["max", "xhigh", "high", "medium", "low", "minimal", "none"]
+
+
+#: Every request records the estimator that produced its planning bound. A native
+#: tokenizer or a changed envelope reserve must ship a new version string, because
+#: this value enters stage configuration and cache identity.
+INPUT_TOKEN_ESTIMATOR_VERSION = "utf8-byte-envelope-v1"
+
+#: One provider chat-template reserve for wrappers the request cannot see.
+CHAT_TEMPLATE_RESERVE_TOKENS = 4_096
+#: Per-message reserve for separators and model-specific role wrappers.
+PER_MESSAGE_RESERVE_TOKENS = 256
+
+#: A strict JSON response needs room for at least one region's object.
+MIN_SCHEMA_RESPONSE_RESERVE_TOKENS = 256
+#: Per-requested-region schema-output reserve used to bound a reasoning budget.
+SCHEMA_RESPONSE_RESERVE_TOKENS_PER_REGION = 256
+
+ReasoningMode = Literal["unavailable", "disabled", "effort", "budget"]
+
+
+class TranslationContextError(TranslationConfigurationError):
+    """One request cannot fit the selected model context window.
+
+    A request builder rechunks and retries a multi-region overflow without
+    truncating content. A single region that still does not fit is an inspectable
+    configuration block, never a silently shortened prompt.
+    """
+
+
+class ReasoningConfig(StrictModel):
+    """Exactly one model stage's reasoning control, serialized as specified.
+
+    * `unavailable` omits the `reasoning` object entirely: a non-reasoning model.
+    * `disabled` sends `effort: "none"` with `exclude: true`.
+    * `effort` sends the exact supported effort with `exclude: true`.
+    * `budget` sends `max_tokens: N` with `exclude: true`.
+    """
+
+    mode: ReasoningMode = "effort"
+    effort: ReasoningEffort | None = "minimal"
+    max_tokens: Annotated[int, Field(ge=1, le=MAX_OUTPUT_TOKENS)] | None = None
+
+    @model_validator(mode="after")
+    def mode_carries_exactly_its_own_setting(self) -> ReasoningConfig:
+        if self.mode in {"unavailable", "disabled"}:
+            if self.effort is not None or self.max_tokens is not None:
+                raise ValueError(
+                    f"{self.mode} reasoning carries no effort or token budget"
+                )
+        elif self.mode == "effort":
+            if self.effort is None or self.max_tokens is not None:
+                raise ValueError("effort reasoning requires exactly a named effort")
+            if self.effort == "none":
+                raise ValueError(
+                    "effort 'none' is the disabled mode; select mode='disabled'"
+                )
+        else:
+            if self.max_tokens is None or self.effort is not None:
+                raise ValueError("budget reasoning requires exactly a token budget")
+        return self
+
+    @property
+    def is_dispatch_default(self) -> bool:
+        """Report the historical default this codebase has always dispatched.
+
+        The default keeps an existing run's request identity stable: only a
+        deliberately changed reasoning control enters cache identity.
+        """
+
+        return self.mode == "effort" and self.effort == "minimal"
+
+    def payload(self) -> dict[str, object] | None:
+        """Return the exact OpenRouter `reasoning` object, or None to omit it."""
+
+        if self.mode == "unavailable":
+            return None
+        if self.mode == "disabled":
+            return {"effort": "none", "exclude": True}
+        if self.mode == "effort":
+            return {"effort": self.effort, "exclude": True}
+        return {"max_tokens": self.max_tokens, "exclude": True}
+
+    def identity(self) -> dict[str, JsonValue]:
+        """Return the canonical identity contribution of this control."""
+
+        return {
+            "effort": self.effort,
+            "max_tokens": self.max_tokens,
+            "mode": self.mode,
+        }
+
+    def validate_output_budget(
+        self, *, max_output_tokens: int, requested_regions: int
+    ) -> None:
+        """Refuse a budget that leaves no room for the strict JSON response."""
+
+        if self.mode != "budget" or self.max_tokens is None:
+            return
+        reserve = schema_response_reserve_tokens(requested_regions)
+        if self.max_tokens + reserve > max_output_tokens:
+            raise TranslationConfigurationError(
+                f"a {self.max_tokens}-token reasoning budget leaves no "
+                f"{reserve}-token schema-response reserve inside "
+                f"{max_output_tokens} output tokens"
+            )
+
+
+#: The control every dispatch used before reasoning became configurable.
+DEFAULT_REASONING_CONFIG = ReasoningConfig()
+
+
+class ModelReasoningCapability(StrictModel):
+    """What a model's metadata says about reasoning, without inventing support."""
+
+    supported: bool = False
+    mandatory: bool = False
+    default_enabled: bool | None = None
+    default_effort: ReasoningEffort | None = None
+    supported_efforts: tuple[ReasoningEffort, ...] = ()
+    supports_max_tokens: bool | None = None
+    # Provider observations may exceed the application's dispatch ceiling.
+    minimum_budget_tokens: (
+        Annotated[int, Field(ge=1, le=MAX_MODEL_CONTEXT_TOKENS)] | None
+    ) = None
+    maximum_budget_tokens: (
+        Annotated[int, Field(ge=1, le=MAX_MODEL_CONTEXT_TOKENS)] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def capability_is_self_consistent(self) -> ModelReasoningCapability:
+        if not self.supported and (
+            self.mandatory
+            or self.default_enabled is True
+            or self.default_effort is not None
+            or self.supported_efforts
+            or self.supports_max_tokens is True
+            or self.minimum_budget_tokens is not None
+            or self.maximum_budget_tokens is not None
+        ):
+            raise ValueError(
+                "an unsupported reasoning capability cannot declare reasoning limits"
+            )
+        efforts = list(self.supported_efforts)
+        if efforts != sorted(set(efforts)):
+            raise ValueError("supported_efforts must be unique and sorted")
+        if (
+            self.default_effort is not None
+            and efforts
+            and self.default_effort not in efforts
+        ):
+            raise ValueError("default_effort must be one of the supported efforts")
+        if self.supports_max_tokens is False and (
+            self.minimum_budget_tokens is not None
+            or self.maximum_budget_tokens is not None
+        ):
+            raise ValueError(
+                "a model without max-token reasoning cannot declare budget limits"
+            )
+        if (
+            self.minimum_budget_tokens is not None
+            and self.maximum_budget_tokens is not None
+            and self.minimum_budget_tokens > self.maximum_budget_tokens
+        ):
+            raise ValueError("minimum_budget_tokens must not exceed the maximum")
+        return self
+
+    def validate_config(self, config: ReasoningConfig) -> None:
+        """Reject only impossible combinations for this model's metadata."""
+
+        if config.mode == "unavailable":
+            if self.supported:
+                raise TranslationConfigurationError(
+                    "the model supports reasoning, so it must not be configured as "
+                    "unavailable"
+                )
+            return
+        if not self.supported:
+            raise TranslationConfigurationError(
+                "the model's metadata reports no reasoning support"
+            )
+        if config.mode == "disabled":
+            if self.mandatory:
+                raise TranslationConfigurationError(
+                    "the model requires reasoning, so it cannot be disabled"
+                )
+            return
+        if config.mode == "effort":
+            if self.supported_efforts and config.effort not in self.supported_efforts:
+                raise TranslationConfigurationError(
+                    f"the model does not support reasoning effort {config.effort!r}; "
+                    f"supported: {list(self.supported_efforts)}"
+                )
+            return
+        if self.supports_max_tokens is False:
+            raise TranslationConfigurationError(
+                "the model's metadata reports no max-token reasoning support"
+            )
+        budget = config.max_tokens
+        assert budget is not None  # guaranteed by ReasoningConfig validation
+        if (
+            self.minimum_budget_tokens is not None
+            and budget < self.minimum_budget_tokens
+        ):
+            raise TranslationConfigurationError(
+                f"a {budget}-token reasoning budget is below the model minimum "
+                f"{self.minimum_budget_tokens}"
+            )
+        if (
+            self.maximum_budget_tokens is not None
+            and budget > self.maximum_budget_tokens
+        ):
+            raise TranslationConfigurationError(
+                f"a {budget}-token reasoning budget is above the model maximum "
+                f"{self.maximum_budget_tokens}"
+            )
+
+
+def schema_response_reserve_tokens(requested_regions: int) -> int:
+    """Return the output reserve one strict response for these regions needs."""
+
+    if requested_regions < 1:
+        raise ValueError("a request must carry at least one region")
+    return max(
+        MIN_SCHEMA_RESPONSE_RESERVE_TOKENS,
+        requested_regions * SCHEMA_RESPONSE_RESERVE_TOKENS_PER_REGION,
+    )
+
+
+def envelope_input_tokens(
+    payload: Mapping[str, object], *, image_tokens: int = 0
+) -> int:
+    """Return the `utf8-byte-envelope-v1` planning bound for one exact payload.
+
+    One token is counted per UTF-8 byte of the canonical context-bearing envelope
+    -- message roles and content, the system prompt, inserted glossary and page
+    context, and the strict response schema -- plus one fixed provider
+    chat-template reserve and one per-message reserve. Image content is counted
+    with the caller's versioned model-specific image-token estimate instead of
+    its base64 bytes. Authentication and routing headers are outside model
+    context, so they are excluded.
+    """
+
+    if image_tokens < 0:
+        raise ValueError("image_tokens must not be negative")
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("a context-bearing payload requires its messages")
+    context: dict[str, object] = {
+        "messages": [_context_message(message) for message in messages]
+    }
+    response_format = payload.get("response_format")
+    if response_format is not None:
+        context["response_format"] = response_format
+    canonical = json.dumps(
+        context,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return (
+        len(canonical)
+        + CHAT_TEMPLATE_RESERVE_TOKENS
+        + PER_MESSAGE_RESERVE_TOKENS * len(messages)
+        + image_tokens
+    )
+
+
+def _context_message(message: object) -> object:
+    """Return one message with image payload bytes excluded from the bound."""
+
+    if not isinstance(message, Mapping):
+        raise TypeError("every chat message must be an object")
+    content = message.get("content")
+    if not isinstance(content, list):
+        return dict(message)
+    parts: list[object] = []
+    for part in content:
+        if isinstance(part, Mapping) and part.get("type") == "image_url":
+            # Base64 image bytes are never context tokens; the caller's versioned
+            # image estimate covers them.
+            parts.append({"type": "image_url"})
+            continue
+        parts.append(part)
+    return {**message, "content": parts}
+
+
+def request_fits_context(
+    payload: Mapping[str, object],
+    *,
+    max_output_tokens: int,
+    request_context_limit_tokens: int | None,
+    image_tokens: int = 0,
+) -> bool:
+    """Report whether this exact payload plus its output ceiling fits the window."""
+
+    if request_context_limit_tokens is None:
+        return True
+    planned = envelope_input_tokens(payload, image_tokens=image_tokens)
+    return planned + max_output_tokens <= request_context_limit_tokens
+
+
+def validate_context_limit(
+    *, request_context_limit_tokens: int | None, max_output_tokens: int
+) -> None:
+    """Refuse an output reservation that leaves no input context at all."""
+
+    if request_context_limit_tokens is None:
+        return
+    if (
+        not isinstance(request_context_limit_tokens, int)
+        or isinstance(request_context_limit_tokens, bool)
+        or request_context_limit_tokens < 1
+    ):
+        raise TranslationConfigurationError(
+            "request_context_limit_tokens must be a positive integer"
+        )
+    if max_output_tokens >= request_context_limit_tokens:
+        raise TranslationContextError(
+            f"an output reservation of {max_output_tokens} tokens leaves no input "
+            f"context inside a {request_context_limit_tokens}-token window"
+        )
 
 
 class _ModelResult(BaseModel):
@@ -379,6 +706,167 @@ def _review_system_prompt(prompt_version: str) -> str:
     )
 
 
+def _translation_system_prompt(prompt_version: str) -> str:
+    return (
+        "Translate Japanese origami instructions into concise, faithful English. "
+        "Return exactly one result for each supplied region_id. Every item has a "
+        "preserve_tokens list: copy each listed string verbatim into english, and "
+        "never spell a numeric preserve token as a word. Preserve fold direction, "
+        "layer counts, and sequence. Use only accepted glossary entries as binding. "
+        "In glossary_terms, report only the exact Japanese source_term or "
+        "normalized_variant used; never report an English glossary rendering. "
+        "Each item may include normalized layout geometry and orientation: "
+        "keep physically small or vertical labels especially compact without "
+        "dropping meaning. If faithful English cannot be compact, set "
+        "needs_review=true. Report ambiguity instead of guessing; any "
+        "ambiguity or low confidence must set needs_review=true. Reason "
+        "internally but do not emit analysis, deliberation, commentary, or "
+        "repeated text. Emit the JSON immediately, use a short review reason "
+        "when uncertain, and stop after exactly one result for every "
+        "requested region_id. "
+        f"Prompt version: {prompt_version}."
+    )
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _prompt_glossary(glossary: Sequence[GlossaryEntry]) -> list[dict[str, object]]:
+    return [
+        {
+            "source_term": entry.source_term,
+            "normalized_variants": entry.normalized_variants,
+            "english": entry.english,
+            **(
+                {"part_of_speech": entry.part_of_speech}
+                if entry.part_of_speech is not None
+                else {}
+            ),
+        }
+        for entry in glossary
+    ]
+
+
+def _translation_request_text(request: TranslationRequest) -> str:
+    request_content = request.model_dump(
+        mode="json", exclude={"image_data_urls", "glossary"}
+    )
+    request_content["glossary"] = _prompt_glossary(request.glossary)
+    return _canonical_json(request_content)
+
+
+def _review_request_text(request: TranslationReviewRequest) -> str:
+    request_content = request.model_dump(mode="json", exclude={"glossary"})
+    request_content["glossary"] = _prompt_glossary(request.glossary)
+    return _canonical_json(request_content)
+
+
+def _json_schema_format(name: str, schema: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {"name": name, "strict": True, "schema": schema},
+    }
+
+
+def translation_context_payload(
+    request: TranslationRequest, *, prompt_version: str, text: str | None = None
+) -> dict[str, object]:
+    """Return the exact context-bearing envelope a translation dispatch sends.
+
+    Planning and dispatch share this builder, so a chunk sized against the
+    context bound can never be assembled differently on the wire.
+    """
+
+    request_text = _translation_request_text(request) if text is None else text
+    user_content: str | list[dict[str, object]]
+    if request.image_data_urls:
+        user_content = [{"type": "text", "text": request_text}]
+        user_content.extend(
+            {"type": "image_url", "image_url": {"url": image_data_url}}
+            for image_data_url in request.image_data_urls
+        )
+    else:
+        user_content = request_text
+    return {
+        "messages": [
+            {"role": "system", "content": _translation_system_prompt(prompt_version)},
+            {"role": "user", "content": user_content},
+        ],
+        "response_format": _json_schema_format(
+            "origami_translation_batch", _ModelBatch.model_json_schema()
+        ),
+    }
+
+
+def review_context_payload(
+    request: TranslationReviewRequest, *, prompt_version: str, text: str | None = None
+) -> dict[str, object]:
+    """Return the exact context-bearing envelope a review dispatch sends."""
+
+    request_text = _review_request_text(request) if text is None else text
+    return {
+        "messages": [
+            {"role": "system", "content": _review_system_prompt(prompt_version)},
+            {"role": "user", "content": request_text},
+        ],
+        "response_format": _json_schema_format(
+            "origami_translation_review", _ModelReviewBatch.model_json_schema()
+        ),
+    }
+
+
+def translation_context_tokens(
+    request: TranslationRequest, *, prompt_version: str, image_tokens: int = 0
+) -> int:
+    """Return the versioned planning bound for one translation request.
+
+    No API key is required: a builder can size every chunk before deciding
+    whether any network call is needed at all.
+    """
+
+    return envelope_input_tokens(
+        translation_context_payload(request, prompt_version=prompt_version),
+        image_tokens=image_tokens,
+    )
+
+
+def review_context_tokens(
+    request: TranslationReviewRequest, *, prompt_version: str
+) -> int:
+    """Return the versioned planning bound for one semantic-review request."""
+
+    return envelope_input_tokens(
+        review_context_payload(request, prompt_version=prompt_version)
+    )
+
+
+#: Provider wording for a pre-generation context-length refusal. Any other 4xx
+#: stays an ordinary HTTP error, so a narrower retry is never attempted for a
+#: failure a smaller request cannot fix.
+_CONTEXT_LENGTH_REJECTION_RE = re.compile(
+    r"context[_\s-]?length|maximum context|context window|too many (?:input )?tokens"
+    r"|prompt is too long|reduce the length of the messages",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_context_length_rejection(status_code: int, detail: str | None) -> bool:
+    """Report a provider refusal that only a narrower request can resolve."""
+
+    if status_code not in {400, 413, 422}:
+        return False
+    return (
+        detail is not None and _CONTEXT_LENGTH_REJECTION_RE.search(detail) is not None
+    )
+
+
 class OpenRouterTranslator:
     def __init__(
         self,
@@ -389,7 +877,9 @@ class OpenRouterTranslator:
         timeout: float = 60.0,
         zdr: bool = True,
         max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-        reasoning_effort: ReasoningEffort | None = "minimal",
+        reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+        reasoning_capability: ModelReasoningCapability | None = None,
+        request_context_limit_tokens: int | None = None,
         allow_unpriced_model: bool = False,
         price_policy: ModelPricePolicy | None = None,
         allow_image_upload: bool = False,
@@ -431,6 +921,18 @@ class OpenRouterTranslator:
             raise TranslationConfigurationError(
                 "price_policy must be a ModelPricePolicy"
             )
+        if not isinstance(reasoning, ReasoningConfig):
+            raise TranslationConfigurationError("reasoning must be a ReasoningConfig")
+        if reasoning_capability is not None:
+            if not isinstance(reasoning_capability, ModelReasoningCapability):
+                raise TranslationConfigurationError(
+                    "reasoning_capability must be a ModelReasoningCapability"
+                )
+            reasoning_capability.validate_config(reasoning)
+        validate_context_limit(
+            request_context_limit_tokens=request_context_limit_tokens,
+            max_output_tokens=max_tokens,
+        )
 
         resolved_price_policy = resolve_model_price_policy(
             model,
@@ -446,7 +948,9 @@ class OpenRouterTranslator:
         self._client = client or httpx.Client(timeout=timeout)
         self._owns_client = client is None
         self.max_tokens = max_tokens
-        self.reasoning_effort = reasoning_effort
+        self.reasoning = reasoning
+        self.reasoning_capability = reasoning_capability
+        self.request_context_limit_tokens = request_context_limit_tokens
         self.price_policy = resolved_price_policy
         self._monotonic = monotonic or time.perf_counter
         self.allow_image_upload = allow_image_upload
@@ -526,6 +1030,11 @@ class OpenRouterTranslator:
             message = f"OpenRouter HTTP {response.status_code}"
             if provider_detail:
                 message += f": {provider_detail}"
+            if _is_context_length_rejection(response.status_code, provider_detail):
+                # The provider refused the exact request before generating
+                # anything, so its builder may retry narrower chunks. Nothing is
+                # truncated and no generation was billed.
+                raise TranslationContextError(self._sanitize(message))
             raise TranslationHTTPError(response.status_code, self._sanitize(message))
         if isinstance(body, Mapping) and body.get("error") is not None:
             detail = self._provider_error_detail(body)
@@ -538,53 +1047,12 @@ class OpenRouterTranslator:
             raise TranslationSchemaError("OpenRouter response must be a JSON object")
         return body
 
-    @staticmethod
-    def _canonical_json(value: object) -> str:
-        return json.dumps(
-            value,
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
+    def _chat_payload(self, context: Mapping[str, object]) -> dict[str, object]:
+        """Wrap one context-bearing envelope in its routing and output settings."""
 
-    @staticmethod
-    def _prompt_glossary(glossary: Sequence[GlossaryEntry]) -> list[dict[str, object]]:
-        return [
-            {
-                "source_term": entry.source_term,
-                "normalized_variants": entry.normalized_variants,
-                "english": entry.english,
-                **(
-                    {"part_of_speech": entry.part_of_speech}
-                    if entry.part_of_speech is not None
-                    else {}
-                ),
-            }
-            for entry in glossary
-        ]
-
-    def _request_text(self, request: TranslationRequest) -> str:
-        request_content = request.model_dump(
-            mode="json", exclude={"image_data_urls", "glossary"}
-        )
-        request_content["glossary"] = self._prompt_glossary(request.glossary)
-        return self._canonical_json(request_content)
-
-    def _chat_payload(
-        self,
-        *,
-        system_prompt: str,
-        user_content: str | list[dict[str, object]],
-        schema_name: str,
-        schema: Mapping[str, object],
-    ) -> dict[str, object]:
         payload: dict[str, object] = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
+            **context,
             "provider": {
                 "zdr": self.zdr,
                 "require_parameters": True,
@@ -595,60 +1063,21 @@ class OpenRouterTranslator:
                 },
             },
             "max_tokens": self.max_tokens,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema_name,
-                    "strict": True,
-                    "schema": schema,
-                },
-            },
             "temperature": 0.0,
             "stream": False,
         }
-        if self.reasoning_effort is not None:
-            payload["reasoning"] = {
-                "effort": self.reasoning_effort,
-                "exclude": True,
-            }
+        reasoning = self.reasoning.payload()
+        if reasoning is not None:
+            payload["reasoning"] = reasoning
         return payload
 
     def _request_payload(
         self, request: TranslationRequest, text: str
     ) -> dict[str, object]:
-        user_content: str | list[dict[str, object]]
-        if request.image_data_urls:
-            user_content = [{"type": "text", "text": text}]
-            user_content.extend(
-                {"type": "image_url", "image_url": {"url": image_data_url}}
-                for image_data_url in request.image_data_urls
-            )
-        else:
-            user_content = text
-
         return self._chat_payload(
-            system_prompt=(
-                "Translate Japanese origami instructions into concise, faithful English. "
-                "Return exactly one result for each supplied region_id. Every item has a "
-                "preserve_tokens list: copy each listed string verbatim into english, and "
-                "never spell a numeric preserve token as a word. Preserve fold direction, "
-                "layer counts, and sequence. Use only accepted glossary entries as binding. "
-                "In glossary_terms, report only the exact Japanese source_term or "
-                "normalized_variant used; never report an English glossary rendering. "
-                "Each item may include normalized layout geometry and orientation: "
-                "keep physically small or vertical labels especially compact without "
-                "dropping meaning. If faithful English cannot be compact, set "
-                "needs_review=true. Report ambiguity instead of guessing; any "
-                "ambiguity or low confidence must set needs_review=true. Reason "
-                "internally but do not emit analysis, deliberation, commentary, or "
-                "repeated text. Emit the JSON immediately, use a short review reason "
-                "when uncertain, and stop after exactly one result for every "
-                "requested region_id. "
-                f"Prompt version: {self.prompt_version}."
-            ),
-            user_content=user_content,
-            schema_name="origami_translation_batch",
-            schema=_ModelBatch.model_json_schema(),
+            translation_context_payload(
+                request, prompt_version=self.prompt_version, text=text
+            )
         )
 
     def _validate_item_limits(self, request: TranslationRequest) -> None:
@@ -679,15 +1108,43 @@ class OpenRouterTranslator:
                 "approves the route and source packet"
             )
         self._validate_item_limits(request)
-        request_text = self._request_text(request)
+        self.reasoning.validate_output_budget(
+            max_output_tokens=self.max_tokens,
+            requested_regions=len(request.items),
+        )
+        request_text = _translation_request_text(request)
         self._validate_request_text_limit(request_text)
         payload = self._request_payload(request, request_text)
+        self._enforce_context_limit(payload, len(request.items))
         payload_bytes = self._serialized_payload(payload)
         estimated_cost = self._estimated_payload_cost(payload_bytes)
         return payload_bytes, estimated_cost
 
+    def _enforce_context_limit(
+        self, payload: Mapping[str, object], regions: int
+    ) -> None:
+        """Refuse a planned request that cannot fit the selected context window.
+
+        This is a planning bound, never a truncation switch: an oversized request
+        is rechunked by its builder, and a one-region overflow is a configuration
+        block a reviewer can inspect.
+        """
+
+        limit = self.request_context_limit_tokens
+        if limit is None:
+            return
+        planned = envelope_input_tokens(payload)
+        if planned + self.max_tokens <= limit:
+            return
+        raise TranslationContextError(
+            f"{regions} region(s) plan {planned} input tokens plus "
+            f"{self.max_tokens} output tokens, which exceeds the "
+            f"{limit}-token context limit for {self.model} "
+            f"({INPUT_TOKEN_ESTIMATOR_VERSION})"
+        )
+
     def _serialized_payload(self, payload: Mapping[str, object]) -> bytes:
-        return self._canonical_json(payload).encode("utf-8")
+        return _canonical_json(payload).encode("utf-8")
 
     def _estimated_payload_cost(self, payload_bytes: bytes) -> float:
         input_token_upper_bound = len(payload_bytes)
@@ -864,19 +1321,23 @@ class OpenRouterTranslator:
             prompt_version=self.prompt_version,
         )
 
-    def _usage(self, body: Mapping[str, object]) -> UsageMetadata | None:
+    def _usage(self, body: Mapping[str, object]) -> UsageMetadata:
         raw = body.get("usage")
         if raw is None:
-            return None
+            return UsageMetadata(requests=1)
         if not isinstance(raw, dict):
             raise TranslationSchemaError("OpenRouter response usage must be an object")
         try:
             return UsageMetadata(
+                requests=1,
                 prompt_tokens=self._optional_nonnegative_int(raw, "prompt_tokens"),
                 completion_tokens=self._optional_nonnegative_int(
                     raw, "completion_tokens"
                 ),
                 total_tokens=self._optional_nonnegative_int(raw, "total_tokens"),
+                # Reported reasoning tokens only. An absent value stays unknown
+                # instead of being estimated from the visible completion.
+                reasoning_tokens=self._reported_reasoning_tokens(raw),
                 cost=self._optional_nonnegative_number(raw, "cost"),
             )
         except ValidationError as exc:
@@ -884,12 +1345,38 @@ class OpenRouterTranslator:
                 self._sanitize(f"OpenRouter usage metadata failed validation: {exc}")
             ) from None
 
+    def _reported_reasoning_tokens(self, raw: Mapping[str, object]) -> int | None:
+        details = raw.get("completion_tokens_details")
+        if details is None:
+            return None
+        if not isinstance(details, Mapping):
+            raise TranslationSchemaError(
+                "OpenRouter completion_tokens_details must be an object"
+            )
+        return self._optional_nonnegative_int(details, "reasoning_tokens")
+
     def _cost(
         self, body: Mapping[str, object], usage: UsageMetadata | None
     ) -> float | None:
+        """Return measured provider cost, or the priced completion as a fallback.
+
+        Measured cost always wins. Fallback estimation prices the complete
+        completion-token count -- reasoning included, because a provider bills
+        reasoning as output -- at this run's output rate.
+        """
+
         if "cost" in body:
             return self._optional_nonnegative_number(body, "cost")
-        return usage.cost if usage is not None else None
+        if usage is None:
+            return None
+        if usage.cost is not None:
+            return usage.cost
+        if usage.prompt_tokens is None or usage.completion_tokens is None:
+            return None
+        return (
+            usage.prompt_tokens * self.price_policy.input_usd_per_million_tokens
+            + usage.completion_tokens * self.price_policy.output_usd_per_million_tokens
+        ) / 1_000_000
 
     def _provider_error_detail(self, body: object) -> str | None:
         if not isinstance(body, Mapping):
@@ -976,7 +1463,9 @@ class OpenRouterSemanticReviewer(OpenRouterTranslator):
         timeout: float = 60.0,
         zdr: bool = True,
         max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-        reasoning_effort: ReasoningEffort | None = "minimal",
+        reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
+        reasoning_capability: ModelReasoningCapability | None = None,
+        request_context_limit_tokens: int | None = None,
         allow_unpriced_model: bool = False,
         price_policy: ModelPricePolicy | None = None,
         monotonic: Callable[[], float] | None = None,
@@ -988,7 +1477,9 @@ class OpenRouterSemanticReviewer(OpenRouterTranslator):
             timeout=timeout,
             zdr=zdr,
             max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
+            reasoning=reasoning,
+            reasoning_capability=reasoning_capability,
+            request_context_limit_tokens=request_context_limit_tokens,
             allow_unpriced_model=allow_unpriced_model,
             price_policy=price_policy,
             allow_image_upload=False,
@@ -1050,20 +1541,22 @@ class OpenRouterSemanticReviewer(OpenRouterTranslator):
                     f"reviewed text for region {item.region_id} exceeds the "
                     f"{MAX_ITEM_TEXT_UTF8_BYTES}-byte limit"
                 )
-        request_content = request.model_dump(mode="json", exclude={"glossary"})
-        request_content["glossary"] = self._prompt_glossary(request.glossary)
-        request_text = self._canonical_json(request_content)
+        self.reasoning.validate_output_budget(
+            max_output_tokens=self.max_tokens,
+            requested_regions=len(request.items),
+        )
+        request_text = _review_request_text(request)
         if len(request_text.encode("utf-8")) > MAX_REQUEST_TEXT_UTF8_BYTES:
             raise TranslationConfigurationError(
                 "serialized review text exceeds the "
                 f"{MAX_REQUEST_TEXT_UTF8_BYTES}-byte limit"
             )
         payload = self._chat_payload(
-            system_prompt=_review_system_prompt(self.prompt_version),
-            user_content=request_text,
-            schema_name="origami_translation_review",
-            schema=_ModelReviewBatch.model_json_schema(),
+            review_context_payload(
+                request, prompt_version=self.prompt_version, text=request_text
+            )
         )
+        self._enforce_context_limit(payload, len(request.items))
         payload_bytes = self._serialized_payload(payload)
         return payload_bytes, self._estimated_payload_cost(payload_bytes)
 

@@ -30,9 +30,16 @@ class PageProgressState(StrEnum):
 
 
 class RunProgressState(StrEnum):
-    """Aggregate state for the selected run."""
+    """Aggregate state for the selected run.
+
+    ``INCOMPLETE`` describes a run whose selected work is unsettled but
+    resumable: it is a legitimate report state and is deliberately never a
+    persisted progress state, because a progress artifact is either running or
+    finalized.
+    """
 
     RUNNING = "running"
+    INCOMPLETE = "incomplete"
     COMPLETE = "complete"
     NEEDS_REVIEW = "needs_review"
     FAILED = "failed"
@@ -104,6 +111,10 @@ class RunProgress(StrictModel):
             for page in self.pages
         ):
             raise ValueError("page timestamps must fall within the run timestamps")
+        if self.status is RunProgressState.INCOMPLETE:
+            raise ValueError(
+                "progress records a running or finalized run, never an incomplete one"
+            )
         if self.status is not RunProgressState.RUNNING and {
             page.state for page in self.pages
         } & {PageProgressState.PENDING, PageProgressState.RUNNING}:
@@ -261,8 +272,8 @@ def finalize_progress(
     ):
         raise ValueError("cannot finalize progress while pages are unfinished")
     states = {page.state for page in progress.pages}
-    if final_status is RunProgressState.RUNNING:
-        raise ValueError("final progress status cannot be running")
+    if final_status in {RunProgressState.RUNNING, RunProgressState.INCOMPLETE}:
+        raise ValueError(f"final progress status cannot be {final_status}")
     if final_status is not None:
         status = final_status
     elif PageProgressState.FAILED in states:

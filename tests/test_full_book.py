@@ -14,8 +14,10 @@ from origami_pdf.full_book import (
     LEDGER_ARTIFACT_NAME,
     REPORT_ARTIFACT_NAME,
     BookStage,
+    FullBookCancelled,
     FullBookError,
     FullBookLedger,
+    FullBookRunReport,
     FullBookRunSpec,
     PageLedger,
     StageConfiguration,
@@ -1492,3 +1494,447 @@ def test_stage_outcome_rejects_incoherent_results(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         StageOutcome(**outcome)  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- #
+# Cooperative stop and restricted stage dispatch
+# --------------------------------------------------------------------------- #
+
+
+class FakeCancellation:
+    """One cooperative stop signal that records every poll."""
+
+    def __init__(self, *, cancelled: bool = False) -> None:
+        self._cancelled = cancelled
+        self.polls = 0
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def is_cancelled(self) -> bool:
+        self.polls += 1
+        return self._cancelled
+
+
+def test_an_already_cancelled_signal_submits_no_page_stage(tmp_path: Path) -> None:
+    spec = make_spec(page_count=3)
+    log: list[StageKey] = []
+
+    report = run_full_book(
+        spec,
+        tmp_path,
+        worker=recording_worker(log),
+        clock=lambda: NOW,
+        cancellation=FakeCancellation(cancelled=True),
+    )
+
+    assert log == []
+    assert report.status is RunProgressState.INCOMPLETE
+    assert report.cancelled is True
+    assert report.incomplete_pages == (0, 1, 2)
+    assert report.completed_pages == ()
+    ledger = read_ledger(tmp_path / LEDGER_ARTIFACT_NAME)
+    assert all(
+        entry.state is StageState.PENDING and entry.attempts == 0
+        for page in ledger.pages
+        for entry in page.stages
+    )
+    # A stopped invocation never finalizes the aggregate progress artifact.
+    progress = read_progress(tmp_path / PROGRESS_ARTIFACT_NAME)
+    assert progress.status is RunProgressState.RUNNING
+    assert progress.result_artifact is None
+
+
+def test_the_outer_scheduler_stops_submitting_after_the_stop_signal(
+    tmp_path: Path,
+) -> None:
+    spec = make_spec(page_count=4, stages=(BookStage.OCR,))
+    log: list[StageKey] = []
+    cancellation = FakeCancellation()
+
+    def hook(task: StageTask) -> None:
+        # The first page settles and persists; nothing after it is submitted.
+        cancellation.cancel()
+
+    report = run_full_book(
+        spec,
+        tmp_path,
+        worker=recording_worker(log, hook=hook),
+        clock=lambda: NOW,
+        cancellation=cancellation,
+    )
+
+    assert log == [(0, BookStage.OCR)]
+    assert report.status is RunProgressState.INCOMPLETE
+    assert report.cancelled is True
+    assert report.completed_pages == (0,)
+    assert report.incomplete_pages == (1, 2, 3)
+    assert ledger_entry(tmp_path, 0, BookStage.OCR).state is StageState.COMPLETE
+    for pending in (1, 2, 3):
+        entry = ledger_entry(tmp_path, pending, BookStage.OCR)
+        assert entry.state is StageState.PENDING
+        assert entry.attempts == 0
+
+
+def test_inner_dispatch_cancellation_leaves_its_entry_pending(tmp_path: Path) -> None:
+    spec = make_spec(page_count=1)
+    log: list[StageKey] = []
+
+    def worker(task: StageTask) -> StageOutcome:
+        log.append((task.page_index, task.stage))
+        if task.stage is BookStage.TRANSLATE:
+            raise FullBookCancelled("stopped before dispatching the batch")
+        return StageOutcome(
+            status=StageOutcomeStatus.COMPLETE, output_artifact=write_output(task)
+        )
+
+    report = run_full_book(
+        spec,
+        tmp_path,
+        worker=worker,
+        clock=lambda: NOW,
+        cancellation=FakeCancellation(),
+    )
+
+    assert log == [(0, BookStage.OCR), (0, BookStage.TRANSLATE)]
+    # The stopped stage is not a failure and did not spend its bounded attempt.
+    translate = ledger_entry(tmp_path, 0, BookStage.TRANSLATE)
+    assert translate.state is StageState.PENDING
+    assert translate.attempts == 0
+    assert translate.detail is None
+    assert report.status is RunProgressState.INCOMPLETE
+    assert report.failures == ()
+    assert report.incomplete_pages == (0,)
+
+
+def test_inner_dispatch_cancellation_keeps_a_failure_from_the_same_invocation(
+    tmp_path: Path,
+) -> None:
+    spec = make_spec(
+        page_count=1,
+        stages=(BookStage.TRANSLATE,),
+        max_attempts=3,
+    )
+    dispatcher_attempts: list[int] = []
+    provider_attempts: list[int] = []
+
+    def provider_call(task: StageTask) -> StageOutcome:
+        provider_attempts.append(task.attempt)
+        return StageOutcome(
+            status=StageOutcomeStatus.FAILED,
+            detail="first billable provider attempt failed",
+            retryable=True,
+        )
+
+    def dispatcher(task: StageTask) -> StageOutcome:
+        dispatcher_attempts.append(task.attempt)
+        if task.attempt == 2:
+            raise FullBookCancelled("stopped before invoking the provider")
+        return provider_call(task)
+
+    report = run_full_book(
+        spec,
+        tmp_path,
+        worker=dispatcher,
+        clock=lambda: NOW,
+        cancellation=FakeCancellation(),
+    )
+
+    entry = ledger_entry(tmp_path, 0, BookStage.TRANSLATE)
+    assert dispatcher_attempts == [1, 2]
+    assert provider_attempts == [1]
+    assert report.executed_attempts == 1
+    assert entry.state is StageState.FAILED
+    assert entry.attempts == 1
+    assert entry.input_identity == page_input_identity(spec, 0)
+    assert entry.config_identity == stage_config_identity(spec, BookStage.TRANSLATE)
+    assert entry.detail == "first billable provider attempt failed"
+    assert entry.retryable is True
+
+
+def test_inner_dispatch_cancellation_restores_prior_retry_evidence(
+    tmp_path: Path,
+) -> None:
+    spec = make_spec(
+        page_count=1,
+        stages=(BookStage.TRANSLATE,),
+        max_attempts=3,
+    )
+    prior_at = datetime(2026, 8, 16, 11, 0, tzinfo=UTC)
+    prior = StageEntry(
+        stage=BookStage.TRANSLATE,
+        state=StageState.FAILED,
+        attempts=2,
+        updated_at=prior_at,
+        input_identity=page_input_identity(spec, 0),
+        config_identity=stage_config_identity(spec, BookStage.TRANSLATE),
+        detail="second billable provider attempt failed",
+        retryable=True,
+    )
+    write_ledger(
+        tmp_path / LEDGER_ARTIFACT_NAME,
+        replace_entry(create_ledger(spec, clock=lambda: prior_at), 0, prior),
+    )
+    dispatcher_attempts: list[int] = []
+    provider_attempts: list[int] = []
+
+    def provider_call(task: StageTask) -> StageOutcome:
+        provider_attempts.append(task.attempt)
+        return StageOutcome(
+            status=StageOutcomeStatus.FAILED,
+            detail="provider attempt failed",
+            retryable=True,
+        )
+
+    def stopped_dispatcher(task: StageTask) -> StageOutcome:
+        dispatcher_attempts.append(task.attempt)
+        if task.attempt == 3:
+            raise FullBookCancelled("stopped before invoking the provider")
+        return provider_call(task)
+
+    cancelled = run_full_book(
+        spec,
+        tmp_path,
+        worker=stopped_dispatcher,
+        clock=lambda: NOW,
+        cancellation=FakeCancellation(),
+    )
+
+    assert dispatcher_attempts == [3]
+    assert provider_attempts == []
+    assert cancelled.executed_attempts == 0
+    assert ledger_entry(tmp_path, 0, BookStage.TRANSLATE) == prior
+
+    resumed_attempts: list[int] = []
+
+    def exhaust_allowance(task: StageTask) -> StageOutcome:
+        resumed_attempts.append(task.attempt)
+        return StageOutcome(
+            status=StageOutcomeStatus.FAILED,
+            detail="final allowed provider attempt failed",
+            retryable=True,
+        )
+
+    resumed = run_full_book(
+        spec,
+        tmp_path,
+        worker=exhaust_allowance,
+        clock=lambda: NOW,
+    )
+
+    exhausted = ledger_entry(tmp_path, 0, BookStage.TRANSLATE)
+    assert resumed_attempts == [3]
+    assert resumed.executed_attempts == 1
+    assert exhausted.attempts == spec.max_attempts
+    assert exhausted.detail == "final allowed provider attempt failed"
+    assert exhausted.retryable is True
+
+    overrun_attempts: list[int] = []
+
+    def exceed_allowance(task: StageTask) -> StageOutcome:
+        overrun_attempts.append(task.attempt)
+        return StageOutcome(
+            status=StageOutcomeStatus.FAILED,
+            detail="attempt beyond configured allowance",
+            retryable=True,
+        )
+
+    overrun = run_full_book(
+        spec,
+        tmp_path,
+        worker=exceed_allowance,
+        clock=lambda: NOW,
+    )
+
+    assert overrun_attempts == []
+    assert overrun.executed_attempts == 0
+    assert ledger_entry(tmp_path, 0, BookStage.TRANSLATE) == exhausted
+
+
+def test_cancellation_never_spends_a_second_bounded_attempt(tmp_path: Path) -> None:
+    spec = make_spec(page_count=1, stages=(BookStage.OCR,), max_attempts=3)
+    log: list[StageKey] = []
+    cancellation = FakeCancellation()
+
+    def worker(task: StageTask) -> StageOutcome:
+        log.append((task.page_index, task.stage))
+        cancellation.cancel()
+        return StageOutcome(
+            status=StageOutcomeStatus.FAILED, detail="transport blip", retryable=True
+        )
+
+    report = run_full_book(
+        spec,
+        tmp_path,
+        worker=worker,
+        clock=lambda: NOW,
+        cancellation=cancellation,
+    )
+
+    # The settled attempt is real evidence and is kept, but the stop signal
+    # denies the retryable failure its next bounded attempt.
+    assert log == [(0, BookStage.OCR)]
+    entry = ledger_entry(tmp_path, 0, BookStage.OCR)
+    assert entry.state is StageState.FAILED
+    assert entry.attempts == 1
+    assert entry.retryable is True
+    assert report.status is RunProgressState.FAILED
+    assert report.cancelled is True
+    assert report.incomplete_pages == ()
+    # A stopped invocation never finalizes the operational progress artifact.
+    assert read_progress(tmp_path / PROGRESS_ARTIFACT_NAME).status is (
+        RunProgressState.RUNNING
+    )
+
+
+def test_a_dispatched_stage_prefix_leaves_later_stages_pending(tmp_path: Path) -> None:
+    spec = make_spec(page_count=2)
+    log: list[StageKey] = []
+
+    report = run_full_book(
+        spec,
+        tmp_path,
+        worker=recording_worker(log),
+        clock=lambda: NOW,
+        stages=(BookStage.OCR,),
+    )
+
+    assert sorted(log) == [(0, BookStage.OCR), (1, BookStage.OCR)]
+    assert report.status is RunProgressState.INCOMPLETE
+    assert report.cancelled is False
+    assert report.dispatched_stages == (BookStage.OCR,)
+    assert report.incomplete_pages == (0, 1)
+    assert report.completed_pages == ()
+    for page_index in (0, 1):
+        assert ledger_entry(tmp_path, page_index, BookStage.OCR).state is (
+            StageState.COMPLETE
+        )
+        translate = ledger_entry(tmp_path, page_index, BookStage.TRANSLATE)
+        assert translate.state is StageState.PENDING
+        assert translate.attempts == 0
+    assert read_progress(tmp_path / PROGRESS_ARTIFACT_NAME).status is (
+        RunProgressState.RUNNING
+    )
+
+
+def test_resuming_a_prefix_dispatch_reuses_it_and_completes(tmp_path: Path) -> None:
+    spec = make_spec(page_count=2)
+    first: list[StageKey] = []
+    run_full_book(
+        spec,
+        tmp_path,
+        worker=recording_worker(first),
+        clock=lambda: NOW,
+        stages=(BookStage.OCR,),
+    )
+
+    second: list[StageKey] = []
+    report = run_full_book(
+        spec, tmp_path, worker=recording_worker(second), clock=lambda: NOW
+    )
+
+    # The already-settled prefix is reused instead of replayed.
+    assert sorted(second) == [(0, BookStage.TRANSLATE), (1, BookStage.TRANSLATE)]
+    assert report.status is RunProgressState.COMPLETE
+    assert report.completed_pages == (0, 1)
+    assert report.incomplete_pages == ()
+    assert report.reused_stages == 2
+
+
+@pytest.mark.parametrize(
+    ("stages", "match"),
+    [
+        ((), "at least one configured stage"),
+        ((BookStage.TRANSLATE,), "leading prefix"),
+        ((BookStage.TRANSLATE, BookStage.OCR), "leading prefix"),
+    ],
+)
+def test_dispatch_rejects_a_stage_selection_that_is_not_a_prefix(
+    tmp_path: Path, stages: tuple[BookStage, ...], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        run_full_book(
+            make_spec(),
+            tmp_path,
+            worker=recording_worker([]),
+            clock=lambda: NOW,
+            stages=stages,
+        )
+
+
+def test_a_settled_failure_is_not_reported_as_unsettled_work(tmp_path: Path) -> None:
+    spec = make_spec(page_count=2, max_attempts=1)
+    report = run_full_book(
+        spec,
+        tmp_path,
+        worker=recording_worker([], fail={(1, BookStage.OCR): 1}),
+        clock=lambda: NOW,
+    )
+
+    # Page 1's translate entry stays pending behind recorded evidence, which is
+    # a settled failure rather than interrupted work.
+    assert ledger_entry(tmp_path, 1, BookStage.TRANSLATE).state is StageState.PENDING
+    assert report.status is RunProgressState.FAILED
+    assert report.incomplete_pages == ()
+    assert report.completed_pages == (0,)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        (
+            {
+                "status": RunProgressState.COMPLETE,
+                "completed_pages": (0,),
+                "incomplete_pages": (1,),
+            },
+            "unsettled selected pages must match an incomplete run",
+        ),
+        (
+            {"status": RunProgressState.INCOMPLETE, "completed_pages": (0, 1)},
+            "unsettled selected pages must match an incomplete run",
+        ),
+        (
+            {
+                "status": RunProgressState.INCOMPLETE,
+                "completed_pages": (0,),
+                "incomplete_pages": (0,),
+            },
+            "both completed and incomplete",
+        ),
+        (
+            {
+                "status": RunProgressState.FAILED,
+                "completed_pages": (),
+                "incomplete_pages": (1,),
+            },
+            "unsettled selected pages must match an incomplete run",
+        ),
+        (
+            {"status": RunProgressState.FAILED, "completed_pages": ()},
+            "a failed run requires at least one failed stage",
+        ),
+        (
+            {
+                "status": RunProgressState.INCOMPLETE,
+                "completed_pages": (),
+                "incomplete_pages": (1,),
+                "dispatched_stages": (BookStage.TRANSLATE, BookStage.OCR),
+            },
+            "canonical pipeline order",
+        ),
+    ],
+)
+def test_report_refuses_to_describe_unsettled_work_as_settled(
+    overrides: dict[str, object], match: str
+) -> None:
+    fields: dict[str, object] = {
+        "document_id": DOCUMENT_ID,
+        "started_at": NOW,
+        "updated_at": NOW,
+        "page_count": 2,
+        "selected_pages": (0, 1),
+    }
+    fields.update(overrides)
+    with pytest.raises(ValidationError, match=match):
+        FullBookRunReport(**fields)  # type: ignore[arg-type]

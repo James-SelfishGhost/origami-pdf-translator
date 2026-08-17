@@ -22,6 +22,7 @@ from origami_pdf.book_workflow import (
 )
 from origami_pdf.full_book import (
     BookStage,
+    FullBookCancelled,
     FullBookRunSpec,
     StageOutcomeStatus,
     StageTask,
@@ -1260,6 +1261,7 @@ def test_proof_maps_a_non_passing_audit_to_needs_review(run: Run) -> None:
     assert outcome.output_artifact == "full-book/pages/page-0001/page.evidence.json"
     assert outcome.detail == "raster OCR found Japanese residue: r0001"
 
+
 def test_proof_maps_an_exact_residue_only_waiver_to_complete(
     run: Run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1573,3 +1575,82 @@ def test_canonical_page_paths_follow_the_full_book_layout(tmp_path: Path) -> Non
         == tmp_path / "full-book" / "pages" / "page-0013" / "page.evidence.json"
     )
     assert paths.post_clean_dir == tmp_path / "full-book" / "post-clean" / "page-0013"
+
+
+# --------------------------------------------------------------------------- #
+# Inner-layer cooperative stop
+# --------------------------------------------------------------------------- #
+
+
+class StoppedSignal:
+    """A stop signal that is already set."""
+
+    def is_cancelled(self) -> bool:
+        return True
+
+
+def test_a_stopped_worker_dispatches_no_translation_batch(run: Run) -> None:
+    run.prepare_pages(list(range(PAGE_COUNT)))
+    stage_worker = worker(
+        run,
+        translate_packet=_forbidden("translate_ocr_packet"),
+        cancellation=StoppedSignal(),
+    )
+
+    with pytest.raises(FullBookCancelled, match="whole-book translation batch"):
+        stage_worker(run.task(BookStage.TRANSLATE, 0))
+
+
+def test_a_stopped_worker_dispatches_no_review_batch(run: Run) -> None:
+    digests = run.prepare_pages(list(range(PAGE_COUNT)))
+    for page_index in range(PAGE_COUNT):
+        atomic_write_json(
+            run.paths(page_index).translation_json,
+            translation_artifact(page_index, digests[page_index]),
+        )
+    stage_worker = worker(
+        run,
+        review_packet=_forbidden("review_translation_packet"),
+        cancellation=StoppedSignal(),
+    )
+
+    with pytest.raises(FullBookCancelled, match="semantic review batch"):
+        stage_worker(run.task(BookStage.REVISE, 0))
+
+
+def test_a_stopped_batch_is_not_cached_as_a_settled_outcome(run: Run) -> None:
+    digests = run.prepare_pages(list(range(PAGE_COUNT)))
+    calls: list[int] = []
+    stopped = True
+
+    def translate(ocr_paths, **kwargs):
+        calls.append(len(list(ocr_paths)))
+        if stopped:
+            raise FullBookCancelled("stopped between requests")
+        return packet_manifest(kwargs["output_dir"], list(range(PAGE_COUNT)), digests)
+
+    stage_worker = worker(run, translate_packet=translate)
+
+    with pytest.raises(FullBookCancelled):
+        stage_worker(run.task(BookStage.TRANSLATE, 0))
+    stopped = False
+    outcome = stage_worker(run.task(BookStage.TRANSLATE, 0))
+
+    # The stopped batch left no settled outcome behind, so the resumed run
+    # dispatches it again instead of replaying a cancellation as evidence.
+    assert calls == [PAGE_COUNT, PAGE_COUNT]
+    assert outcome.status is StageOutcomeStatus.COMPLETE
+
+
+def test_a_cancelled_stage_is_never_recorded_as_a_page_failure(run: Run) -> None:
+    run.prepare_pages([0])
+    stage_worker = worker(
+        run,
+        translate_packet=_forbidden("translate_ocr_packet"),
+        cancellation=StoppedSignal(),
+    )
+
+    # `__call__` converts every other adapter error into failure evidence; a
+    # cooperative stop must propagate instead so the ledger entry stays pending.
+    with pytest.raises(FullBookCancelled):
+        stage_worker(run.task(BookStage.TRANSLATE, 0))

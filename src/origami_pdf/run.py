@@ -8,6 +8,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .manifest import DocumentManifest, atomic_write_json
+from .pdf import PDFPreflight, preflight_pdf
+
 
 class SourceChangedError(RuntimeError):
     """Raised when a source changes while it is being snapshotted."""
@@ -114,3 +117,25 @@ def create_run(source: Path, run_root: Path) -> RunContext:
         )
     finally:
         temporary_path.unlink(missing_ok=True)
+
+
+def import_source_pdf(
+    source: Path, run_root: Path, *, source_label: str | None = None
+) -> tuple[RunContext, PDFPreflight, DocumentManifest]:
+    """Adopt one source PDF into its run, preflight it, and persist its manifest.
+
+    ``source_label`` records the operator-visible document name when the adopted
+    file is a private staging copy whose own name carries no meaning.
+    """
+
+    context = create_run(source, run_root)
+    preflight = preflight_pdf(context.source_copy)
+    manifest = DocumentManifest(
+        document_id=context.document_id,
+        source_label=source_label or context.source_path.name,
+        source_sha256=context.source_sha256,
+        page_count=preflight.page_count,
+        pages=preflight.pages,
+    )
+    atomic_write_json(context.run_dir / "manifest.json", manifest)
+    return context, preflight, manifest

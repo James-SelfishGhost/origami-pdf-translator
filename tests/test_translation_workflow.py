@@ -1050,8 +1050,10 @@ def test_packet_chunks_dense_page_with_full_context_order_and_mixed_evidence(
                 results=results,
                 provenance=provenance,
                 usage=UsageMetadata(
+                    requests=1,
                     prompt_tokens=len(request.items),
                     completion_tokens=len(request.items) * 2,
+                    reasoning_tokens=len(request.items) * 4,
                     total_tokens=len(request.items) * 3,
                     cost=ordinal / 100,
                 ),
@@ -1103,8 +1105,10 @@ def test_packet_chunks_dense_page_with_full_context_order_and_mixed_evidence(
     assert artifact.result.cost == pytest.approx(0.06)
     assert artifact.result.latency_seconds == pytest.approx(6.0)
     assert artifact.result.usage is not None
+    assert artifact.result.usage.requests == 3
     assert artifact.result.usage.prompt_tokens == 45
     assert artifact.result.usage.completion_tokens == 90
+    assert artifact.result.usage.reasoning_tokens == 180
     assert artifact.result.usage.total_tokens == 135
     assert artifact.result.usage.cost == pytest.approx(0.06)
 
@@ -1124,7 +1128,16 @@ def test_translation_bisects_model_schema_failures_to_exact_ids() -> None:
             type(self).calls.append(len(current.items))
             if len(current.items) > 1:
                 raise TranslationSchemaError("malformed structured response")
-            return _batch(current)
+            usage = UsageMetadata(
+                requests=1,
+                prompt_tokens=1,
+                completion_tokens=2,
+                reasoning_tokens=(
+                    None if current.items[0].region_id.endswith("0002") else 1
+                ),
+                total_tokens=3,
+            )
+            return _batch(current, usage=usage)
 
     result = translation_workflow._translate_with_bisection(
         FakeTranslator(),
@@ -1135,6 +1148,12 @@ def test_translation_bisects_model_schema_failures_to_exact_ids() -> None:
     assert FakeTranslator.calls == [3, 1, 2, 1, 1]
     assert result.requested_region_ids == [item.region_id for item in request.items]
     assert [item.region_id for item in result.results] == result.requested_region_ids
+    assert result.usage is not None
+    assert result.usage.requests == 3
+    assert result.usage.prompt_tokens == 3
+    assert result.usage.completion_tokens == 6
+    assert result.usage.reasoning_tokens is None
+    assert result.usage.total_tokens == 9
 
 
 def test_packet_fallback_preserves_primary_chunks_and_resumes_mixed_provenance(

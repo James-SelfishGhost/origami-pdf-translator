@@ -14,6 +14,7 @@ from reportlab.pdfgen import canvas
 from typer.testing import CliRunner
 
 import origami_pdf.cli as cli_module
+import origami_pdf.rendering.audit as rendering_audit
 import origami_pdf.rendering.workflow as rendering_workflow
 from origami_pdf.rendering import (
     AssemblyError,
@@ -296,6 +297,109 @@ def test_typeset_pdf_is_deterministic_for_post_clean_ocr_identity(
     assert first_pdf.read_bytes() == second_pdf.read_bytes()
 
 
+def test_sparse_cleaning_overlay_reuses_compressed_source_page(
+    tmp_path: Path,
+) -> None:
+    source_jpeg = tmp_path / "source.jpg"
+    source_reference = tmp_path / "source-reference.pdf"
+    source_image = tmp_path / "source.png"
+    cleaned_image = tmp_path / "cleaned.png"
+    full_frame_pdf = tmp_path / "full-frame.pdf"
+    sparse_pdf = tmp_path / "sparse.pdf"
+    width_px, height_px = 480, 640
+    width_pt, height_pt = 240.0, 320.0
+
+    random = np.random.default_rng(20260817)
+    photograph = random.integers(0, 256, size=(height_px, width_px, 3), dtype=np.uint8)
+    Image.fromarray(photograph, mode="RGB").save(source_jpeg, format="JPEG", quality=72)
+    document = canvas.Canvas(
+        str(source_reference),
+        pagesize=(width_pt, height_pt),
+        invariant=1,
+    )
+    document.drawImage(
+        str(source_jpeg),
+        0,
+        0,
+        width=width_pt,
+        height=height_pt,
+        preserveAspectRatio=False,
+    )
+    document.showPage()
+    document.save()
+
+    canonical = rendering_audit._rasterize_single_page_pdf_unchecked(
+        source_reference,
+        (width_px, height_px),
+    )
+    canonical.save(source_image)
+    cleaned = np.asarray(canonical, dtype=np.uint8).copy()
+    cleaned[192:320, 120:360] = (244, 241, 229)
+    Image.fromarray(cleaned, mode="RGB").save(cleaned_image)
+    placement = TextPlacement(
+        region_id="r1",
+        polygon=rectangle(0.25, 0.3, 0.75, 0.5),
+        english="Fold the upper corner",
+        alignment="center",
+    )
+
+    typeset_page(
+        source_image,
+        cleaned_image,
+        [placement],
+        full_frame_pdf,
+        width_pt,
+        height_pt,
+    )
+    typeset_page(
+        source_image,
+        cleaned_image,
+        [placement],
+        sparse_pdf,
+        width_pt,
+        height_pt,
+        source_reference_pdf=source_reference,
+        cleanup_regions=(
+            CleanupRegion.from_source(
+                SourcePolygon(
+                    region_id="r1",
+                    page_index=0,
+                    polygon=placement.polygon,
+                )
+            ),
+        ),
+    )
+
+    full_frame_render = rendering_audit._rasterize_single_page_pdf_unchecked(
+        full_frame_pdf,
+        (width_px, height_px),
+    )
+    sparse_render = rendering_audit._rasterize_single_page_pdf_unchecked(
+        sparse_pdf,
+        (width_px, height_px),
+    )
+    assert np.array_equal(
+        np.asarray(sparse_render, dtype=np.uint8),
+        np.asarray(full_frame_render, dtype=np.uint8),
+    )
+    assert sparse_pdf.stat().st_size < full_frame_pdf.stat().st_size * 0.4
+    assert (
+        " ".join((PdfReader(sparse_pdf).pages[0].extract_text() or "").split())
+        == "Fold the upper corner"
+    )
+    image_filters = [
+        str(image.get_object().get("/Filter"))
+        for image in (
+            PdfReader(sparse_pdf)
+            .pages[0]["/Resources"]["/XObject"]
+            .get_object()
+            .values()
+        )
+        if image.get_object().get("/Subtype") == "/Image"
+    ]
+    assert any("/DCTDecode" in filter_name for filter_name in image_filters)
+
+
 def test_assembly_preserves_input_order_and_page_boxes(tmp_path: Path) -> None:
     first_image = tmp_path / "first.png"
     second_image = tmp_path / "second.png"
@@ -440,6 +544,46 @@ def test_raster_japanese_residue_blocks_visible_text(
     assert "Japanese residue" in result.message
 
 
+
+def test_raster_japanese_residue_ignores_reviewed_false_positive(
+    tmp_path: Path,
+) -> None:
+    evidence = tmp_path / "post-clean-ocr.json"
+    write_raster_ocr(evidence, "ネットコミナー")
+    reviewed = SourcePolygon(
+        region_id="photographed-label",
+        page_index=13,
+        polygon=rectangle(0.09, 0.09, 0.91, 0.21),
+    )
+
+    result = audit_raster_japanese_residue(
+        evidence,
+        reviewed_false_positive_regions=(reviewed,),
+    )
+
+    assert result.status is AuditStatus.PASS
+    assert "ignored 1 detection" in result.message
+
+
+def test_raster_japanese_residue_blocks_partial_false_positive_overlap(
+    tmp_path: Path,
+) -> None:
+    evidence = tmp_path / "post-clean-ocr.json"
+    write_raster_ocr(evidence, "残り")
+    reviewed = SourcePolygon(
+        region_id="unrelated-label",
+        page_index=0,
+        polygon=rectangle(0.1, 0.1, 0.3, 0.2),
+    )
+
+    result = audit_raster_japanese_residue(
+        evidence,
+        reviewed_false_positive_regions=(reviewed,),
+    )
+
+    assert result.status is AuditStatus.FAIL
+
+
 def test_raster_japanese_residue_ignores_isolated_middle_dot(
     tmp_path: Path,
 ) -> None:
@@ -463,6 +607,56 @@ def test_visual_integrity_rasterizes_to_quantized_source_dimensions(
     result = audit_visual_integrity(source, output_pdf, [], [])
 
     assert result.status is AuditStatus.PASS
+
+
+def test_visual_integrity_uses_original_page_for_compact_background(
+    tmp_path: Path,
+) -> None:
+    source_jpeg = tmp_path / "source.jpg"
+    source_reference = tmp_path / "source-reference.pdf"
+    source_image = tmp_path / "source.png"
+    random = np.random.default_rng(20260817)
+    Image.fromarray(
+        random.integers(0, 256, size=(1400, 902, 3), dtype=np.uint8),
+        mode="RGB",
+    ).save(source_jpeg, format="JPEG", quality=72)
+    document = canvas.Canvas(
+        str(source_reference),
+        pagesize=(474.0, 736.0),
+        invariant=1,
+    )
+    document.drawImage(
+        str(source_jpeg),
+        0,
+        0,
+        width=474.0,
+        height=736.0,
+        preserveAspectRatio=False,
+    )
+    document.showPage()
+    document.save()
+    canonical = rendering_audit._rasterize_single_page_pdf_unchecked(
+        source_reference,
+        (1976, 3067),
+    )
+    canonical.save(source_image)
+
+    synthetic_reference = audit_visual_integrity(
+        source_image,
+        source_reference,
+        [],
+        [],
+    )
+    original_reference = audit_visual_integrity(
+        source_image,
+        source_reference,
+        [],
+        [],
+        source_reference_pdf=source_reference,
+    )
+
+    assert synthetic_reference.status is AuditStatus.FAIL
+    assert original_reference.status is AuditStatus.PASS
 
 
 def test_visual_integrity_tolerates_one_pixel_width_rounding(
@@ -686,9 +880,14 @@ def test_mixed_page_preserves_false_positive_pixels_and_excludes_its_mask(
     approved_region_ids: list[str] = []
     protected_region_ids: list[str] = []
     audited_dispositions: list[RegionDisposition] = []
+    typeset_cleanup_region_ids: list[str] = []
+    audited_minimum_contrast: list[float] = []
+    typeset_reference_paths: list[Path] = []
     real_clean_page = rendering_workflow.clean_page
 
-    def capture_clean_page(source: Path, regions: object, output: Path) -> Path:
+    def capture_clean_page(
+        source: Path, regions: object, output: Path, *, config: object = None
+    ) -> Path:
         region_tuple = tuple(regions)  # type: ignore[arg-type]
         cleaned_region_ids.extend(region.region_id for region in region_tuple)
         return real_clean_page(source, region_tuple, output)
@@ -701,10 +900,17 @@ def test_mixed_page_preserves_false_positive_pixels_and_excludes_its_mask(
         width: float,
         height: float,
         *,
+        source_reference_pdf: Path,
+        cleanup_regions: object,
         protected_regions: object,
         config: TypesetConfig | None = None,
     ) -> TypesetResult:
         del source_path, image_path, width, height, config
+        typeset_reference_paths.append(source_reference_pdf)
+        typeset_cleanup_region_ids.extend(
+            region.region_id
+            for region in cleanup_regions  # type: ignore[union-attr]
+        )
         placement_tuple = tuple(placements)  # type: ignore[arg-type]
         placement_region_ids.extend(
             placement.region_id for placement in placement_tuple
@@ -725,6 +931,7 @@ def test_mixed_page_preserves_false_positive_pixels_and_excludes_its_mask(
         del reference, output
         del resolved_placements
         audited_dispositions.extend(dispositions)
+        audited_minimum_contrast.append(float(kwargs["minimum_text_contrast_ratio"]))
         approved_region_ids.extend(
             region.region_id
             for region in kwargs["cleanup_regions"]  # type: ignore[union-attr]
@@ -746,12 +953,16 @@ def test_mixed_page_preserves_false_positive_pixels_and_excludes_its_mask(
         tmp_path / "ocr.json",
         translation_json,
         tmp_path / "proof.pdf",
+        audit_tolerances={"minimum_text_contrast_ratio": 7.0},
     )
 
     assert cleaned_region_ids == ["text"]
     assert placement_region_ids == ["text"]
     assert approved_region_ids == ["text"]
+    assert audited_minimum_contrast == [7.0]
     assert protected_region_ids == ["marker"]
+    assert typeset_reference_paths == [tmp_path / "proof.source.pdf"]
+    assert typeset_cleanup_region_ids == ["text"]
     assert artifact.schema_version == 5
     assert artifact.placements[0].orientation == "horizontal"
     assert artifact.placements[0].rotation_degrees == 0
@@ -881,7 +1092,9 @@ def build_clipped_glyph_page(
     captured: dict[str, list] = {"cleanup": [], "placements": [], "audited": []}
     real_clean_page = rendering_workflow.clean_page
 
-    def capture_clean_page(source: Path, regions: object, output: Path) -> Path:
+    def capture_clean_page(
+        source: Path, regions: object, output: Path, *, config: object = None
+    ) -> Path:
         region_tuple = tuple(regions)  # type: ignore[arg-type]
         captured["cleanup"].extend(region_tuple)
         return real_clean_page(source, region_tuple, output)
@@ -894,10 +1107,21 @@ def build_clipped_glyph_page(
         width: float,
         height: float,
         *,
+        source_reference_pdf: Path,
+        cleanup_regions: object,
         protected_regions: object,
         config: TypesetConfig | None = None,
     ) -> TypesetResult:
-        del source_path, image_path, width, height, config, protected_regions
+        del (
+            source_path,
+            image_path,
+            width,
+            height,
+            source_reference_pdf,
+            cleanup_regions,
+            config,
+            protected_regions,
+        )
         placement_tuple = tuple(placements)  # type: ignore[arg-type]
         captured["placements"].extend(placement_tuple)
         return write_stub_typeset_result(Path(output), placement_tuple)
@@ -1341,7 +1565,9 @@ def build_diagram_symbol_page(
     }
     real_clean_page = rendering_workflow.clean_page
 
-    def capture_clean_page(source: Path, regions: object, output: Path) -> Path:
+    def capture_clean_page(
+        source: Path, regions: object, output: Path, *, config: object = None
+    ) -> Path:
         region_tuple = tuple(regions)  # type: ignore[arg-type]
         captured["cleanup"].extend(region_tuple)
         return real_clean_page(source, region_tuple, output)
@@ -1354,10 +1580,20 @@ def build_diagram_symbol_page(
         width: float,
         height: float,
         *,
+        source_reference_pdf: Path,
+        cleanup_regions: object,
         protected_regions: object,
         config: TypesetConfig | None = None,
     ) -> TypesetResult:
-        del source_path, image_path, width, height, config
+        del (
+            source_path,
+            image_path,
+            width,
+            height,
+            source_reference_pdf,
+            cleanup_regions,
+            config,
+        )
         placement_tuple = tuple(placements)  # type: ignore[arg-type]
         captured["placements"].extend(placement_tuple)
         captured["protected"].extend(tuple(protected_regions))  # type: ignore[arg-type]
@@ -1896,7 +2132,7 @@ def test_nonpassing_proof_persists_evidence_before_dedicated_error(
     monkeypatch.setattr(
         rendering_workflow,
         "clean_page",
-        lambda source, regions, output: Image.open(source).save(output),
+        lambda source, regions, output, *, config=None: Image.open(source).save(output),
     )
     monkeypatch.setattr(
         rendering_workflow,
@@ -2764,6 +3000,69 @@ def test_preserved_and_false_positive_polygons_block_expansion(
             protected_regions=protected,
             config=TypesetConfig(maximum_horizontal_expansion_pt=60),
         )
+
+
+def test_pdf_audit_enforces_configured_contrast_and_the_fixed_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    passing = AuditCheck(
+        name="fixture",
+        status=AuditStatus.PASS,
+        blocking=True,
+        message="fixture pass",
+    )
+
+    def pass_check(*_: object, **__: object) -> AuditCheck:
+        return passing
+
+    for name in (
+        "audit_readability",
+        "audit_page_boxes",
+        "audit_extractable_english",
+        "audit_japanese_residue",
+        "audit_raster_japanese_residue",
+        "audit_region_dispositions",
+        "audit_minimum_font_size",
+        "audit_protected_overlap",
+        "audit_visual_integrity",
+    ):
+        monkeypatch.setattr(rendering_audit, name, pass_check)
+
+    placement = ResolvedTextPlacement(
+        region_id="contrast",
+        polygon=rectangle(0.1, 0.1, 0.2, 0.2),
+        english="Fold",
+        font_size_pt=8.0,
+        alignment="left",
+        orientation="horizontal",
+        rotation_degrees=0,
+        text_rgb=(0, 0, 0),
+        background_rgb=(128, 128, 128),
+        source_height_font_cap_pt=8.0,
+        replacement_box=NormalizedBox(left=0.1, top=0.1, right=0.2, bottom=0.2),
+    )
+    strict = audit_pdf(
+        "unused-source.pdf",
+        "unused-output.pdf",
+        (),
+        (placement,),
+        minimum_text_contrast_ratio=7.0,
+    )
+    contrast = next(check for check in strict.checks if check.name == "text_contrast")
+    assert contrast.status is AuditStatus.FAIL
+
+    below_floor = placement.model_copy(update={"background_rgb": (90, 90, 90)})
+    fixed_floor = audit_pdf(
+        "unused-source.pdf",
+        "unused-output.pdf",
+        (),
+        (below_floor,),
+        minimum_text_contrast_ratio=2.0,
+    )
+    contrast = next(
+        check for check in fixed_floor.checks if check.name == "text_contrast"
+    )
+    assert contrast.status is AuditStatus.FAIL
 
 
 def test_resolved_layout_audits_minimum_size_and_protected_overlap() -> None:
@@ -3849,7 +4148,9 @@ def build_marker_sliver_page(
     }
     real_clean_page = rendering_workflow.clean_page
 
-    def capture_clean_page(source: Path, regions: object, output: Path) -> Path:
+    def capture_clean_page(
+        source: Path, regions: object, output: Path, *, config: object = None
+    ) -> Path:
         region_tuple = tuple(regions)  # type: ignore[arg-type]
         captured["cleanup"].extend(region_tuple)
         # A tight sampling ring keeps this six-megapixel fixture cheap; the mask
@@ -3869,10 +4170,21 @@ def build_marker_sliver_page(
         width: float,
         height: float,
         *,
+        source_reference_pdf: Path,
+        cleanup_regions: object,
         protected_regions: object,
         config: TypesetConfig | None = None,
     ) -> TypesetResult:
-        del source_path, image_path, width, height, protected_regions, config
+        del (
+            source_path,
+            image_path,
+            width,
+            height,
+            source_reference_pdf,
+            cleanup_regions,
+            protected_regions,
+            config,
+        )
         placement_tuple = tuple(placements)  # type: ignore[arg-type]
         captured["placements"].extend(placement_tuple)
         return write_stub_typeset_result(Path(output), placement_tuple)
