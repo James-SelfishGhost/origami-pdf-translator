@@ -12,7 +12,11 @@ Given a Japanese scan, produce an English PDF that:
 - records uncertain OCR or translation instead of silently guessing; and
 - passes automated Japanese-residue and visual-integrity checks.
 
-“Expert-level” is treated as a verification problem, not a model label. The pipeline combines Japanese OCR, an origami terminology glossary, page/step context, a second translation review, and explicit human review for unresolved regions.
+Here, “expert-level” means natural, context-aware English that does not read
+like a stiff or literal machine translation. It is a quality target, not a
+claim that a certified expert approved every sentence. OCR, page/step context,
+origami terminology, and review help the translation sound fluent while
+preserving what the instructions actually mean.
 
 ## What the sample tells us
 

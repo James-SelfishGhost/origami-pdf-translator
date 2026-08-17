@@ -57,7 +57,7 @@ Read these before implementation:
 - Keep concise diagram labels concise. Do not squeeze paragraph-length prose into a callout.
 - Retain uncertainty. Store alternatives and a reason when OCR or meaning is ambiguous.
 - A second review pass must compare the English against the source crop, page context, and glossary. Fluent English alone is not evidence of fidelity.
-- Do not call an output “expert-level” solely because it came from a strong model. Expert quality requires terminology control, contextual translation, independent review, and page-level QA.
+- Treat “expert-level” as natural, context-aware English that does not read like a stiff or literal machine translation, not as a claim of professional certification. A strong model alone still does not establish fidelity; use terminology, page context, and review to catch real errors without turning the side project into a formal accreditation process.
 
 ## Source handling, privacy, and rights
 
