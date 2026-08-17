@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from origami_pdf.manifest import Sha256, atomic_write_json
-from origami_pdf.ocr import OCRPage, read_ocr_page
+from origami_pdf.ocr import OCRPage, OCRRegion, read_ocr_page
 
 from .cache import translation_cache_key
 from .glossary import GlossaryApplicabilityOverride, GlossaryArtifact
@@ -25,6 +25,7 @@ from .models import (
     TranslationBatchResult,
     TranslationContext,
     TranslationItem,
+    TranslationLayoutHint,
     TranslationRequest,
     TranslatorProvenance,
     UsageMetadata,
@@ -37,6 +38,7 @@ from .openrouter import (
     OpenRouterTranslator,
     TranslationConfigurationError,
     TranslationError,
+    TranslationHTTPError,
     TranslationLengthError,
     TranslationSchemaError,
     resolve_model_price_policy,
@@ -323,6 +325,15 @@ def build_translation_request(
             ),
             None,
         )
+
+    def layout_hint(region: OCRRegion) -> TranslationLayoutHint:
+        xs = [point[0] for point in region.polygon]
+        ys = [point[1] for point in region.polygon]
+        return TranslationLayoutHint(
+            source_box=(min(xs), min(ys), max(xs), max(ys)),
+            orientation=region.orientation,
+        )
+
     items = [
         TranslationItem(
             region_id=region.region_id,
@@ -330,6 +341,7 @@ def build_translation_request(
             preserve_tokens=_preserve_tokens(region.text),
             reading_order=region.reading_order,
             ocr_confidence=region.confidence,
+            layout=layout_hint(region),
         )
         for region in ordered
         if region.text.strip()
@@ -380,7 +392,79 @@ def _translate_with_fallback(
     except (TranslationSchemaError, TranslationLengthError):
         if fallback is None:
             raise
+    except TranslationHTTPError as exc:
+        if fallback is None or not (
+            exc.status_code in {404, 408, 409, 425, 429} or exc.status_code >= 500
+        ):
+            raise
     return fallback.translate(request)
+
+
+def _translate_with_bisection(
+    primary: OpenRouterTranslator,
+    fallback: OpenRouterTranslator | None,
+    request: TranslationRequest,
+) -> TranslationBatchResult:
+    try:
+        return _translate_with_fallback(primary, fallback, request)
+    except TranslationLengthError:
+        if len(request.items) == 1:
+            raise
+    except TranslationSchemaError as exc:
+        if len(request.items) == 1 or not exc.model_response:
+            raise
+
+    split_at = len(request.items) // 2
+    results = [
+        _translate_with_bisection(
+            primary,
+            fallback,
+            request.model_copy(update={"items": list(items)}),
+        )
+        for items in (request.items[:split_at], request.items[split_at:])
+    ]
+    provenances = [result.provenance for result in results]
+    provenance = provenances[0]
+    if any(candidate != provenance for candidate in provenances[1:]):
+        provenance = TranslatorProvenance(
+            requested_model=primary.model,
+            resolved_model="mixed",
+            provider=None,
+            prompt_version=primary.prompt_version,
+        )
+    ordered_results = [
+        translated.model_copy(update={"translator": provenance})
+        for result in results
+        for translated in result.results
+    ]
+    usages = [result.usage for result in results]
+    usage = None
+    if any(item is not None for item in usages):
+        usage = UsageMetadata(
+            prompt_tokens=_sum_optional(
+                [item.prompt_tokens if item is not None else None for item in usages]
+            ),
+            completion_tokens=_sum_optional(
+                [
+                    item.completion_tokens if item is not None else None
+                    for item in usages
+                ]
+            ),
+            total_tokens=_sum_optional(
+                [item.total_tokens if item is not None else None for item in usages]
+            ),
+            cost=_sum_optional(
+                [item.cost if item is not None else None for item in usages]
+            ),
+        )
+    return TranslationBatchResult(
+        requested_region_ids=[item.region_id for item in request.items],
+        results=ordered_results,
+        provenance=provenance,
+        usage=usage,
+        cost=_sum_optional([result.cost for result in results]),
+        latency_seconds=_sum_optional([result.latency_seconds for result in results]),
+    )
 
 
 def translate_ocr_page(
@@ -492,7 +576,7 @@ def translate_ocr_page(
                 else None
             )
             for chunk_index in missing:
-                result = _translate_with_fallback(
+                result = _translate_with_bisection(
                     translator, fallback, chunk_requests[chunk_index]
                 )
                 chunk = _translation_chunk_artifact(
@@ -812,7 +896,7 @@ def translate_ocr_packet(
                     try:
                         page_actual_cost = 0.0
                         for chunk_index in missing_chunks[index]:
-                            result = _translate_with_fallback(
+                            result = _translate_with_bisection(
                                 worker,
                                 fallback_worker,
                                 chunk_requests[index][chunk_index],

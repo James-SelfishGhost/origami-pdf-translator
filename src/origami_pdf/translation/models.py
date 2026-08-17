@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Annotated, Literal
 
@@ -58,12 +59,30 @@ class TranslationContext(StrictModel):
     notes: str | None = None
 
 
+class TranslationLayoutHint(StrictModel):
+    source_box: tuple[float, float, float, float]
+    orientation: Literal["horizontal", "vertical", "unknown"]
+
+    @field_validator("source_box")
+    @classmethod
+    def source_box_is_normalized(
+        cls, box: tuple[float, float, float, float]
+    ) -> tuple[float, float, float, float]:
+        left, top, right, bottom = box
+        if not all(math.isfinite(value) for value in box):
+            raise ValueError("source_box coordinates must be finite")
+        if not (0.0 <= left < right <= 1.0 and 0.0 <= top < bottom <= 1.0):
+            raise ValueError("source_box must be a positive normalized rectangle")
+        return box
+
+
 class TranslationItem(StrictModel):
     region_id: RegionId
     source_text: NonEmptyString
     preserve_tokens: list[NonEmptyString] = Field(default_factory=list)
     reading_order: Annotated[int, Field(ge=0)] | None = None
     ocr_confidence: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
+    layout: TranslationLayoutHint | None = None
 
     @field_validator("preserve_tokens")
     @classmethod
@@ -120,6 +139,7 @@ class TranslationReviewItem(StrictModel):
     draft_confidence: Literal["high", "medium", "low"]
     draft_needs_review: bool
     draft_review_reason: NonEmptyString | None = None
+    layout: TranslationLayoutHint | None = None
 
     @field_validator("preserve_tokens")
     @classmethod
@@ -141,7 +161,7 @@ class TranslationReviewItem(StrictModel):
         absent = [
             token for token in self.preserve_tokens if token not in self.draft_english
         ]
-        if absent:
+        if absent and not self.draft_needs_review:
             raise ValueError(f"draft English omits preserve tokens: {absent}")
         return self
 

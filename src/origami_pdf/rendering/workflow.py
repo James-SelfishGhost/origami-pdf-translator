@@ -48,12 +48,19 @@ _CLEANUP_OVERRIDE_TOLERANCE = 1e-9
 # reach just past that mask so the mask's antialiasing feather cannot nibble the
 # protected edge, but never far enough to shield a neighbouring region's pixels.
 _MAX_CLEANUP_EXCLUSION_MARGIN = 0.005
+_MAX_MARKER_DIMENSION_PX = 48
+_MARKER_GROWTH_MARGIN_PX = 16
+_MARKER_SEARCH_PADDING_PX = (
+    _MAX_MARKER_DIMENSION_PX + _MARKER_GROWTH_MARGIN_PX
+)
+_MAX_SUPPLEMENTAL_CLEANUP_AREA = 0.01
+_MAX_SUPPLEMENTAL_CLEANUP_DISTANCE = 0.2
 
 
 class PageProofArtifact(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    schema_version: Literal[4] = 4
+    schema_version: Literal[5] = 5
     document_id: Sha256
     source_image_sha256: Sha256
     output_pdf_sha256: Sha256
@@ -96,6 +103,9 @@ def render_page_proof(
     cleanup_overrides: Mapping[str, NormalizedBox] | None = None,
     cleanup_exclusions: Mapping[str, Sequence[NormalizedBox]] | None = None,
     marker_cleanup_overrides: Mapping[str, Sequence[NormalizedBox]] | None = None,
+    supplemental_cleanup_overrides: (
+        Mapping[str, Sequence[NormalizedBox]] | None
+    ) = None,
 ) -> PageProofArtifact:
     """Clean, typeset, and audit one translated page against its source geometry."""
 
@@ -203,6 +213,28 @@ def render_page_proof(
         raise ValueError(
             "marker cleanup overrides must name at least one box per region: "
             f"{empty_marker_cleanup}"
+        )
+    supplemental_cleanup_boxes = {
+        region_id: tuple(boxes)
+        for region_id, boxes in (supplemental_cleanup_overrides or {}).items()
+    }
+    unexpected_supplemental_cleanup = sorted(
+        set(supplemental_cleanup_boxes) - requested_ids
+    )
+    if unexpected_supplemental_cleanup:
+        raise ValueError(
+            "supplemental cleanup overrides reference unknown owner regions: "
+            f"{unexpected_supplemental_cleanup}"
+        )
+    empty_supplemental_cleanup = sorted(
+        region_id
+        for region_id, boxes in supplemental_cleanup_boxes.items()
+        if not boxes
+    )
+    if empty_supplemental_cleanup:
+        raise ValueError(
+            "supplemental cleanup overrides must name at least one box per owner: "
+            f"{empty_supplemental_cleanup}"
         )
     source_bounds_by_region = {
         region.region_id: region.polygon.bounds for region in source_regions
@@ -410,6 +442,70 @@ def render_page_proof(
             "marker cleanup overrides require translated Japanese regions: "
             f"{unapplied_marker_cleanup}"
         )
+    translated_region_ids = {
+        region.region_id for region in translated_source_regions_list
+    }
+    for owner_region_id, boxes in supplemental_cleanup_boxes.items():
+        if owner_region_id not in translated_region_ids:
+            raise ValueError(
+                "supplemental cleanup overrides require translated Japanese owner "
+                f"regions: {owner_region_id!r}"
+            )
+        owner_bounds = source_bounds_by_region[owner_region_id]
+        for index, box in enumerate(boxes, start=1):
+            if (
+                (box.right - box.left) * (box.bottom - box.top)
+                > _MAX_SUPPLEMENTAL_CLEANUP_AREA
+            ):
+                raise ValueError(
+                    f"supplemental cleanup for region {owner_region_id!r} #{index} "
+                    f"exceeds maximum normalized area "
+                    f"{_MAX_SUPPLEMENTAL_CLEANUP_AREA}"
+                )
+            horizontal_gap = max(
+                owner_bounds[0] - box.right,
+                box.left - owner_bounds[2],
+                0.0,
+            )
+            vertical_gap = max(
+                owner_bounds[1] - box.bottom,
+                box.top - owner_bounds[3],
+                0.0,
+            )
+            if (
+                horizontal_gap > _MAX_SUPPLEMENTAL_CLEANUP_DISTANCE
+                or vertical_gap > _MAX_SUPPLEMENTAL_CLEANUP_DISTANCE
+            ):
+                raise ValueError(
+                    f"supplemental cleanup for region {owner_region_id!r} #{index} "
+                    "is too far from its translated owner"
+                )
+            unsafe_overlaps = sorted(
+                region_id
+                for region_id, bounds in source_bounds_by_region.items()
+                if region_id != owner_region_id
+                and _box_overlaps_bounds(box, bounds)
+                and getattr(
+                    getattr(result_by_region[region_id], "review", None),
+                    "status",
+                    None,
+                )
+                != "false_positive"
+            )
+            if unsafe_overlaps:
+                raise ValueError(
+                    f"supplemental cleanup for region {owner_region_id!r} #{index} "
+                    f"overlaps non-false-positive OCR regions: {unsafe_overlaps}"
+                )
+            cleanup_regions_list.append(
+                CleanupRegion(
+                    region_id=(
+                        f"{owner_region_id}#supplemental-cleanup-{index}"
+                    ),
+                    page_index=ocr_page.page_index,
+                    polygon=normalized_box_polygon(box),
+                )
+            )
     placements = tuple(placements_list)
     translated_source_regions = tuple(translated_source_regions_list)
     dispositions = tuple(dispositions_list)
@@ -794,7 +890,7 @@ def _detect_protected_marker(
     region_top = round(bounds[1] * (height - 1))
     region_right = round(bounds[2] * (width - 1)) + 1
     region_bottom = round(bounds[3] * (height - 1)) + 1
-    search_padding = 18
+    search_padding = _MARKER_SEARCH_PADDING_PX
     left = max(0, region_left - search_padding)
     top = max(0, region_top - search_padding)
     right = min(width, region_right + search_padding)
@@ -822,8 +918,8 @@ def _detect_protected_marker(
         if (
             component_width < 4
             or component_height < 4
-            or component_width > 48
-            or component_height > 48
+            or component_width > _MAX_MARKER_DIMENSION_PX
+            or component_height > _MAX_MARKER_DIMENSION_PX
         ):
             continue
         edge: Literal["leading", "trailing"] | None = None
@@ -837,15 +933,26 @@ def _detect_protected_marker(
     evidence: Literal["matched_token", "image_inferred"]
     if matched_edge is not None:
         candidates = [
-            candidate for candidate in candidates if candidate[0] == matched_edge
+            candidate
+            for candidate in candidates
+            if candidate[0] == matched_edge
+            and candidate[1][3] > region_top
+            and candidate[1][1] < region_bottom
         ]
         evidence = "matched_token"
     else:
         candidates = [
             candidate
             for candidate in candidates
-            if (candidate[0] == "leading" and candidate[1][0] <= region_left)
-            or (candidate[0] == "trailing" and candidate[1][2] >= region_right)
+            if candidate[1][3] > region_top
+            and candidate[1][1] < region_bottom
+            and (
+                (candidate[0] == "leading" and candidate[1][0] <= region_left)
+                or (
+                    candidate[0] == "trailing"
+                    and candidate[1][2] >= region_right
+                )
+            )
         ]
         evidence = "image_inferred"
 
@@ -865,12 +972,13 @@ def _detect_protected_marker(
         if matched_token == "▶"
         else None
     )
+    bounded_growth = False
     for edge, _, saturated_core in candidates:
         try:
             component = _grow_marker_component(crop, saturated_core)
         except ValueError:
             if matched_edge is not None:
-                raise
+                bounded_growth = True
             continue
         shape = _classify_marker_shape(component)
         if shape == "unclassified" or (
@@ -894,21 +1002,39 @@ def _detect_protected_marker(
             (edge, saturated_core, component, shape, component_box)
         )
 
-    if matched_edge is not None and len(classified_candidates) != 1:
-        raise ValueError(
-            f"region {region.region_id!r} has ambiguous or missing saturated "
-            f"component for matched marker {matched_token!r}"
+    if matched_edge is not None and (bounded_growth or len(classified_candidates) != 1):
+        assert expected_shape is not None
+        classified_candidates = _detect_matched_marker_fallback(
+            crop,
+            crop_left=left,
+            crop_top=top,
+            region_left=region_left,
+            region_top=region_top,
+            region_right=region_right,
+            region_bottom=region_bottom,
+            edge=matched_edge,
+            expected_shape=expected_shape,
+            edge_span=edge_span,
         )
+        if len(classified_candidates) != 1:
+            raise ValueError(
+                f"region {region.region_id!r} has ambiguous or missing saturated "
+                f"component and no unique dark/local-contrast fallback for matched "
+                f"marker {matched_token!r}"
+            )
     if not classified_candidates:
         return None
     if len(classified_candidates) != 1:
         return None
 
-    edge, saturated_core, component, shape, component_box = classified_candidates[0]
-    core_pixels = np.asarray([crop[y, x] for x, y in saturated_core], dtype=np.uint8)
+    edge, seed_core, component, shape, component_box = classified_candidates[0]
+    core_pixels = np.asarray([crop[y, x] for x, y in seed_core], dtype=np.uint8)
     component_rgb = tuple(
         round(value) for value in np.median(core_pixels.astype(np.int16), axis=0)
     )
+    core_saturation = core_pixels.max(axis=1).astype(np.int16) - core_pixels.min(
+        axis=1
+    ).astype(np.int16)
     safe_padding = 2
     box = NormalizedBox(
         left=max(0, component_box[0] - safe_padding) / width,
@@ -922,11 +1048,109 @@ def _detect_protected_marker(
         box=box,
         component_bbox_px=component_box,
         component_rgb=component_rgb,
-        saturated_pixel_count=len(saturated_core),
+        saturated_pixel_count=int(np.count_nonzero(core_saturation >= 40)),
         component_pixel_count=len(component),
         shape=shape,
         evidence=evidence,
     )
+
+
+def _detect_matched_marker_fallback(
+    crop: np.ndarray,
+    *,
+    crop_left: int,
+    crop_top: int,
+    region_left: int,
+    region_top: int,
+    region_right: int,
+    region_bottom: int,
+    edge: Literal["leading", "trailing"],
+    expected_shape: Literal["left_triangle", "right_triangle"],
+    edge_span: int,
+) -> list[
+    tuple[
+        Literal["leading", "trailing"],
+        list[tuple[int, int]],
+        list[tuple[int, int]],
+        Literal["left_triangle", "right_triangle"],
+        tuple[int, int, int, int],
+    ]
+]:
+    """Find a matched low-chroma marker only within its OCR token-edge strip."""
+
+    strip_left = (
+        region_left if edge == "leading" else max(region_left, region_right - edge_span)
+    )
+    strip_right = (
+        min(region_right, region_left + edge_span)
+        if edge == "leading"
+        else region_right
+    )
+    strip = crop[
+        region_top - crop_top : region_bottom - crop_top,
+        strip_left - crop_left : strip_right - crop_left,
+    ]
+    if strip.size == 0:
+        return []
+
+    rgb = strip.astype(np.int32)
+    luminance = (77 * rgb[:, :, 0] + 150 * rgb[:, :, 1] + 29 * rgb[:, :, 2]) // 256
+    flat_luminance = luminance.reshape(-1)
+    reference_index = round((flat_luminance.size - 1) * 0.85)
+    strip_reference = int(
+        np.partition(flat_luminance, reference_index)[reference_index]
+    )
+
+    radius = 4
+    padded = np.pad(luminance, radius, mode="edge")
+    local_maximum = np.zeros_like(luminance)
+    for offset_y in range(radius * 2 + 1):
+        for offset_x in range(radius * 2 + 1):
+            np.maximum(
+                local_maximum,
+                padded[
+                    offset_y : offset_y + luminance.shape[0],
+                    offset_x : offset_x + luminance.shape[1],
+                ],
+                out=local_maximum,
+            )
+    seeds = (luminance <= 224) & (
+        (strip_reference - luminance >= 18) | (local_maximum - luminance >= 18)
+    )
+
+    candidates: list[
+        tuple[
+            Literal["leading", "trailing"],
+            list[tuple[int, int]],
+            list[tuple[int, int]],
+            Literal["left_triangle", "right_triangle"],
+            tuple[int, int, int, int],
+        ]
+    ] = []
+    for strip_component in _connected_components(seeds):
+        if not 8 <= len(strip_component) <= 500:
+            continue
+        xs = [point[0] + strip_left for point in strip_component]
+        ys = [point[1] + region_top for point in strip_component]
+        component_box = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+        component_width = component_box[2] - component_box[0]
+        component_height = component_box[3] - component_box[1]
+        if (
+            component_width < 4
+            or component_height < 4
+            or component_width > 48
+            or component_height > 48
+        ):
+            continue
+        component = [
+            (x + strip_left - crop_left, y + region_top - crop_top)
+            for x, y in strip_component
+        ]
+        shape = _classify_marker_shape(component)
+        if shape != expected_shape:
+            continue
+        candidates.append((edge, component, component, expected_shape, component_box))
+    return candidates
 
 
 def _grow_marker_component(
@@ -936,7 +1160,7 @@ def _grow_marker_component(
     seed_color = np.median(core_pixels, axis=0)
     core_xs = [point[0] for point in saturated_core]
     core_ys = [point[1] for point in saturated_core]
-    margin = 16
+    margin = _MARKER_GROWTH_MARGIN_PX
     left = max(0, min(core_xs) - margin)
     top = max(0, min(core_ys) - margin)
     right = min(crop.shape[1], max(core_xs) + margin + 1)

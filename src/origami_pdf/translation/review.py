@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import threading
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -69,6 +70,19 @@ from .workflow import (
 )
 
 REVIEW_PACKET_MANIFEST_NAME = "packet.review-manifest.json"
+_MISSING_DRAFT_ENGLISH = "[NO ENGLISH DRAFT]"
+_JAPANESE_SCRIPT_PATTERN = re.compile(
+    "["
+    "\u3040-\u309f"
+    "\u30a0-\u30fa"
+    "\u30fc-\u30ff"
+    "\u31f0-\u31ff"
+    "\u3400-\u4dbf"
+    "\u4e00-\u9fff"
+    "\uf900-\ufaff"
+    "\U00020000-\U0002fa1f"
+    "]"
+)
 DEFAULT_MAX_REGIONS_PER_REVIEW_REQUEST = 8
 _MAX_ARTIFACT_JSON_BYTES = 16 * 1024 * 1024
 _MAX_CHUNK_ARTIFACT_JSON_BYTES = 4 * 1024 * 1024
@@ -664,7 +678,7 @@ def review_translation_packet(
                     page_index, chunk_index = work
                     request = chunk_requests[page_index][chunk_index]
                     try:
-                        result = _review_with_length_bisection(worker, request)
+                        result = _review_with_bisection(worker, request)
                         chunk_artifact = _review_chunk_artifact(
                             pages[page_index],
                             artifacts_in[page_index],
@@ -887,30 +901,45 @@ def _build_review_request(
             raise TranslationConfigurationError(
                 f"translated preserve tokens for region {region_id} no longer match OCR"
             )
+        draft_english = (
+            _MISSING_DRAFT_ENGLISH if result.english is None else result.english
+        )
+        absent_tokens = (
+            []
+            if result.english is None
+            else [
+                token
+                for token in source_item.preserve_tokens
+                if token not in result.english
+            ]
+        )
+        draft_reasons = []
+        if result.review_reason is not None:
+            draft_reasons.append(result.review_reason)
         if result.english is None:
-            raise TranslationConfigurationError(
-                f"region {region_id} carries no draft English and cannot be reviewed"
-            )
-        absent_tokens = [
-            token
-            for token in source_item.preserve_tokens
-            if token not in result.english
-        ]
+            draft_reasons.append("translation produced no English draft")
         if absent_tokens:
-            raise TranslationConfigurationError(
-                f"draft English for region {region_id} omits preserve tokens: "
-                f"{absent_tokens}"
+            draft_reasons.append(
+                "draft omits preserve tokens: " + ", ".join(absent_tokens)
             )
+        draft_needs_review = bool(
+            result.needs_review or result.english is None or absent_tokens
+        )
         items.append(
             TranslationReviewItem(
                 region_id=region_id,
                 source_text=source_item.source_text,
-                draft_english=result.english,
+                draft_english=draft_english,
                 preserve_tokens=source_item.preserve_tokens,
                 reading_order=source_item.reading_order,
+                layout=source_item.layout,
                 draft_confidence=result.confidence,
-                draft_needs_review=result.needs_review,
-                draft_review_reason=result.review_reason,
+                draft_needs_review=draft_needs_review,
+                draft_review_reason=(
+                    "; ".join(dict.fromkeys(draft_reasons))
+                    if draft_needs_review
+                    else None
+                ),
             )
         )
     return TranslationReviewRequest(
@@ -1093,29 +1122,43 @@ def _review_chunk_request_sha256(
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _review_with_length_bisection(
+def _review_with_bisection(
     reviewer: OpenRouterSemanticReviewer,
     request: TranslationReviewRequest,
 ) -> TranslationReviewBatchResult:
-    """Retry a length-limited structured review as smaller exact-ID requests."""
+    """Retry length or coverage-limited review as smaller exact-ID requests."""
 
     try:
         return reviewer.review(request)
     except TranslationLengthError:
         if len(request.items) == 1:
             raise
+    except TranslationSchemaError as exc:
+        recoverable = "Structured review region IDs do not match request" in str(
+            exc
+        ) or "duplicate region IDs" in str(exc)
+        if len(request.items) == 1 or not recoverable:
+            raise
     split_at = len(request.items) // 2
     results = [
-        _review_with_length_bisection(
+        _review_with_bisection(
             reviewer,
             _review_subrequest(request, items),
         )
         for items in (request.items[:split_at], request.items[split_at:])
     ]
     provenance = results[0].provenance
-    if any(result.provenance != provenance for result in results[1:]):
-        raise TranslationConfigurationError(
-            "length-bisected review responses resolved to different providers"
+    providers: set[str] = set()
+    for result in results:
+        provider = result.provenance.provider or "unreported"
+        if provider.startswith("mixed[") and provider.endswith("]"):
+            providers.update(provider[6:-1].split(","))
+        else:
+            providers.add(provider)
+    ordered_providers = sorted(providers)
+    if len(ordered_providers) > 1:
+        provenance = provenance.model_copy(
+            update={"provider": "mixed[" + ",".join(ordered_providers) + "]"}
         )
     usage = _summed_review_usage(results)
     return TranslationReviewBatchResult(
@@ -1573,6 +1616,15 @@ def _effective_review(
 ) -> _EffectiveReview:
     """Keep real failures blocking, but clear an already-applied exact correction."""
 
+    candidate_english = outcome.corrected_english or current_english
+    if candidate_english is not None and _JAPANESE_SCRIPT_PATTERN.search(
+        candidate_english
+    ):
+        return _EffectiveReview(
+            "needs_review",
+            "critical",
+            "English output still contains Japanese script",
+        )
     corrected = outcome.corrected_english
     if (
         corrected is not None

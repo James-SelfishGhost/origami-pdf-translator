@@ -80,23 +80,28 @@ def clean_page(
     exclusion_masks = [
         _excluded_boxes_mask(image.size, region) for region in normalized_regions
     ]
-    _reject_overlapping_masks(masks, normalized_regions)
+    components = _merge_overlapping_cleanup_masks(
+        masks, exclusion_masks, normalized_regions
+    )
     approved_union = Image.new("L", image.size, 0)
-    for mask in masks:
-        approved_union = ImageChops.lighter(approved_union, mask)
+    for _, component_mask, _ in components:
+        approved_union = ImageChops.lighter(approved_union, component_mask)
 
     result = image.copy()
     source_pixels = np.asarray(image)
-    for region, hard_mask, exclusion_mask in zip(
-        normalized_regions, masks, exclusion_masks, strict=True
-    ):
+    for region_ids, hard_mask, exclusion_mask in components:
+        region_label = (
+            region_ids[0]
+            if len(region_ids) == 1
+            else ", ".join(repr(region_id) for region_id in region_ids)
+        )
         sampled_color = _sample_background(
             source_pixels,
             hard_mask,
             approved_union,
             exclusion_mask,
             cleanup_config.sample_margin_px,
-            region.region_id,
+            region_label,
         )
         fill = Image.new(image.mode, image.size, sampled_color)
         blend_mask = _inside_feathered_mask(hard_mask, cleanup_config.feather_margin_px)
@@ -114,7 +119,10 @@ def cleanup_polygon_mask(
 
     width, height = size
     coordinates = [
-        (round(point.x * (width - 1)), round(point.y * (height - 1)))
+        (
+            min(width - 1, max(0, round(point.x * width))),
+            min(height - 1, max(0, round(point.y * height))),
+        )
         for point in polygon.points
     ]
     mask = Image.new("L", size, 0)
@@ -181,18 +189,37 @@ def _coerce_cleanup_region(
     return CleanupRegion.from_source(coerce_source_polygon(region))
 
 
-def _reject_overlapping_masks(
-    masks: list[Image.Image], regions: list[CleanupRegion]
-) -> None:
-    for first_index, first in enumerate(masks):
-        for second_index in range(first_index + 1, len(masks)):
-            overlap = ImageChops.multiply(first, masks[second_index])
-            if overlap.getbbox() is not None:
-                raise CleanupError(
-                    "cleanup regions overlap: "
-                    f"{regions[first_index].region_id!r} and "
-                    f"{regions[second_index].region_id!r}"
-                )
+def _merge_overlapping_cleanup_masks(
+    masks: list[Image.Image],
+    exclusion_masks: list[Image.Image],
+    regions: list[CleanupRegion],
+) -> list[tuple[tuple[str, ...], Image.Image, Image.Image]]:
+    pending = sorted(
+        zip(regions, masks, exclusion_masks, strict=True),
+        key=lambda item: item[0].region_id,
+    )
+    components: list[tuple[tuple[str, ...], Image.Image, Image.Image]] = []
+    while pending:
+        region, component_mask, component_exclusions = pending.pop(0)
+        region_ids = [region.region_id]
+        index = 0
+        while index < len(pending):
+            candidate_region, candidate_mask, candidate_exclusions = pending[index]
+            overlap = ImageChops.multiply(component_mask, candidate_mask)
+            if overlap.getbbox() is None:
+                index += 1
+                continue
+            pending.pop(index)
+            region_ids.append(candidate_region.region_id)
+            component_mask = ImageChops.lighter(component_mask, candidate_mask)
+            component_exclusions = ImageChops.lighter(
+                component_exclusions, candidate_exclusions
+            )
+            index = 0
+        components.append(
+            (tuple(sorted(region_ids)), component_mask, component_exclusions)
+        )
+    return components
 
 
 def _sample_background(

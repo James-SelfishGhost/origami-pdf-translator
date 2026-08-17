@@ -432,6 +432,7 @@ def stub_render_page_proof(
         cleanup_overrides: Any = None,
         cleanup_exclusions: Any = None,
         marker_cleanup_overrides: Any = None,
+        supplemental_cleanup_overrides: Any = None,
     ) -> PageProofArtifact:
         page = json.loads(Path(ocr_json).read_text(encoding="utf-8"))
         page_index = int(page["page_index"])
@@ -441,6 +442,7 @@ def stub_render_page_proof(
             "cleanup_overrides": cleanup_overrides,
             "cleanup_exclusions": cleanup_exclusions,
             "marker_cleanup_overrides": marker_cleanup_overrides,
+            "supplemental_cleanup_overrides": supplemental_cleanup_overrides,
         }
         output = Path(output_pdf)
         reference = Path(bundle_dir) / f"{output.stem}.source.pdf"
@@ -951,6 +953,36 @@ def test_reviewed_cleanup_box_is_passed_as_cleanup_geometry_only(
     assert "reviewed protected cleanup exclusions: none" in provenance.message
 
 
+def test_reviewed_supplemental_cleanup_is_passed_and_audited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cleanup_box = NormalizedBox(left=0.3, top=0.7, right=0.34, bottom=0.72)
+    override = PacketLayoutRevision(
+        page_index=3,
+        region_id="r1",
+        supplemental_cleanup_boxes=(cleanup_box,),
+        reason=(
+            "The OCR polygon stitched this caption into r1's translated English "
+            "but omitted its separate source pixels."
+        ),
+    )
+    source_pdf, spec_path = build_packet_inputs(tmp_path, layout_revisions=(override,))
+    seen = stub_render_page_proof(monkeypatch)
+
+    artifact = render_packet(source_pdf, spec_path, tmp_path / "packet")
+
+    assert artifact.status is AuditStatus.PASS
+    assert seen[3]["supplemental_cleanup_overrides"] == {"r1": (cleanup_box,)}
+    assert seen[0]["supplemental_cleanup_overrides"] is None
+    provenance = artifact.check("packet_correction_provenance")
+    assert provenance.status is AuditStatus.PASS
+    assert "reviewed supplemental cleanup boxes: page 4 region r1" in (
+        provenance.message
+    )
+    report = Path(artifact.report_html or "").read_text(encoding="utf-8")
+    assert "Supplemental cleanup boxes" in report
+
+
 def test_reviewed_cleanup_exclusion_is_passed_as_protected_geometry_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1035,6 +1067,24 @@ def test_cleanup_exclusion_is_its_own_reviewed_decision() -> None:
         reason="Widen the erased mask to the clipped glyph.",
     )
     assert cleanup_only.cleanup_excluded_boxes == ()
+    supplemental_only = PacketLayoutRevision(
+        page_index=0,
+        region_id="r1",
+        supplemental_cleanup_boxes=(box,),
+        reason="Erase a nearby OCR fragment already represented by r1's English.",
+    )
+    assert supplemental_only.supplemental_cleanup_boxes == (box,)
+
+    with pytest.raises(
+        ValidationError, match="supplemental cleanup boxes must be distinct"
+    ):
+        PacketLayoutRevision(
+            page_index=0,
+            region_id="r1",
+            supplemental_cleanup_boxes=(box, box),
+            reason="Duplicate supplemental cleanup.",
+        )
+
 
     with pytest.raises(ValidationError, match="cleanup exclusion boxes must be"):
         PacketLayoutRevision(
@@ -1331,6 +1381,46 @@ def test_correction_provenance_rejects_stale_and_uncovered_revisions() -> None:
     mislabelled = audit_packet_correction_provenance({0: (accepted, covered)})
     assert mislabelled.status is AuditStatus.FAIL
     assert "not recorded as accepted" in mislabelled.message
+
+
+def test_correction_provenance_accepts_explicit_mixed_page_reviewers() -> None:
+    translation = make_translation(
+        page_index=0,
+        document_id="a" * 64,
+        image_sha256="b" * 64,
+    )
+    first = translation.result.results[0]
+    assert first.review is not None
+    second = first.model_copy(
+        update={
+            "region_id": "r2",
+            "review": first.review.model_copy(update={"model": "reviewer/two"}),
+        }
+    )
+    mixed_translation = translation.model_copy(
+        update={
+            "source_region_ids": ["r1", "r2"],
+            "result": translation.result.model_copy(
+                update={
+                    "requested_region_ids": ["r1", "r2"],
+                    "results": [first, second],
+                }
+            ),
+        }
+    )
+    mixed_revision = make_revision_file(page_index=0).model_copy(
+        update={
+            "reviewer_model": "mixed[reviewer/model,reviewer/two]",
+            "accepted_region_ids": ["r1", "r2"],
+        }
+    )
+
+    assert (
+        audit_packet_correction_provenance(
+            {0: (mixed_translation, mixed_revision)}
+        ).status
+        is AuditStatus.PASS
+    )
 
     assert audit_packet_correction_provenance({}).status is AuditStatus.BLOCKED
 

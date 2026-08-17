@@ -752,7 +752,7 @@ def test_mixed_page_preserves_false_positive_pixels_and_excludes_its_mask(
     assert placement_region_ids == ["text"]
     assert approved_region_ids == ["text"]
     assert protected_region_ids == ["marker"]
-    assert artifact.schema_version == 4
+    assert artifact.schema_version == 5
     assert artifact.placements[0].orientation == "horizontal"
     assert artifact.placements[0].rotation_degrees == 0
     assert artifact.placements[0].font_size_pt == 12.0
@@ -991,6 +991,81 @@ def test_reviewed_cleanup_override_erases_only_the_clipped_source_glyph(
         with_override.placements[0].replacement_box
         == without_override.placements[0].replacement_box
     )
+
+
+def test_supplemental_cleanup_erases_reviewed_merged_caption_geometry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fragment_box = NormalizedBox(left=0.55, top=0.3, right=0.58, bottom=0.35)
+    fragment_region = SimpleNamespace(
+        region_id="fragment",
+        page_index=0,
+        polygon=(
+            (fragment_box.left, fragment_box.top),
+            (fragment_box.right, fragment_box.top),
+            (fragment_box.right, fragment_box.bottom),
+            (fragment_box.left, fragment_box.bottom),
+        ),
+        text="を",
+    )
+    fragment_result = SimpleNamespace(
+        region_id="fragment",
+        english=None,
+        needs_review=False,
+        review=SimpleNamespace(
+            status="false_positive",
+            findings=(
+                SimpleNamespace(
+                    message=(
+                        "The particle belongs to the neighboring translated caption."
+                    )
+                ),
+            ),
+        ),
+    )
+    source_pdf, source_image, translation_json, captured = build_clipped_glyph_page(
+        tmp_path,
+        monkeypatch,
+        extra_region=fragment_region,
+        extra_result=fragment_result,
+    )
+
+    render_page_proof(
+        source_pdf,
+        source_image,
+        tmp_path / "ocr.json",
+        translation_json,
+        tmp_path / "supplemental" / "proof.pdf",
+        supplemental_cleanup_overrides={"clipped": (fragment_box,)},
+    )
+
+    supplemental = next(
+        region
+        for region in captured["cleanup"]
+        if region.region_id == "clipped#supplemental-cleanup-1"
+    )
+    assert supplemental.polygon.bounds == (
+        fragment_box.left,
+        fragment_box.top,
+        fragment_box.right,
+        fragment_box.bottom,
+    )
+    assert any(
+        region.region_id == supplemental.region_id for region in captured["audited"]
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="supplemental cleanup overrides require translated Japanese owner regions",
+    ):
+        render_page_proof(
+            source_pdf,
+            source_image,
+            tmp_path / "ocr.json",
+            translation_json,
+            tmp_path / "false-owner" / "proof.pdf",
+            supplemental_cleanup_overrides={"fragment": (fragment_box,)},
+        )
 
 
 def test_cleanup_override_must_name_a_translated_japanese_region(
@@ -1938,34 +2013,515 @@ def test_missing_font_and_unfittable_text_fail_explicitly(tmp_path: Path) -> Non
                 minimum_font_size_pt=10,
                 maximum_horizontal_expansion_pt=0,
                 maximum_vertical_expansion_pt=0,
+                maximum_relocation_distance_pt=0,
             ),
         )
 
 
-def test_overlapping_placements_fail_before_drawing(tmp_path: Path) -> None:
+def test_fit_retry_config_requires_stricter_geometry() -> None:
+    with pytest.raises(ValueError, match="fit_retry_padding_pt must be non-negative"):
+        TypesetConfig(fit_retry_padding_pt=-0.01)
+    with pytest.raises(ValueError, match="must not exceed padding_pt"):
+        TypesetConfig(padding_pt=1.0, fit_retry_padding_pt=1.01)
+    with pytest.raises(
+        ValueError, match="fit_retry_leading_ratio must be at least 0.8"
+    ):
+        TypesetConfig(fit_retry_leading_ratio=0.79)
+    with pytest.raises(ValueError, match="must not exceed leading_ratio"):
+        TypesetConfig(leading_ratio=1.1, fit_retry_leading_ratio=1.11)
+    with pytest.raises(ValueError, match="maximum_relocation_distance_pt"):
+        TypesetConfig(maximum_relocation_distance_pt=-0.01)
+
+
+def test_successful_baseline_fit_is_byte_and_geometry_compatible(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "baseline.png"
+    first_output = tmp_path / "baseline-default.pdf"
+    second_output = tmp_path / "baseline-neutral-retries.pdf"
+    Image.new("RGB", (100, 100), "white").save(source)
+    placement = TextPlacement(
+        region_id="baseline",
+        polygon=rectangle(0.2, 0.2, 0.8, 0.8),
+        english="Baseline",
+        font_size_pt=12.0,
+    )
+
+    first = typeset_page(source, source, [placement], first_output, 100, 100)
+    second = typeset_page(
+        source,
+        source,
+        [placement],
+        second_output,
+        100,
+        100,
+        config=TypesetConfig(
+            fit_retry_padding_pt=1.5,
+            fit_retry_leading_ratio=1.2,
+        ),
+    )
+
+    assert first.placements == second.placements
+    assert first_output.read_bytes() == second_output.read_bytes()
+    box = first.placements[0].replacement_box
+    assert (box.left, box.top, box.right, box.bottom) == pytest.approx(
+        (0.215, 0.215, 0.785, 0.785)
+    )
+
+
+def test_zero_padding_retry_fits_exact_source_rectangle_at_six_points(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "zero-padding.png"
+    output = tmp_path / "zero-padding.pdf"
+    Image.new("RGB", (100, 100), "white").save(source)
+    polygon = rectangle(0.2, 0.475, 0.8, 0.525)
+    placement = TextPlacement(
+        region_id="zero-padding",
+        polygon=polygon,
+        english="Fit",
+        font_size_pt=6.0,
+    )
+    with pytest.raises(TextFitError, match="does not fit"):
+        typeset_page(
+            source,
+            source,
+            [placement],
+            tmp_path / "zero-padding-disabled.pdf",
+            100,
+            100,
+            config=TypesetConfig(
+                fit_retry_padding_pt=1.5,
+                fit_retry_leading_ratio=1.2,
+                maximum_horizontal_expansion_pt=0,
+                maximum_vertical_expansion_pt=0,
+                maximum_relocation_distance_pt=0,
+            ),
+        )
+
+    result = typeset_page(
+        source,
+        source,
+        [placement],
+        output,
+        100,
+        100,
+        config=TypesetConfig(
+            maximum_horizontal_expansion_pt=0,
+            maximum_vertical_expansion_pt=0,
+        ),
+    )
+
+    resolved = result.placements[0]
+    box = resolved.replacement_box
+    assert resolved.font_size_pt == 6.0
+    assert (box.left, box.top, box.right, box.bottom) == pytest.approx(polygon.bounds)
+    assert audit_minimum_font_size(result.placements).status is AuditStatus.PASS
+    assert "Fit" in (PdfReader(output).pages[0].extract_text() or "")
+
+
+def test_compact_leading_retry_fits_without_expansion(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "compact-leading.png"
+    output = tmp_path / "compact-leading.pdf"
+    Image.new("RGB", (100, 100), "white").save(source)
+    polygon = rectangle(0.43, 0.4, 0.57, 0.6)
+    placement = TextPlacement(
+        region_id="compact-leading",
+        polygon=polygon,
+        english="Fold here now",
+        font_size_pt=6.0,
+    )
+    with pytest.raises(TextFitError, match="does not fit"):
+        typeset_page(
+            source,
+            source,
+            [placement],
+            tmp_path / "compact-leading-disabled.pdf",
+            100,
+            100,
+            config=TypesetConfig(
+                padding_pt=0,
+                leading_ratio=2.0,
+                fit_retry_leading_ratio=2.0,
+                maximum_horizontal_expansion_pt=0,
+                maximum_vertical_expansion_pt=0,
+                maximum_relocation_distance_pt=0,
+            ),
+        )
+
+    result = typeset_page(
+        source,
+        source,
+        [placement],
+        output,
+        100,
+        100,
+        config=TypesetConfig(
+            padding_pt=0,
+            leading_ratio=2.0,
+            maximum_horizontal_expansion_pt=0,
+            maximum_vertical_expansion_pt=0,
+        ),
+    )
+
+    resolved = result.placements[0]
+    box = resolved.replacement_box
+    assert resolved.font_size_pt == 6.0
+    assert (box.left, box.top, box.right, box.bottom) == pytest.approx(polygon.bounds)
+    assert (
+        " ".join((PdfReader(output).pages[0].extract_text() or "").split())
+        == "Fold here now"
+    )
+
+
+def test_horizontal_scale_retry_preserves_six_point_text(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "horizontal-scale-source.png"
+    output = tmp_path / "horizontal-scale-proof.pdf"
+    Image.new("RGB", (100, 100), "white").save(source)
+    polygon = rectangle(0.3, 0.45, 0.7, 0.55)
+    placement = TextPlacement(
+        region_id="horizontal-scale",
+        polygon=polygon,
+        english="Counterclockwise",
+        font_size_pt=6.0,
+    )
+
+    with pytest.raises(TextFitError):
+        typeset_page(
+            source,
+            source,
+            [placement],
+            output,
+            100,
+            100,
+            config=TypesetConfig(
+                padding_pt=0,
+                fit_retry_padding_pt=0,
+                minimum_horizontal_scale_percent=100,
+                maximum_horizontal_expansion_pt=0,
+                maximum_vertical_expansion_pt=0,
+                maximum_relocation_distance_pt=0,
+            ),
+        )
+
+    result = typeset_page(
+        source,
+        source,
+        [placement],
+        output,
+        100,
+        100,
+        config=TypesetConfig(
+            padding_pt=0,
+            fit_retry_padding_pt=0,
+            maximum_horizontal_expansion_pt=0,
+            maximum_vertical_expansion_pt=0,
+            maximum_relocation_distance_pt=0,
+        ),
+    )
+
+    resolved = result.placements[0]
+    assert resolved.font_size_pt == 6.0
+    assert resolved.placement_strategy == "anchored"
+    assert 75.0 <= resolved.horizontal_scale_percent < 100.0
+    assert "Counterclockwise" in (PdfReader(output).pages[0].extract_text() or "")
+
+
+def test_nearby_background_relocation_is_recorded(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "relocation-source.png"
+    output = tmp_path / "relocation-proof.pdf"
+    Image.new("RGB", (100, 100), "white").save(source)
+    polygon = rectangle(0.4, 0.49, 0.6, 0.51)
+    placement = TextPlacement(
+        region_id="relocated",
+        polygon=polygon,
+        english="Fold",
+        font_size_pt=6.0,
+    )
+
+    with pytest.raises(TextFitError):
+        typeset_page(
+            source,
+            source,
+            [placement],
+            output,
+            100,
+            100,
+            config=TypesetConfig(
+                padding_pt=0,
+                fit_retry_padding_pt=0,
+                maximum_horizontal_expansion_pt=0,
+                maximum_vertical_expansion_pt=0,
+                maximum_relocation_distance_pt=0,
+            ),
+        )
+
+    result = typeset_page(
+        source,
+        source,
+        [placement],
+        output,
+        100,
+        100,
+        config=TypesetConfig(
+            padding_pt=0,
+            fit_retry_padding_pt=0,
+            maximum_horizontal_expansion_pt=0,
+            maximum_vertical_expansion_pt=0,
+        ),
+    )
+
+    resolved = result.placements[0]
+    assert resolved.font_size_pt >= 6.0
+    assert resolved.placement_strategy == "relocated"
+    assert "Fold" in (PdfReader(output).pages[0].extract_text() or "")
+
+
+def test_vertical_text_expands_on_physical_vertical_axis_and_stays_selectable(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "vertical-safe-expansion.png"
+    output = tmp_path / "vertical-safe-expansion.pdf"
+    Image.new("RGB", (100, 100), "white").save(source)
+    polygon = rectangle(0.45, 0.45, 0.55, 0.55)
+    placement = TextPlacement(
+        region_id="vertical-safe-expansion",
+        polygon=polygon,
+        english="Rabbit",
+        font_size_pt=6.0,
+        orientation="vertical",
+    )
+
+    result = typeset_page(
+        source,
+        source,
+        [placement],
+        output,
+        100,
+        100,
+        config=TypesetConfig(
+            padding_pt=0,
+            maximum_horizontal_expansion_pt=0,
+            maximum_vertical_expansion_pt=20,
+        ),
+    )
+
+    resolved = result.placements[0]
+    box = resolved.replacement_box
+    assert resolved.rotation_degrees == -90
+    assert resolved.font_size_pt == 6.0
+    assert (box.left, box.right) == pytest.approx(
+        (polygon.bounds[0], polygon.bounds[2])
+    )
+    assert box.top < polygon.bounds[1]
+    assert box.bottom > polygon.bounds[3]
+    physical_vertical_expansion_pt = (
+        polygon.bounds[1] - box.top + box.bottom - polygon.bounds[3]
+    ) * 100
+    assert physical_vertical_expansion_pt <= 20 + 1e-7
+    assert "Rabbit" in (PdfReader(output).pages[0].extract_text() or "")
+
+
+def test_vertical_retry_recovers_when_primary_padding_erases_short_axis(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "vertical-padding-retry.png"
+    output = tmp_path / "vertical-padding-retry.pdf"
+    Image.new("RGB", (100, 100), "white").save(source)
+    polygon = rectangle(0.49, 0.45, 0.51, 0.55)
+
+    result = typeset_page(
+        source,
+        source,
+        [
+            TextPlacement(
+                region_id="vertical-padding-retry",
+                polygon=polygon,
+                english="A",
+                font_size_pt=6.0,
+                orientation="vertical",
+            )
+        ],
+        output,
+        100,
+        100,
+        config=TypesetConfig(
+            maximum_horizontal_expansion_pt=20,
+            maximum_vertical_expansion_pt=0,
+        ),
+    )
+
+    box = result.placements[0].replacement_box
+    assert result.placements[0].rotation_degrees == -90
+    assert box.left < polygon.bounds[0]
+    assert box.right > polygon.bounds[2]
+    assert "A" in (PdfReader(output).pages[0].extract_text() or "")
+
+
+def test_vertical_expansion_stops_before_diagram_pixels(tmp_path: Path) -> None:
+    source = tmp_path / "vertical-diagram-blocked.png"
+    image = Image.new("RGB", (100, 100), "white")
+    draw = ImageDraw.Draw(image)
+    draw.line((0, 43, 99, 43), fill="black")
+    draw.line((0, 56, 99, 56), fill="black")
+    image.save(source)
+    placement = TextPlacement(
+        region_id="vertical-diagram-blocked",
+        polygon=rectangle(0.45, 0.45, 0.55, 0.55),
+        english="Rabbit",
+        font_size_pt=6.0,
+        orientation="vertical",
+    )
+    output = tmp_path / "vertical-diagram-blocked.pdf"
+
+    with pytest.raises(TextFitError, match="vertical region.*does not fit"):
+        typeset_page(
+            source,
+            source,
+            [placement],
+            output,
+            100,
+            100,
+            config=TypesetConfig(
+                padding_pt=0,
+                maximum_horizontal_expansion_pt=0,
+                maximum_vertical_expansion_pt=20,
+                maximum_relocation_distance_pt=0,
+            ),
+        )
+
+    assert not output.exists()
+
+
+def test_vertical_expansion_does_not_cross_protected_pixels(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "vertical-protected-blocked.png"
+    Image.new("RGB", (100, 100), "white").save(source)
+    placement = TextPlacement(
+        region_id="vertical-protected-blocked",
+        polygon=rectangle(0.45, 0.45, 0.55, 0.55),
+        english="Rabbit",
+        font_size_pt=6.0,
+        orientation="vertical",
+    )
+    protected_regions = (
+        SourcePolygon(
+            region_id="diagram-above",
+            page_index=0,
+            polygon=rectangle(0.0, 0.42, 1.0, 0.44),
+        ),
+        SourcePolygon(
+            region_id="diagram-below",
+            page_index=0,
+            polygon=rectangle(0.0, 0.56, 1.0, 0.58),
+        ),
+    )
+    output = tmp_path / "vertical-protected-blocked.pdf"
+
+    with pytest.raises(TextFitError, match="vertical region.*does not fit"):
+        typeset_page(
+            source,
+            source,
+            [placement],
+            output,
+            100,
+            100,
+            protected_regions=protected_regions,
+            config=TypesetConfig(
+                padding_pt=0,
+                maximum_horizontal_expansion_pt=0,
+                maximum_vertical_expansion_pt=20,
+                maximum_relocation_distance_pt=0,
+            ),
+        )
+
+    assert not output.exists()
+
+
+def test_overlapping_source_boxes_allow_disjoint_final_replacements(
+    tmp_path: Path,
+) -> None:
     image_path = tmp_path / "background.png"
+    output_path = tmp_path / "disjoint-overlap.pdf"
     Image.new("RGB", (200, 100), "white").save(image_path)
     placements = [
         TextPlacement(
             region_id="first",
-            polygon=rectangle(0.1, 0.1, 0.6, 0.8),
+            polygon=rectangle(0.4, 0.4, 0.52, 0.6),
             english="First",
+            replacement_box_override=NormalizedBox(
+                left=0.15, top=0.4, right=0.35, bottom=0.6
+            ),
         ),
         TextPlacement(
             region_id="second",
-            polygon=rectangle(0.5, 0.2, 0.9, 0.9),
+            polygon=rectangle(0.48, 0.4, 0.6, 0.6),
             english="Second",
+            replacement_box_override=NormalizedBox(
+                left=0.65, top=0.4, right=0.9, bottom=0.6
+            ),
         ),
     ]
-    with pytest.raises(PlacementOverlapError, match="overlap"):
+
+    result = typeset_page(
+        image_path,
+        image_path,
+        placements,
+        output_path,
+        200,
+        100,
+    )
+
+    assert result.output_pdf == output_path
+    assert result.placements[0].replacement_box.right < (
+        result.placements[1].replacement_box.left
+    )
+
+
+def test_overlapping_source_boxes_reject_colliding_final_replacements(
+    tmp_path: Path,
+) -> None:
+    image_path = tmp_path / "background.png"
+    output_path = tmp_path / "colliding-overlap.pdf"
+    Image.new("RGB", (200, 100), "white").save(image_path)
+    placements = [
+        TextPlacement(
+            region_id="first",
+            polygon=rectangle(0.4, 0.4, 0.52, 0.6),
+            english="First",
+            replacement_box_override=NormalizedBox(
+                left=0.25, top=0.4, right=0.55, bottom=0.6
+            ),
+        ),
+        TextPlacement(
+            region_id="second",
+            polygon=rectangle(0.48, 0.4, 0.6, 0.6),
+            english="Second",
+            replacement_box_override=NormalizedBox(
+                left=0.45, top=0.4, right=0.75, bottom=0.6
+            ),
+        ),
+    ]
+
+    with pytest.raises(
+        PlacementOverlapError, match="resolved replacement boxes overlap"
+    ):
         typeset_page(
             image_path,
             image_path,
             placements,
-            tmp_path / "overlap.pdf",
+            output_path,
             200,
             100,
         )
+    assert not output_path.exists()
 
 
 def test_dense_horizontal_text_expands_only_into_verified_blank_space(
@@ -2166,7 +2722,10 @@ def test_diagram_ink_blocks_horizontal_expansion(tmp_path: Path) -> None:
             tmp_path / "blocked.pdf",
             300,
             120,
-            config=TypesetConfig(maximum_horizontal_expansion_pt=60),
+            config=TypesetConfig(
+                maximum_horizontal_expansion_pt=60,
+                maximum_relocation_distance_pt=0,
+            ),
         )
 
 
@@ -2360,6 +2919,8 @@ def test_horizontal_text_wraps_via_verified_vertical_growth(
         300,
         200,
         config=TypesetConfig(
+            fit_retry_padding_pt=1.5,
+            fit_retry_leading_ratio=1.2,
             maximum_horizontal_expansion_pt=0,
             maximum_vertical_expansion_pt=20,
         ),
@@ -2369,8 +2930,9 @@ def test_horizontal_text_wraps_via_verified_vertical_growth(
     assert resolved.font_size_pt == 6.0
     assert resolved.replacement_box.left >= polygon.bounds[0]
     assert resolved.replacement_box.right <= polygon.bounds[2]
-    assert resolved.replacement_box.top < polygon.bounds[1]
-    assert resolved.replacement_box.bottom > polygon.bounds[3]
+    padding_y = 1.5 / 200
+    assert resolved.replacement_box.top < polygon.bounds[1] + padding_y
+    assert resolved.replacement_box.bottom > polygon.bounds[3] - padding_y
     assert resolved.replacement_box.top > 0.35
     assert resolved.replacement_box.bottom < 0.65
     assert (
@@ -2405,7 +2967,7 @@ def test_vertical_growth_stops_at_diagram_ink(tmp_path: Path) -> None:
                 TextPlacement(
                     region_id="blocked",
                     polygon=polygon,
-                    english="hidden valley fold line",
+                    english="hidden valley fold line along the center crease",
                     font_size_pt=6.0,
                 )
             ],
@@ -2413,8 +2975,11 @@ def test_vertical_growth_stops_at_diagram_ink(tmp_path: Path) -> None:
             300,
             200,
             config=TypesetConfig(
+                fit_retry_padding_pt=1.5,
+                fit_retry_leading_ratio=1.2,
                 maximum_horizontal_expansion_pt=0,
                 maximum_vertical_expansion_pt=20,
+                maximum_relocation_distance_pt=0,
             ),
         )
 
@@ -2509,6 +3074,11 @@ def test_vertical_text_clipping_and_under_minimum_are_rejected(
             tmp_path / "clipped.pdf",
             200,
             200,
+            config=TypesetConfig(
+                maximum_horizontal_expansion_pt=0,
+                maximum_vertical_expansion_pt=0,
+                maximum_relocation_distance_pt=0,
+            ),
         )
 
     undersized = clipped.model_copy(
@@ -2665,6 +3235,23 @@ def test_marker_component_is_excluded_from_cleanup_and_evidence_persists(
     assert inferred.edge == "trailing"
     assert inferred.evidence == "image_inferred"
 
+    off_row_image = inferred_image.copy()
+    off_row_draw = ImageDraw.Draw(off_row_image)
+    off_row_draw.rectangle((145, 30, 175, 65), fill="white")
+    off_row_draw.polygon(
+        ((160, 88), (151, 80), (151, 96)),
+        fill=(105, 35, 45),
+    )
+    assert (
+        _detect_protected_marker(
+            np.asarray(off_row_image),
+            region,
+            source_text="折る",
+            english="Fold",
+        )
+        is None
+    )
+
     decorative_image = Image.new("RGB", (200, 100), "white")
     decorative_draw = ImageDraw.Draw(decorative_image)
     decorative_draw.polygon(
@@ -2691,6 +3278,174 @@ def test_marker_component_is_excluded_from_cleanup_and_evidence_persists(
             region,
             source_text="◀折る",
             english="◀ Fold",
+        )
+
+
+def test_matched_marker_search_contains_component_outside_ocr_polygon() -> None:
+    image = Image.new("RGB", (200, 100), "white")
+    ImageDraw.Draw(image).polygon(
+        ((72, 48), (55, 39), (55, 57)),
+        fill=(138, 83, 67),
+    )
+    region = SourcePolygon(
+        region_id="outside-ocr-marker",
+        page_index=0,
+        polygon=rectangle(0.4, 0.3, 0.9, 0.7),
+    )
+
+    marker = _detect_protected_marker(
+        np.asarray(image),
+        region,
+        source_text="▶折る",
+        english="▶ Fold",
+    )
+
+    assert marker is not None
+    assert marker.edge == "leading"
+    assert marker.shape == "right_triangle"
+    assert marker.component_bbox_px[2] <= 80
+    assert marker.saturated_pixel_count > 0
+
+
+def test_matched_grayscale_right_marker_uses_in_region_contrast_fallback() -> None:
+    image = Image.new("RGB", (200, 100), "white")
+    ImageDraw.Draw(image).polygon(
+        ((54, 48), (42, 40), (42, 56)),
+        fill=(112, 112, 112),
+    )
+    region = SourcePolygon(
+        region_id="grayscale-marker",
+        page_index=0,
+        polygon=rectangle(0.2, 0.3, 0.8, 0.7),
+    )
+
+    marker = _detect_protected_marker(
+        np.asarray(image),
+        region,
+        source_text="▶折る",
+        english="▶ Fold",
+    )
+
+    assert marker is not None
+    assert marker.token == "▶"
+    assert marker.edge == "leading"
+    assert marker.evidence == "matched_token"
+    assert marker.shape == "right_triangle"
+    assert marker.component_bbox_px == (42, 40, 55, 57)
+    assert marker.saturated_pixel_count == 0
+    assert marker.box == NormalizedBox(
+        left=40 / 200,
+        top=38 / 100,
+        right=57 / 200,
+        bottom=59 / 100,
+    )
+    assert (
+        _detect_protected_marker(
+            np.asarray(image),
+            region,
+            source_text="折る",
+            english="Fold",
+        )
+        is None
+    )
+
+
+def test_below_region_saturated_component_does_not_poison_matched_fallback() -> None:
+    image = Image.new("RGB", (200, 100), "white")
+    draw = ImageDraw.Draw(image)
+    draw.polygon(
+        ((54, 48), (42, 40), (42, 56)),
+        fill=(112, 112, 112),
+    )
+    draw.polygon(
+        ((54, 80), (42, 72), (42, 88)),
+        fill=(160, 20, 20),
+    )
+    region = SourcePolygon(
+        region_id="bounded-marker",
+        page_index=0,
+        polygon=rectangle(0.2, 0.3, 0.8, 0.7),
+    )
+
+    marker = _detect_protected_marker(
+        np.asarray(image),
+        region,
+        source_text="▶折る",
+        english="▶ Fold",
+    )
+
+    assert marker is not None
+    assert marker.component_bbox_px == (42, 40, 55, 57)
+    assert marker.component_bbox_px[3] <= 70
+    assert marker.saturated_pixel_count == 0
+
+
+def test_bounded_saturated_growth_defers_to_unique_in_region_fallback() -> None:
+    image = Image.new("RGB", (200, 100), "white")
+    draw = ImageDraw.Draw(image)
+    draw.polygon(
+        ((54, 48), (42, 40), (42, 56)),
+        fill=(112, 112, 112),
+    )
+    draw.line((22, 48, 32, 48), fill=(245, 235, 235))
+    draw.rectangle((32, 46, 35, 50), fill=(180, 80, 80))
+    region = SourcePolygon(
+        region_id="bounded-growth-marker",
+        page_index=0,
+        polygon=rectangle(0.2, 0.3, 0.8, 0.7),
+    )
+
+    marker = _detect_protected_marker(
+        np.asarray(image),
+        region,
+        source_text="▶折る",
+        english="▶ Fold",
+    )
+
+    assert marker is not None
+    assert marker.component_bbox_px == (42, 40, 55, 57)
+    assert marker.saturated_pixel_count == 0
+
+
+def test_matched_marker_fallback_rejects_blank_edge_strip() -> None:
+    region = SourcePolygon(
+        region_id="blank-marker",
+        page_index=0,
+        polygon=rectangle(0.2, 0.3, 0.8, 0.7),
+    )
+
+    with pytest.raises(ValueError, match="no unique dark/local-contrast fallback"):
+        _detect_protected_marker(
+            np.asarray(Image.new("RGB", (200, 100), "white")),
+            region,
+            source_text="▶折る",
+            english="▶ Fold",
+        )
+
+
+def test_matched_marker_fallback_rejects_two_compatible_edge_components() -> None:
+    image = Image.new("RGB", (200, 100), "white")
+    draw = ImageDraw.Draw(image)
+    draw.polygon(
+        ((53, 48), (42, 40), (42, 56)),
+        fill=(112, 112, 112),
+    )
+    draw.polygon(
+        ((63, 48), (55, 40), (55, 56)),
+        fill=(112, 112, 112),
+    )
+    region = SourcePolygon(
+        region_id="ambiguous-marker",
+        page_index=0,
+        polygon=rectangle(0.2, 0.3, 0.8, 0.7),
+    )
+
+    with pytest.raises(ValueError, match="no unique dark/local-contrast fallback"):
+        _detect_protected_marker(
+            np.asarray(image),
+            region,
+            source_text="▶折る",
+            english="▶ Fold",
         )
 
 

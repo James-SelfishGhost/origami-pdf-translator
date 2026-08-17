@@ -568,6 +568,23 @@ def page_correction_problems(
         return tuple(problems), 0
     accepted = set(revision.accepted_region_ids)
     entries = {entry.region_id: entry for entry in revision.revisions}
+    review_models = {
+        result.review.model
+        for result in translation.result.results
+        if result.review is not None
+    }
+    mixed_reviewers = len(review_models) > 1
+    expected_mixed_label = f"mixed[{','.join(sorted(review_models))}]"
+    mixed_revision_label = revision.reviewer_model.startswith("mixed[")
+    if mixed_reviewers and revision.reviewer_model != expected_mixed_label:
+        problems.append(
+            f"{page_label} has mixed per-region reviewers {sorted(review_models)} "
+            f"but the revision file records {revision.reviewer_model!r}"
+        )
+    elif not mixed_reviewers and mixed_revision_label:
+        problems.append(
+            f"{page_label} records mixed revision provenance for one reviewer"
+        )
     region_ids = {result.region_id for result in translation.result.results}
     unknown = sorted((accepted | set(entries)) - region_ids)
     if unknown:
@@ -579,7 +596,7 @@ def page_correction_problems(
         if review is None:
             problems.append(f"{label} carries no review provenance")
             continue
-        if review.model != revision.reviewer_model:
+        if not mixed_reviewers and review.model != revision.reviewer_model:
             problems.append(
                 f"{label} was reviewed by {review.model!r} but the revision file "
                 f"records {revision.reviewer_model!r}"
@@ -615,11 +632,12 @@ def correction_provenance_check(
     cleanup_overrides: Sequence[PacketLayoutRevision] = (),
     cleanup_exclusions: Sequence[PacketLayoutRevision] = (),
     marker_cleanup_windows: Sequence[PacketLayoutRevision] = (),
+    supplemental_cleanup_boxes: Sequence[PacketLayoutRevision] = (),
 ) -> AuditCheck:
     """Report whether every reviewed correction carries matching provenance.
 
-    Reviewed cleanup masks, reviewed cleanup exclusions, and reviewed marker
-    cleanup windows change no translation, so they cannot be covered by a revision
+    Reviewed cleanup masks, exclusions, marker cleanup windows, and supplemental
+    cleanup boxes change no translation, so they cannot be covered by a revision
     file. They are named here instead, so the blocking provenance record always
     discloses the exact source geometry a human authorized erasing, the exact
     source geometry a human ordered preserved, and the exact window of protected
@@ -666,6 +684,17 @@ def correction_provenance_check(
             marker_cleanup_windows, key=lambda item: (item.page_index, item.region_id)
         )
     )
+    named_supplemental_cleanup = ", ".join(
+        f"page {revision.page_index + 1} region {revision.region_id} "
+        + " ".join(
+            f"[{box.left:.6f} {box.top:.6f} {box.right:.6f} {box.bottom:.6f}]"
+            for box in revision.supplemental_cleanup_boxes
+        )
+        for revision in sorted(
+            supplemental_cleanup_boxes,
+            key=lambda item: (item.page_index, item.region_id),
+        )
+    )
     return AuditCheck(
         name=name,
         status=AuditStatus.PASS,
@@ -675,7 +704,8 @@ def correction_provenance_check(
             "covered by matching revision provenance; reviewed cleanup mask "
             f"overrides: {named_cleanup or 'none'}; reviewed protected cleanup "
             f"exclusions: {named_exclusions or 'none'}; reviewed marker cleanup "
-            f"windows: {named_windows or 'none'}"
+            f"windows: {named_windows or 'none'}; reviewed supplemental cleanup "
+            f"boxes: {named_supplemental_cleanup or 'none'}"
         ),
     )
 

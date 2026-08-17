@@ -93,6 +93,9 @@ def test_request_preserves_structural_numbers_labels_and_measurements() -> None:
     assert request.items[2].preserve_tokens == ["A", "10 mm"]
     assert request.items[3].preserve_tokens == ["90 cm"]
     assert request.items[4].preserve_tokens == ["12"]
+    assert request.items[0].layout is not None
+    assert request.items[0].layout.source_box == (0.1, 0.1, 0.9, 0.2)
+    assert request.items[0].layout.orientation == "unknown"
 
 
 def test_request_preserves_reading_order() -> None:
@@ -889,9 +892,12 @@ def test_packet_multiple_concurrent_failures_raise_one_ordered_summary(
     [
         TranslationSchemaError("invalid structured response"),
         TranslationLengthError("finish_reason=length"),
+        TranslationHTTPError(404, "no compatible endpoints"),
+        TranslationHTTPError(429, "rate limited"),
+        TranslationHTTPError(503, "provider unavailable"),
     ],
 )
-def test_corrective_fallback_triggers_only_for_malformed_responses(
+def test_corrective_fallback_triggers_for_recoverable_primary_failures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: Exception,
@@ -943,7 +949,6 @@ def test_corrective_fallback_triggers_only_for_malformed_responses(
     "failure",
     [
         TranslationTransportError("connection reset"),
-        TranslationHTTPError(429, "rate limited"),
         TranslationHTTPError(401, "unauthorized"),
         TranslationProviderError("content filter"),
     ],
@@ -1104,6 +1109,34 @@ def test_packet_chunks_dense_page_with_full_context_order_and_mixed_evidence(
     assert artifact.result.usage.cost == pytest.approx(0.06)
 
 
+def test_translation_bisects_model_schema_failures_to_exact_ids() -> None:
+    request = build_translation_request(
+        _dense_packet_page(0, 3),
+        glossary=_glossary().accepted_entries,
+    )
+
+    class FakeTranslator:
+        model = DEFAULT_OPENROUTER_MODEL
+        prompt_version = DEFAULT_PROMPT_VERSION
+        calls: list[int] = []
+
+        def translate(self, current: TranslationRequest) -> TranslationBatchResult:
+            type(self).calls.append(len(current.items))
+            if len(current.items) > 1:
+                raise TranslationSchemaError("malformed structured response")
+            return _batch(current)
+
+    result = translation_workflow._translate_with_bisection(
+        FakeTranslator(),
+        None,
+        request,
+    )
+
+    assert FakeTranslator.calls == [3, 1, 2, 1, 1]
+    assert result.requested_region_ids == [item.region_id for item in request.items]
+    assert [item.region_id for item in result.results] == result.requested_region_ids
+
+
 def test_packet_fallback_preserves_primary_chunks_and_resumes_mixed_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1128,7 +1161,10 @@ def test_packet_fallback_preserves_primary_chunks_and_resumes_mixed_provenance(
 
         def translate(self, request: TranslationRequest) -> TranslationBatchResult:
             type(self).calls.append((self.model, len(request.items)))
-            if self.model == DEFAULT_OPENROUTER_MODEL and len(request.items) == 5:
+            if (
+                self.model == DEFAULT_OPENROUTER_MODEL
+                and request.items[0].region_id >= "p0001-r0041"
+            ):
                 raise TranslationSchemaError("structured response is invalid")
             if self.model == DEFAULT_CORRECTIVE_FALLBACK_MODEL:
                 return _batch(
@@ -1172,11 +1208,11 @@ def test_packet_fallback_preserves_primary_chunks_and_resumes_mixed_provenance(
             "c0002.translation-chunk.json",
         )
     }
-    assert FakeTranslator.calls == [
+    assert FakeTranslator.calls[:2] == [
         (DEFAULT_OPENROUTER_MODEL, 20),
         (DEFAULT_OPENROUTER_MODEL, 20),
-        (DEFAULT_OPENROUTER_MODEL, 5),
     ]
+    assert all(model == DEFAULT_OPENROUTER_MODEL for model, _ in FakeTranslator.calls)
     assert not (chunk_dir / "c0003.translation-chunk.json").exists()
 
     FakeTranslator.calls.clear()

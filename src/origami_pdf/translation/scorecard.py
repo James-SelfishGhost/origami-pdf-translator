@@ -31,6 +31,11 @@ class TranslationCriterion(StrictModel):
     status: CriterionStatus
     notes: NonEmptyString | None = None
 
+    @field_validator("notes", mode="before")
+    @classmethod
+    def blank_notes_are_absent(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
 
 class CriticalSemanticError(StrictModel):
     category: CriticalSemanticErrorCategory
@@ -50,6 +55,11 @@ class RegionTranslationScore(StrictModel):
     critical_errors: list[CriticalSemanticError] = Field(default_factory=list)
     disposition: TranslationDisposition
     notes: NonEmptyString | None = None
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def blank_notes_are_absent(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")
     def disposition_matches_review(self) -> RegionTranslationScore:

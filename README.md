@@ -246,37 +246,32 @@ The project should reuse proven components and ideas while owning the origami-sp
 
 ## Current status
 
-Milestones 1–5 are engineering-complete on the M5 Pro CPU profile. The accepted
-seven-page packet partitions all 167 regions into 130 accepted, 33 revised, 4
-`false_positive`, and 0 `needs_review`; its proof and audit contracts remain the
-quality baseline.
+Milestones 1–6 are complete on the M5 Pro CPU profile. The accepted seven-page
+packet remains the representative baseline, and the 114-page sample now has its
+first human-accepted full-book English PDF.
 
-The 114-page Milestone 5 run completed render, OCR, translation, semantic
-review, 13 explicitly authorized bounded crop-vision corrections, revision, and
-proof attempts. Its historical Milestone 5 queue contained 472 findings. A
-manual root-cause pass reclassified raw secondary-OCR comparisons as advisory
-and removed derivative downstream fallout. A representative automated
-correction rerun on page 17 then reduced the live queue to 352 findings and
-reached the genuine proof text-fit gate; no page was accepted or waived.
+The Milestone 6 review pass resolved or explicitly waived every blocking
+translation, cleanup, marker-protection, text-fit, and residue finding. The
+deterministic queue now has zero unresolved P0 or P1 items; 218 P2 advisory
+findings remain visible as nonblocking evidence. Six exact residue-detector
+false positives are human-waived because their crops contain protected
+photographic content, arrow/leader geometry, or a step-number stroke rather
+than Japanese text.
 
-The generated 114-page `REVIEW DRAFT / NOT ACCEPTED` PDF contains 12
-hash-verified translated proof pages and 102 immutable source-render fallbacks.
-It is full-book engineering evidence, not a translated publication or
-production-quality claim. Linux/AMD and broader reviewed OCR truth remain open.
+The strict production finalizer passes all 15 checks across all 114 source
+pages, including correction provenance, page proofs, region coverage, geometry,
+visual integrity, raster and Unicode residue, readability, page order,
+searchability, and reproducibility. Chromium, macOS Quick Look, and Preview
+opened the accepted artifact:
 
-The Milestone 6 localhost editor foundation is implemented. Review now starts
-with user-led page inspection: use visible failure patterns to decide whether
-the next fix belongs in OCR, translation, vision, or layout before spending
-time on individual finding decisions. The canonical stage report and final
-document audits—not the diagnostic queue by itself—prevent an unfinished draft
-from becoming an accepted PDF.
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/full-book/book.translated.pdf`
 
-The default book view shows the real rendered proof whenever one exists. When
-strict proof rendering is blocked, it instead builds a clearly labeled,
-browser-only working preview by placing every available English translation
-over the source page. Dashed amber regions remain unresolved. This preview is
-for diagnosis only: it is not persisted, assembled, or accepted by the strict
-finalizer.
+SHA-256:
+`c5392ae506a002a47d94191610c4241828bf23766dbda3f6dc47261fbd53180f`.
+
+The historical `REVIEW DRAFT / NOT ACCEPTED` PDF remains non-accepted evidence;
+it is not the artifact above. Linux x86_64, AMD/ROCm, and cross-platform
+portability remain open Milestone 7 gates.
 
 ## Privacy and rights
 

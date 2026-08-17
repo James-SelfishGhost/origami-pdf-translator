@@ -50,7 +50,7 @@ def test_default_model_has_immutable_dated_price_metadata() -> None:
 
 
 def test_default_prompt_version_tracks_milestone_two_contract() -> None:
-    assert DEFAULT_PROMPT_VERSION == "origami-translation-v6"
+    assert DEFAULT_PROMPT_VERSION == "origami-translation-v7"
 
 
 def test_supported_models_have_dated_pinned_price_metadata() -> None:
@@ -380,7 +380,7 @@ def test_estimate_uses_the_exact_dispatched_payload(
     )
 
 
-def test_unaccepted_glossary_term_from_model_is_rejected(
+def test_unaccepted_glossary_term_from_model_is_escalated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
@@ -394,8 +394,12 @@ def test_unaccepted_glossary_term_from_model_is_rejected(
         model=MODEL,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    with pytest.raises(TranslationSchemaError, match="not present"):
-        translator.translate(make_request())
+    translated = translator.translate(make_request()).results[0]
+    assert translated.glossary_terms == []
+    assert translated.needs_review is True
+    assert translated.review_reason == (
+        "model reported unaccepted glossary terms: valley fold"
+    )
 
 
 def test_malformed_structured_json_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -426,6 +430,48 @@ def test_missing_region_id_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     with pytest.raises(TranslationSchemaError, match=r"missing=\['p001-r0002'\]"):
         translator.translate(make_request(two_items=True))
+
+
+def test_translation_normalizes_irrelevant_review_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    model_output = model_result()
+    model_output["review_reason"] = "No concerns after all."
+    body = openrouter_response([model_output])
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body))
+        ),
+    )
+
+    result = translator.translate(make_request())
+
+    assert result.results[0].needs_review is False
+    assert result.results[0].review_reason is None
+
+
+def test_translation_promotes_unflagged_low_confidence_to_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    model_output = model_result()
+    model_output["confidence"] = "low"
+    body = openrouter_response([model_output])
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body))
+        ),
+    )
+
+    result = translator.translate(make_request())
+
+    assert result.results[0].needs_review is True
+    assert result.results[0].review_reason == (
+        "model reported ambiguity or low confidence"
+    )
 
 
 def test_local_preserve_tokens_must_appear_in_english(
@@ -859,7 +905,7 @@ def test_review_can_disable_zdr(monkeypatch: pytest.MonkeyPatch) -> None:
     assert payload["provider"]["zdr"] is False
 
 
-def test_review_requires_exact_region_coverage(
+def test_review_requires_requested_coverage_and_normalizes_overcomplete_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
@@ -878,10 +924,20 @@ def test_review_requires_exact_region_coverage(
         reviewer.review(make_review_request(two_items=True))
 
     regions = [review_outcome(), review_outcome(region_id="p001-r0003")]
-    with pytest.raises(TranslationSchemaError, match=r"extra=\['p001-r0003'\]"):
-        reviewer.review(make_review_request())
+    assert reviewer.review(make_review_request()).requested_region_ids == ["p001-r0001"]
 
     regions = [review_outcome(), review_outcome()]
+    assert reviewer.review(make_review_request()).requested_region_ids == ["p001-r0001"]
+
+    regions = [
+        review_outcome(),
+        review_outcome(
+            disposition="revised",
+            corrected_english="Valley-fold A.",
+            severity="warning",
+            rationale="different answer",
+        ),
+    ]
     with pytest.raises(TranslationSchemaError, match="duplicate region IDs"):
         reviewer.review(make_review_request())
 
@@ -927,7 +983,6 @@ def test_review_revision_must_repeat_every_preserve_token(
             corrected_english="not allowed",
         ),
         review_outcome(disposition="needs_review", severity="error"),
-        review_outcome(corrected_english="accepted regions carry no correction"),
     ],
 )
 def test_review_outcomes_must_map_onto_a_revision_entry(
@@ -943,6 +998,53 @@ def test_review_outcomes_must_map_onto_a_revision_entry(
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     with pytest.raises(TranslationSchemaError, match="schema validation"):
+        reviewer.review(make_review_request())
+
+
+def test_accepted_review_normalizes_an_unchanged_corrected_english(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=openrouter_review_response(
+                [review_outcome(corrected_english="Valley-fold point A.")]
+            ),
+        )
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    result = reviewer.review(make_review_request())
+
+    assert result.outcomes[0].disposition == "accepted"
+    assert result.outcomes[0].corrected_english is None
+
+
+def test_accepted_review_rejects_changed_corrected_english(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=openrouter_review_response(
+                [review_outcome(corrected_english="Mountain-fold point A.")]
+            ),
+        )
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(
+        TranslationSchemaError,
+        match="accepted review region changes the draft English",
+    ):
         reviewer.review(make_review_request())
 
 

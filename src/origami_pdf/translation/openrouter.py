@@ -11,7 +11,14 @@ from types import MappingProxyType
 from typing import Annotated, Literal, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from .models import (
     GlossaryEntry,
@@ -32,11 +39,11 @@ from .scorecard import (
 )
 
 OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_PROMPT_VERSION = "origami-translation-v6"
-DEFAULT_REVIEW_PROMPT_VERSION = "origami-review-v2"
+DEFAULT_PROMPT_VERSION = "origami-translation-v7"
+DEFAULT_REVIEW_PROMPT_VERSION = "origami-review-v3"
 DEFAULT_OPENROUTER_MODEL = "z-ai/glm-5.2"
 DEFAULT_CORRECTIVE_FALLBACK_MODEL = "openai/gpt-5.6-terra"
-DEFAULT_MAX_OUTPUT_TOKENS = 128_000
+DEFAULT_MAX_OUTPUT_TOKENS = 16_384
 MAX_OUTPUT_TOKENS = 128_000
 MAX_REQUEST_ITEMS = 128
 MAX_ITEM_TEXT_UTF8_BYTES = 16 * 1024
@@ -201,16 +208,27 @@ class _ModelResult(BaseModel):
     needs_review: bool
     review_reason: NonEmptyString | None
 
+    @field_validator("review_reason", mode="before")
+    @classmethod
+    def blank_review_reason_is_absent(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
     @model_validator(mode="after")
     def review_state_is_consistent(self) -> _ModelResult:
+        if not self.needs_review and (self.ambiguities or self.confidence == "low"):
+            return self.model_copy(
+                update={
+                    "needs_review": True,
+                    "review_reason": (
+                        self.review_reason
+                        or "model reported ambiguity or low confidence"
+                    ),
+                }
+            )
         if self.needs_review and self.review_reason is None:
             raise ValueError("review_reason is required when needs_review is true")
         if not self.needs_review and self.review_reason is not None:
-            raise ValueError("review_reason must be null when needs_review is false")
-        if self.ambiguities and not self.needs_review:
-            raise ValueError("results with ambiguities must require review")
-        if self.confidence == "low" and not self.needs_review:
-            raise ValueError("low-confidence results must require review")
+            return self.model_copy(update={"review_reason": None})
         return self
 
 
@@ -249,11 +267,14 @@ class RegionReviewOutcome(StrictModel):
     rationale: NonEmptyString | None
     notes: NonEmptyString | None
 
+    @field_validator("corrected_english", "rationale", "notes", mode="before")
+    @classmethod
+    def blank_optional_text_is_absent(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
     @model_validator(mode="after")
     def outcome_maps_to_a_revision(self) -> RegionReviewOutcome:
         if self.disposition == "accepted":
-            if self.corrected_english is not None:
-                raise ValueError("accepted regions must not carry corrected English")
             if self.rationale is not None:
                 raise ValueError("accepted regions record findings in notes")
             if self.severity != "info":
@@ -330,7 +351,7 @@ def _review_system_prompt(prompt_version: str) -> str:
         "mountain, toward the front or the back); the reference point, edge, or "
         "crease; layer counts, repetition, and symmetry; measurements, labels, and "
         "the listed preserve tokens; terminology matching the accepted glossary; "
-        "natural concise English; and length safe for a small printed region. "
+        "natural concise English; and length safe for the supplied layout hint. "
         "Fluent prose is not evidence of fidelity. Report every wrong fold "
         "direction or type, wrong reference point, wrong layer or repetition count, "
         "and lost or altered measurement or label as a critical error. "
@@ -338,7 +359,9 @@ def _review_system_prompt(prompt_version: str) -> str:
         "corrected_english and rationale must be null, severity must be info, and "
         "any remark belongs in notes. Use revised with corrected_english and a "
         "rationale for the smallest faithful correction, and copy every preserve "
-        "token verbatim into corrected_english. A request may include strict "
+        "token verbatim into corrected_english. When an item carries normalized "
+        "layout geometry, keep labels and vertical or physically small regions "
+        "especially compact without dropping meaning. A request may include strict "
         "vision_evidence derived only from confined region and adjacent-diagram "
         "crops. Treat it as supporting evidence, re-score the complete region "
         "yourself, and use its evidence_path only for provenance. A non-blocking "
@@ -612,11 +635,15 @@ class OpenRouterTranslator:
                 "layer counts, and sequence. Use only accepted glossary entries as binding. "
                 "In glossary_terms, report only the exact Japanese source_term or "
                 "normalized_variant used; never report an English glossary rendering. "
-                "Report ambiguity instead of guessing; any ambiguity or low confidence "
-                "must set needs_review=true. Reason internally but do not emit analysis, "
-                "deliberation, commentary, or repeated text. Emit the JSON immediately, "
-                "use a short review reason when uncertain, and stop after exactly one "
-                "result for every requested region_id. "
+                "Each item may include normalized layout geometry and orientation: "
+                "keep physically small or vertical labels especially compact without "
+                "dropping meaning. If faithful English cannot be compact, set "
+                "needs_review=true. Report ambiguity instead of guessing; any "
+                "ambiguity or low confidence must set needs_review=true. Reason "
+                "internally but do not emit analysis, deliberation, commentary, or "
+                "repeated text. Emit the JSON immediately, use a short review reason "
+                "when uncertain, and stop after exactly one result for every "
+                "requested region_id. "
                 f"Prompt version: {self.prompt_version}."
             ),
             user_content=user_content,
@@ -790,14 +817,19 @@ class OpenRouterTranslator:
             unknown_glossary_terms = sorted(
                 set(result.glossary_terms) - allowed_glossary_terms
             )
-            if unknown_glossary_terms:
-                raise TranslationSchemaError(
-                    "Structured translation reported glossary terms not present in "
-                    f"the accepted request glossary for region {region_id}: "
-                    f"{unknown_glossary_terms}"
-                )
             try:
                 result_data = result.model_dump()
+                if unknown_glossary_terms:
+                    result_data["glossary_terms"] = [
+                        term
+                        for term in result.glossary_terms
+                        if term in allowed_glossary_terms
+                    ]
+                    result_data["needs_review"] = True
+                    result_data["review_reason"] = (
+                        "model reported unaccepted glossary terms: "
+                        + ", ".join(unknown_glossary_terms)
+                    )
                 result_data["source_text"] = item.source_text
                 result_data["preserve_tokens"] = item.preserve_tokens
                 validated.append(
@@ -1044,25 +1076,30 @@ class OpenRouterSemanticReviewer(OpenRouterTranslator):
         returned: dict[str, RegionReviewOutcome] = {}
         duplicates: set[str] = set()
         for outcome in model_batch.regions:
-            if outcome.region_id in returned:
+            existing = returned.get(outcome.region_id)
+            if existing is not None and existing != outcome:
                 duplicates.add(outcome.region_id)
+                continue
             returned[outcome.region_id] = outcome
         if duplicates:
             raise TranslationSchemaError(
                 f"Structured review contains duplicate region IDs: {sorted(duplicates)}"
             )
         missing = sorted(set(requested) - set(returned))
-        extra = sorted(set(returned) - set(requested))
-        if missing or extra:
-            details: list[str] = []
-            if missing:
-                details.append(f"missing={missing}")
-            if extra:
-                details.append(f"extra={extra}")
+        if missing:
             raise TranslationSchemaError(
-                "Structured review region IDs do not match request: "
-                + ", ".join(details)
+                f"Structured review region IDs do not match request: missing={missing}"
             )
+        for region_id, item in requested.items():
+            outcome = returned[region_id]
+            corrected = outcome.corrected_english
+            if outcome.disposition != "accepted" or corrected is None:
+                continue
+            if corrected.strip() != item.draft_english.strip():
+                raise TranslationSchemaError(
+                    f"accepted review region changes the draft English: {region_id}"
+                )
+            returned[region_id] = outcome.model_copy(update={"corrected_english": None})
         blocking_vision = {
             evidence.region_id
             for evidence in request.vision_evidence

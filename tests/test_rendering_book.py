@@ -385,6 +385,7 @@ def stub_render_page_proof(
         cleanup_overrides: Any = None,
         cleanup_exclusions: Any = None,
         marker_cleanup_overrides: Any = None,
+        supplemental_cleanup_overrides: Any = None,
     ) -> PageProofArtifact:
         passes.append(post_clean_ocr_json)
         if raising:

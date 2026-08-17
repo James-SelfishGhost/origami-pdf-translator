@@ -1172,13 +1172,14 @@ def test_decision_forms_are_server_bound_and_never_use_browser_storage(
     ):
         assert html.count(f'data-kind="{kind}"') == 1
     assert "no strict OCR correction consumer exists" in html
-    # The five layout geometries stay separate normalized fields, and residue is
+    # The six layout geometries stay separate normalized fields, and residue is
     # its own explicit control.
     for field in (
         'name="replacement"',
         'name="cleanup"',
         'name="exclusions"',
         'name="markers"',
+        'name="supplemental"',
         'name="orientation"',
         'name="waive_residue"',
         'name="waiver_reason"',

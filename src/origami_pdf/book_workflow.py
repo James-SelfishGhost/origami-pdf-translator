@@ -58,6 +58,7 @@ from .pdf import render_pdf_pages
 from .progress import normalize_relative_path
 from .rendering.audit import AuditStatus
 from .rendering.packet import PacketPageInput
+from .rendering.proof_aggregate import effective_pages, residue_waiver_check
 from .rendering.typeset import TypesetConfig
 from .run import sha256_file
 from .translation.corrective_vision import (
@@ -112,7 +113,8 @@ BOOK_PROOF_PDF_NAME = "proof.pdf"
 BOOK_PAGE_AUDIT_NAME = "audit.json"
 BOOK_VISION_CORRECTIVE_STAGE_NAME = "stage.json"
 VISION_CORRECTIVE_STAGE_POLICY_VERSION = "corrective-semantic-rereview-v3"
-REVISION_APPLICATION_POLICY_VERSION = "needs-review-effective-english-v2"
+REVISION_APPLICATION_POLICY_VERSION = "needs-review-effective-english-v7"
+TRANSLATION_EXECUTION_POLICY_VERSION = "recoverable-http-fallback-v5"
 
 #: The reviewed terminology pages. Their translations and the accepted glossary
 #: derived from them are a prerequisite for translating the rest of the book.
@@ -458,6 +460,7 @@ def _translate_config_payload(
         "images": False,
         "max_regions_per_request": config.max_regions_per_request,
         "max_output_tokens": config.max_output_tokens,
+        "translation_execution_policy": TRANSLATION_EXECUTION_POLICY_VERSION,
         "model": config.translation_model,
         "price_policy": _price_payload(price_policy),
         "prompt_version": config.translation_prompt_version,
@@ -1900,7 +1903,33 @@ class BookStageWorker:
             ocr_backend=self.ocr_backend(),
             input_root=self._root,
         )
-        if proof.status is AuditStatus.PASS:
+        effectively_passes = proof.status is AuditStatus.PASS
+        if (
+            not effectively_passes
+            and self._decision is not None
+            and proof.evidence.residue_evidence is not None
+        ):
+            page_waivers = tuple(
+                waiver
+                for waiver in self._decision.residue_waivers
+                if waiver.page_index == task.page_index
+            )
+            waiver_check = residue_waiver_check(
+                page_waivers,
+                (proof.evidence.residue_evidence,),
+                (task.page_index,),
+                name="book_page_residue_waivers",
+                label=f"page {task.page_index + 1}",
+            )
+            effective = effective_pages(
+                (proof.evidence.result,),
+                page_waivers,
+                waivers_validated=waiver_check.status is AuditStatus.PASS,
+            )
+            effectively_passes = (
+                effective.statuses.get(task.page_index) is AuditStatus.PASS
+            )
+        if effectively_passes:
             return StageOutcome(
                 status=StageOutcomeStatus.COMPLETE,
                 output_artifact=proof.evidence_json,

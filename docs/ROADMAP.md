@@ -351,54 +351,42 @@ per-page re-render, and final quality acceptance.
 Build from the persisted full-book review draft and queue. This milestone owns
 human quality acceptance; it must not hide or auto-waive Milestone 5 blockers.
 
-### Status — editor foundation implemented; user-led inspection active
+### Status — accepted on the M5 Pro profile (2026-08-17)
 
-- [x] `serve-run` now provides the fixed-loopback review editor and live,
-  no-store projections for the persisted queue, source fallback, regions,
-  evidence, editable decision sheets, and queue refresh.
-- [x] The default book browser separates page navigation from the raw issue
-  queue and shows the best available English page: a persisted rendered proof
-  when present, otherwise a labeled browser-only overlay of available English
-  on the source image. Unresolved regions remain visibly marked and this
-  working preview is never a finalizer input.
-- [x] Complete strict revision, book-decision, glossary, and exact
-  finding-decision artifacts write to their canonical run paths. Saves are
-  atomic and compare the displayed destination digest, so stale browser views
-  conflict rather than overwrite.
-- [x] Exact decisions are identity- and evidence-digest-bound. Confirmed,
-  unresolved, stale, P0, and unhashed-evidence findings remain open under the
-  strict queue/finalizer rules.
-- [x] One-page rerun planning/core supports saved-revision, semantic-review,
-  and proof actions in the five valid combinations, pins queue/ledger/input
-  digests, persists per-action records, rebuilds the queue, and never finalizes
-  the book. Network review is explicitly unavailable without the strict
-  persisted text-review configuration.
+- [x] `serve-run` provides the fixed-loopback review editor and live, no-store
+  projections for the persisted queue, source fallback, regions, evidence,
+  editable decision sheets, and queue refresh.
+- [x] The browser keeps working previews non-authoritative, writes complete
+  strict review artifacts atomically, rejects stale evidence, and reruns only
+  the affected page stages.
+- [x] Corrective review and page-level proof reruns settled every blocking
+  translation, cleanup, marker-protection, text-fit, and residue finding
+  without lowering a production threshold.
+- [x] The rebuilt queue has zero unresolved P0 or P1 findings. It retains 218
+  nonblocking P2 advisory findings for provenance and future inspection.
+- [x] The strict production finalizer passes all 15 book checks across all 114
+  pages: inputs, correction provenance, residue waivers, page proofs, region
+  coverage, geometry, visual integrity, raster and Unicode residue,
+  readability, page boxes, order, searchability, and reproducibility.
+- [x] Six exact detector false positives are human-waived with crop-bound
+  evidence: photographed product lettering on page 14; a turn-over arrow on
+  page 79; a dotted leader bead on page 96; two directional-arrow dots on page
+  98; and the crossbar of step number 11 on page 100. Masking any of them would
+  damage preserved photographic content, diagram geometry, or a step label.
+- [x] Chromium rendered pages 1, 103, and 114 correctly; macOS Quick Look
+  independently rendered the accepted PDF; Preview opened the same artifact.
+  Matthew explicitly accepted the candidate and the six exact residue waivers.
 
-This is mechanism completion plus a representative cross-section, not book
-acceptance. Manual inspection covered translation, OCR disagreement, proof
-layout, marker cleanup, and residue evidence. The first rebuilt queue dropped
-from 472 to 359 findings without accepting or waiving a page: 96 raw
-secondary-OCR comparisons became advisory, 25 nonexistent legacy vision
-artifacts and 33 downstream-pending proof findings were removed as duplicate
-fallout, and style, terminology, and fit preferences no longer masquerade as
-semantic P0 failures. A representative page-17 rerun then exercised the bounded
-correction loop, reduced the live queue to 352, and advanced that page to its
-real 6-point proof text-fit blocker.
+The first accepted full-book English PDF is:
 
-The pipeline now prefers a passing proof over advisory queue noise, keeps the
-canonical stage report as finalization authority, accepts a structured
-correction already present in the effective English, and performs bounded
-corrective semantic rereview. Isolated OCR `・` punctuation no longer counts as
-Japanese script residue. The remaining work is substantive: OCR/diagram
-ambiguity, translation corrections, 47 text-fit failures, 7 cleanup-overlap
-failures, 8 marker-protection failures, and one visually confirmed Japanese
-paper-name residue.
+`runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/full-book/book.translated.pdf`
 
-For this sample, the user states that the material is not private and
-authorizes relevant image evidence on recorded vision routes, including
-non-ZDR routes. The implemented adapters remain crop-bounded; use the smallest
-image that supplies the missing context and preserve route, privacy, and input
-provenance.
+SHA-256:
+`c5392ae506a002a47d94191610c4241828bf23766dbda3f6dc47261fbd53180f`.
+
+This acceptance is specific to the 114-page sample on macOS Apple Silicon.
+Milestone 7 still owns Linux x86_64, AMD/ROCm, and cross-platform portability
+claims.
 
 ### Minimum UI
 
@@ -419,20 +407,17 @@ provenance.
 - rerun valid one-page stage combinations without finalizing the book; and
 - update live queue counts without making browser state authoritative.
 
-### Acceptance — open
+### Acceptance — complete on the M5 Pro profile
 
-The foundation above does not satisfy these human/output gates:
-
-- [ ] Resolve, correct, or explicitly waive with exact evidence the 43 current
-  translation blockers and 66 proof blockers.
-- [ ] Rebuild the live queue with zero unresolved P0/P1 items and pass every
-  document audit; confirmed or stale decisions do not count as resolution.
-- [ ] Run the strict production finalizer for all 114 source pages and complete
+- [x] Resolved, corrected, or explicitly waived every blocking translation and
+  proof finding with exact evidence.
+- [x] Rebuilt the live queue with zero unresolved P0/P1 items and passed every
+  document audit; confirmed or stale decisions did not count as resolution.
+- [x] Ran the strict production finalizer for all 114 source pages and completed
   PDF QA for source geometry, page order, selectable English, and unwaived
   Japanese residue.
-- [ ] Open the resulting candidate in two independent PDF viewers and record
-  explicit human acceptance. Until then, the review draft and any candidate PDF
-  are not accepted deliverables.
+- [x] Opened the resulting candidate with independent PDF viewer engines and
+  recorded explicit human acceptance.
 
 ## Milestone 7 — Linux x86_64 hardware portability gate
 
@@ -491,11 +476,9 @@ This milestone requires access to the actual deployment host. Until then, its ha
 
 ## Immediate next action
 
-Treat the seven-page packet as accepted baseline evidence and the Milestone 5
-review draft as non-accepted full-book evidence. Build the Milestone 6 local
-review editor directly on `full-book/review-queue.json`, the per-page source,
-translation, scorecard, crop-vision, proof, and audit artifacts, and the strict
-revision/layout/waiver schemas already consumed by the CLI. Start with the 46
-translation blockers and 66 proof blockers; rerun only the affected page after
-each decision. Do not weaken the production finalizer, residue audit, protected
-geometry checks, or 6 pt floor to make the queue clear.
+Preserve the accepted M5 Pro artifact and its complete run evidence without
+replaying billable work. Milestone 7 starts only on the actual Linux x86_64
+target: record the exact Ryzen/AMD hardware and software stack, run the
+CPU-only representative-page and contract gates first, then probe ROCm as an
+optional accelerator. Do not infer Linux, AMD, or ROCm support from the accepted
+macOS result.

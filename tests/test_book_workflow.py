@@ -74,7 +74,7 @@ from origami_pdf.translation.workflow import (
 DOCUMENT_ID = "a" * 64
 PAGE_COUNT = 6
 MODEL = "z-ai/glm-5.2"
-PROMPT_VERSION = "origami-translation-v6"
+PROMPT_VERSION = "origami-translation-v7"
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -1190,6 +1190,7 @@ class FakeProof:
     status: AuditStatus
     evidence_json: str
     detail: str | None
+    evidence: object | None = None
 
 
 def prepare_proof_inputs(run: Run, page_index: int) -> None:
@@ -1258,6 +1259,54 @@ def test_proof_maps_a_non_passing_audit_to_needs_review(run: Run) -> None:
     assert outcome.status is StageOutcomeStatus.NEEDS_REVIEW
     assert outcome.output_artifact == "full-book/pages/page-0001/page.evidence.json"
     assert outcome.detail == "raster OCR found Japanese residue: r0001"
+
+def test_proof_maps_an_exact_residue_only_waiver_to_complete(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare_proof_inputs(run, 0)
+    waiver = SimpleNamespace(page_index=0)
+    page_result = object()
+    residue_evidence = object()
+    evidence = SimpleNamespace(result=page_result, residue_evidence=residue_evidence)
+    captured: dict[str, object] = {}
+
+    def render_proof(source_pdf, page, run_root, **kwargs):
+        return FakeProof(
+            page_index=page.page_index,
+            status=AuditStatus.FAIL,
+            evidence_json="full-book/pages/page-0001/page.evidence.json",
+            detail="page proof audit is fail: ['raster_japanese_residue']",
+            evidence=evidence,
+        )
+
+    def waiver_check(waivers, evidence, page_indexes, **kwargs):
+        captured["waivers"] = waivers
+        captured["evidence"] = evidence
+        captured["page_indexes"] = page_indexes
+        return SimpleNamespace(status=AuditStatus.PASS)
+
+    def apply_waivers(pages, waivers, *, waivers_validated):
+        captured["pages"] = pages
+        captured["waivers_validated"] = waivers_validated
+        return SimpleNamespace(statuses={0: AuditStatus.PASS})
+
+    monkeypatch.setattr(book_workflow, "residue_waiver_check", waiver_check)
+    monkeypatch.setattr(book_workflow, "effective_pages", apply_waivers)
+    outcome = worker(
+        run,
+        decision=SimpleNamespace(residue_waivers=(waiver,)),
+        render_proof=render_proof,
+        ocr_backend_factory=lambda: object(),
+    )(run.task(BookStage.PROOF, 0))
+
+    assert outcome.status is StageOutcomeStatus.COMPLETE
+    assert captured == {
+        "waivers": (waiver,),
+        "evidence": (residue_evidence,),
+        "page_indexes": (0,),
+        "pages": (page_result,),
+        "waivers_validated": True,
+    }
 
 
 def test_proof_fails_when_a_reviewed_input_is_missing(run: Run) -> None:
@@ -1467,6 +1516,33 @@ def test_revision_application_policy_invalidates_revise_and_vision_stages(
         if stage_config_identity(before, stage) != stage_config_identity(after, stage)
     }
     assert changed == {BookStage.REVISE, BookStage.VISION_CORRECT}
+
+
+def test_translation_execution_policy_invalidates_only_translation_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = corrective_run(tmp_path)
+    before = prepared.spec
+    monkeypatch.setattr(
+        book_workflow,
+        "TRANSLATION_EXECUTION_POLICY_VERSION",
+        "recoverable-http-fallback-next",
+    )
+    after = build_full_book_spec(
+        prepared.config,
+        document_id=DOCUMENT_ID,
+        page_count=1,
+        glossary=prepared.glossary,
+        proof_config_sha256="b" * 64,
+    )
+
+    changed = {
+        stage
+        for stage in before.stages
+        if stage_config_identity(before, stage) != stage_config_identity(after, stage)
+    }
+    assert changed == {BookStage.TRANSLATE}
 
 
 def test_spec_refuses_a_glossary_from_another_document() -> None:

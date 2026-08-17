@@ -108,7 +108,7 @@ BOOK_POST_CLEAN_OCR_BACKEND = "yomitoku"
 _MAX_PAGE_EVIDENCE_BYTES = 4 * 1024 * 1024
 _MAX_BOOK_JSON_BYTES = 64 * 1024 * 1024
 
-_PROOF_SCHEMA_VERSION = 1
+_PROOF_SCHEMA_VERSION = 11
 
 # The production post-clean pass reads a rendered proof, never the scan, and runs
 # on CPU. These are the same YomiToku lite settings the CLI's default OCR profile
@@ -926,7 +926,7 @@ def render_book_report(artifact: BookAuditArtifact, report_path: str | Path) -> 
         lines.append(
             "<table><tr><th>Page</th><th>Region</th><th>Replacement box</th>"
             "<th>Cleanup mask box</th><th>Protected exclusions</th>"
-            "<th>Marker cleanup windows</th>"
+            "<th>Marker cleanup windows</th><th>Supplemental cleanup boxes</th>"
             "<th>Orientation</th><th>Reason</th></tr>"
         )
         for revision in artifact.layout_revisions:
@@ -937,6 +937,7 @@ def render_book_report(artifact: BookAuditArtifact, report_path: str | Path) -> 
                 f"<td>{box_text(revision.cleanup_box)}</td>"
                 f"<td>{boxes_text(revision.cleanup_excluded_boxes)}</td>"
                 f"<td>{boxes_text(revision.marker_cleanup_boxes)}</td>"
+                f"<td>{boxes_text(revision.supplemental_cleanup_boxes)}</td>"
                 f"<td>{text(revision.orientation or 'unchanged')}</td>"
                 f"<td>{text(revision.reason)}</td></tr>"
             )
@@ -1105,6 +1106,11 @@ def _book_checks(
                 for revision in decision.layout_revisions
                 if revision.marker_cleanup_boxes
             ),
+            supplemental_cleanup_boxes=tuple(
+                revision
+                for revision in decision.layout_revisions
+                if revision.supplemental_cleanup_boxes
+            ),
         ),
         waiver_check,
         page_proof_check(results, effective, name="book_page_proofs"),
@@ -1256,6 +1262,11 @@ def _render_pass(
         for revision in revisions
         if revision.marker_cleanup_boxes
     }
+    supplemental_cleanup_boxes = {
+        str(revision.region_id): revision.supplemental_cleanup_boxes
+        for revision in revisions
+        if revision.supplemental_cleanup_boxes
+    }
     orientations: dict[str, Literal["horizontal", "vertical"]] = {}
     for revision in revisions:
         if revision.orientation is not None:
@@ -1277,6 +1288,7 @@ def _render_pass(
                 cleanup_overrides=cleanup_boxes or None,
                 cleanup_exclusions=cleanup_exclusion_boxes or None,
                 marker_cleanup_overrides=marker_cleanup_windows or None,
+                supplemental_cleanup_overrides=supplemental_cleanup_boxes or None,
             ),
             None,
         )

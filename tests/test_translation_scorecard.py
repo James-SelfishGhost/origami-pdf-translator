@@ -148,6 +148,10 @@ def test_scorecard_requires_exact_region_coverage() -> None:
 def test_scorecard_rejects_unknown_fields_and_naive_review_time() -> None:
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         TranslationCriterion.model_validate({"status": "pass", "unexpected": True})
+    assert (
+        TranslationCriterion.model_validate({"status": "pass", "notes": ""}).notes
+        is None
+    )
 
     with pytest.raises(ValidationError, match="timezone-aware"):
         scorecard(

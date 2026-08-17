@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import tempfile
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
@@ -36,6 +38,10 @@ class TypesettingError(ValueError):
     pass
 
 
+_REGISTERED_FONT_PATHS: dict[str, Path] = {}
+_GLYPH_CLIP_GUARD_PT = 0.125
+
+
 class FontUnavailableError(TypesettingError):
     pass
 
@@ -57,10 +63,14 @@ class TypesetConfig:
     font_candidates: tuple[Path, ...] = ()
     use_discovered_fonts: bool = True
     minimum_font_size_pt: float = 6.0
+    minimum_horizontal_scale_percent: float = 75.0
+    maximum_relocation_distance_pt: float = 36.0
     maximum_font_size_pt: float = 72.0
     font_size_step_pt: float = 0.25
     leading_ratio: float = 1.2
+    fit_retry_leading_ratio: float = 0.8
     padding_pt: float = 1.5
+    fit_retry_padding_pt: float = 0.0
     image_aspect_tolerance: float = 0.01
     maximum_horizontal_expansion_pt: float = 72.0
     maximum_vertical_expansion_pt: float = 36.0
@@ -77,14 +87,29 @@ class TypesetConfig:
             raise ValueError(
                 "minimum_font_size_pt must be at least the hard 6 pt default"
             )
+        if not 50.0 <= self.minimum_horizontal_scale_percent <= 100.0:
+            raise ValueError("minimum_horizontal_scale_percent must be in [50, 100]")
         if self.maximum_font_size_pt < self.minimum_font_size_pt:
             raise ValueError("maximum_font_size_pt must not be below the minimum")
+        if (
+            not math.isfinite(self.maximum_relocation_distance_pt)
+            or self.maximum_relocation_distance_pt < 0
+        ):
+            raise ValueError("maximum_relocation_distance_pt must be finite and >= 0")
         if self.font_size_step_pt <= 0:
             raise ValueError("font_size_step_pt must be positive")
-        if self.leading_ratio < 1:
-            raise ValueError("leading_ratio must be at least 1")
+        if self.leading_ratio < 0.8:
+            raise ValueError("leading_ratio must be at least 0.8")
+        if self.fit_retry_leading_ratio < 0.8:
+            raise ValueError("fit_retry_leading_ratio must be at least 0.8")
+        if self.fit_retry_leading_ratio > self.leading_ratio:
+            raise ValueError("fit_retry_leading_ratio must not exceed leading_ratio")
         if self.padding_pt < 0:
             raise ValueError("padding_pt must be non-negative")
+        if self.fit_retry_padding_pt < 0:
+            raise ValueError("fit_retry_padding_pt must be non-negative")
+        if self.fit_retry_padding_pt > self.padding_pt:
+            raise ValueError("fit_retry_padding_pt must not exceed padding_pt")
         if self.image_aspect_tolerance < 0:
             raise ValueError("image_aspect_tolerance must be non-negative")
         if self.maximum_horizontal_expansion_pt < 0:
@@ -163,16 +188,19 @@ def typeset_page(
     required_text = "".join(placement.english for placement in normalized_placements)
     font_name = resolve_font(required_text, typeset_config)
     layouts: list[_PlacementLayout] = []
-    replacement_masks: list[np.ndarray[Any, np.dtype[np.bool_]]] = []
+    resolved_replacement_mask = np.zeros_like(all_source_mask)
     for placement in normalized_placements:
+        own_source_mask = placement_masks[placement.region_id]
         blocked_mask = np.zeros_like(all_source_mask)
         for region_id, mask in placement_masks.items():
-            if region_id != placement.region_id:
+            if region_id == placement.region_id:
+                continue
+            if not np.logical_and(own_source_mask, mask).any():
                 blocked_mask |= mask
         for mask in protected_masks:
             blocked_mask |= mask
-        for mask in replacement_masks:
-            blocked_mask |= mask
+        if placement.replacement_box_override is None:
+            blocked_mask |= resolved_replacement_mask
         text_rgb, background_rgb = _derive_source_colors(
             source_pixels,
             placement_masks[placement.region_id],
@@ -187,7 +215,7 @@ def typeset_page(
             font_name,
             typeset_config,
             source_pixels=source_pixels,
-            own_source_mask=placement_masks[placement.region_id],
+            own_source_mask=own_source_mask,
             blocked_mask=blocked_mask,
             all_source_mask=all_source_mask,
             text_rgb=text_rgb,
@@ -203,7 +231,7 @@ def typeset_page(
                 f"replacement box for region {placement.region_id!r} intersects "
                 "protected or reserved source pixels"
             )
-        replacement_masks.append(replacement_mask)
+        resolved_replacement_mask |= replacement_mask
     _validate_layout_set(layouts)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -264,6 +292,8 @@ def typeset_page(
                 english=placement.english,
                 disposition=placement.disposition,
                 font_size_pt=layout.font_size,
+                horizontal_scale_percent=layout.horizontal_scale_percent,
+                placement_strategy=layout.placement_strategy,
                 text_rgb=layout.text_rgb,
                 background_rgb=layout.background_rgb,
                 source_height_font_cap_pt=layout.source_height_font_cap_pt,
@@ -314,6 +344,7 @@ def resolve_font(required_text: str, config: TypesetConfig) -> str:
             if missing:
                 missing_glyphs[str(path)] = "".join(missing[:12])
                 continue
+            _REGISTERED_FONT_PATHS[font_name] = path
             return font_name
         except Exception as error:  # noqa: BLE001 -- invalid font files are skipped
             missing_glyphs[str(path)] = f"unreadable: {error}"
@@ -331,12 +362,16 @@ class _PlacementLayout:
     lines: tuple[str, ...]
     font_size: float
     leading: float
+    ink_ascent: float
+    ink_descent: float
     text_rgb: tuple[int, int, int]
     background_rgb: tuple[int, int, int]
+    horizontal_scale_percent: float
     source_height_font_cap_pt: float
     rectangle: tuple[float, float, float, float]
     alignment: str
     rotation_degrees: int
+    placement_strategy: Literal["anchored", "relocated"] = "anchored"
 
 
 def _layout_placement(
@@ -362,95 +397,146 @@ def _layout_placement(
         NormalizedPoint(x=point.x, y=1.0 - point.y)
         for point in placement.polygon.points
     )
-    source_rectangle = _safe_rectangle(
-        polygon, page_width, page_height, config.padding_pt
-    )
-    rectangle = source_rectangle
-    if placement.replacement_box_override is not None:
-        rectangle = _reviewed_replacement_rectangle(
-            placement,
-            source_rectangle,
-            page_width,
-            page_height,
-            source_pixels,
-            own_source_mask,
-            blocked_mask,
-            all_source_mask,
-            config,
-        )
-        background_rgb = _reviewed_replacement_background(
-            placement,
-            source_pixels,
-            own_source_mask,
-            blocked_mask,
-            config,
-        )
-    elif placement.protected_marker is not None:
+
+    def marker_safe_rectangle(
+        source_rectangle: tuple[float, float, float, float],
+    ) -> tuple[float, float, float, float]:
+        if placement.protected_marker is None:
+            return source_rectangle
         marker = placement.protected_marker
         if marker.edge == "leading":
-            rectangle = (
-                max(rectangle[0], marker.box.right * page_width),
-                rectangle[1],
-                rectangle[2],
-                rectangle[3],
+            return (
+                max(source_rectangle[0], marker.box.right * page_width),
+                source_rectangle[1],
+                source_rectangle[2],
+                source_rectangle[3],
             )
-        else:
-            rectangle = (
-                rectangle[0],
-                rectangle[1],
-                min(rectangle[2], marker.box.left * page_width),
-                rectangle[3],
-            )
-    text_rgb = _adjust_text_contrast(text_rgb, background_rgb)
-    source_height_font_cap_pt = _source_height_font_cap(
-        source_rectangle, placement.orientation, font_name, config
-    )
-    if placement.font_size_pt is not None:
-        if placement.font_size_pt < config.minimum_font_size_pt:
-            raise TextFitError(
-                f"region {placement.region_id!r} requests {placement.font_size_pt:g} pt, "
-                f"below the {config.minimum_font_size_pt:g} pt minimum"
-            )
-        sizes: Sequence[float] = (
-            min(placement.font_size_pt, source_height_font_cap_pt),
+        return (
+            source_rectangle[0],
+            source_rectangle[1],
+            min(source_rectangle[2], marker.box.left * page_width),
+            source_rectangle[3],
         )
-    else:
+
+    def sizes_for(
+        source_rectangle: tuple[float, float, float, float],
+    ) -> tuple[Sequence[float], float]:
+        source_height_font_cap_pt = _source_height_font_cap(
+            source_rectangle, placement.orientation, font_name, config
+        )
+        if placement.font_size_pt is not None:
+            if placement.font_size_pt < config.minimum_font_size_pt:
+                raise TextFitError(
+                    f"region {placement.region_id!r} requests "
+                    f"{placement.font_size_pt:g} pt, below the "
+                    f"{config.minimum_font_size_pt:g} pt minimum"
+                )
+            return (
+                (min(placement.font_size_pt, source_height_font_cap_pt),),
+                source_height_font_cap_pt,
+            )
         maximum_size = min(config.maximum_font_size_pt, source_height_font_cap_pt)
         count = int(
             (maximum_size - config.minimum_font_size_pt) / config.font_size_step_pt
         )
-        sizes = tuple(
+        sizes: tuple[float, ...] = tuple(
             maximum_size - index * config.font_size_step_pt
             for index in range(count + 1)
         )
         if not sizes or sizes[-1] > config.minimum_font_size_pt + 1e-7:
             sizes += (config.minimum_font_size_pt,)
+        return sizes, source_height_font_cap_pt
 
-    layout = _fit_layout(
-        placement,
-        rectangle,
-        font_name,
-        config,
-        sizes,
-        text_rgb,
-        background_rgb,
-        source_height_font_cap_pt,
-    )
-    if layout is not None:
-        return layout
+    source_rectangle: Any | None
+    source_rectangle_error: PlacementGeometryError | None = None
+    try:
+        source_rectangle = _safe_rectangle(
+            polygon, page_width, page_height, config.padding_pt
+        )
+    except PlacementGeometryError as exc:
+        source_rectangle = None
+        source_rectangle_error = exc
+
+    if source_rectangle is not None:
+        rectangle = source_rectangle
+        if placement.replacement_box_override is not None:
+            rectangle = _reviewed_replacement_rectangle(
+                placement,
+                source_rectangle,
+                page_width,
+                page_height,
+                source_pixels,
+                own_source_mask,
+                blocked_mask,
+                all_source_mask,
+                config,
+            )
+            background_rgb = _reviewed_replacement_background(
+                placement,
+                source_pixels,
+                own_source_mask,
+                blocked_mask,
+                config,
+            )
+        else:
+            rectangle = marker_safe_rectangle(source_rectangle)
+        text_rgb = _adjust_text_contrast(text_rgb, background_rgb)
+        sizes, source_height_font_cap_pt = sizes_for(source_rectangle)
+        layout = _fit_layout(
+            placement,
+            rectangle,
+            font_name,
+            config,
+            sizes,
+            text_rgb,
+            background_rgb,
+            source_height_font_cap_pt,
+        )
+        if layout is not None:
+            return layout
     if placement.replacement_box_override is not None:
+        if source_rectangle_error is not None:
+            raise source_rectangle_error
         raise TextFitError(
             f"English text for region {placement.region_id!r} does not fit "
             f"its exact reviewed replacement box at or above "
             f"{config.minimum_font_size_pt:g} pt"
         )
-    if placement.orientation == "vertical":
-        raise TextFitError(
-            f"English text for vertical region {placement.region_id!r} does not fit "
-            f"at or above {config.minimum_font_size_pt:g} pt"
-        )
+    text_rgb = _adjust_text_contrast(text_rgb, background_rgb)
+
+    retry_source_rectangle = _safe_rectangle(
+        polygon, page_width, page_height, config.fit_retry_padding_pt
+    )
+    retry_rectangle = marker_safe_rectangle(retry_source_rectangle)
+    retry_sizes, retry_source_height_font_cap_pt = sizes_for(retry_source_rectangle)
+    layout = _fit_layout(
+        placement,
+        retry_rectangle,
+        font_name,
+        config,
+        retry_sizes,
+        text_rgb,
+        background_rgb,
+        retry_source_height_font_cap_pt,
+    )
+    if layout is not None:
+        return layout
+
+    compact_config = replace(config, leading_ratio=config.fit_retry_leading_ratio)
+    layout = _fit_layout(
+        placement,
+        retry_rectangle,
+        font_name,
+        compact_config,
+        retry_sizes,
+        text_rgb,
+        background_rgb,
+        retry_source_height_font_cap_pt,
+    )
+    if layout is not None:
+        return layout
     expanded = _expanded_horizontal_layout(
-        rectangle,
+        retry_rectangle,
         page_width,
         page_height,
         source_pixels,
@@ -459,18 +545,49 @@ def _layout_placement(
         all_source_mask,
         placement,
         font_name,
-        config,
-        sizes,
+        compact_config,
+        retry_sizes,
         text_rgb,
         background_rgb,
-        source_height_font_cap_pt,
+        retry_source_height_font_cap_pt,
     )
     if expanded is not None:
         return expanded
+    condensed = _fit_layout(
+        placement,
+        retry_rectangle,
+        font_name,
+        compact_config,
+        retry_sizes,
+        text_rgb,
+        background_rgb,
+        retry_source_height_font_cap_pt,
+        allow_horizontal_scaling=True,
+    )
+    if condensed is not None:
+        return condensed
+    relocated = _relocated_layout(
+        retry_source_rectangle,
+        page_width,
+        page_height,
+        source_pixels,
+        own_source_mask,
+        blocked_mask,
+        placement,
+        font_name,
+        compact_config,
+        retry_sizes,
+        text_rgb,
+        background_rgb,
+        retry_source_height_font_cap_pt,
+    )
+    if relocated is not None:
+        return relocated
+    orientation = "vertical region" if placement.orientation == "vertical" else "region"
     raise TextFitError(
-        f"English text for region {placement.region_id!r} does not fit at or above "
-        f"{config.minimum_font_size_pt:g} pt; no background-safe expansion avoids "
-        "protected regions and foreground/diagram ink"
+        f"English text for {orientation} {placement.region_id!r} does not fit at or "
+        f"above {config.minimum_font_size_pt:g} pt; no background-safe expansion "
+        "avoids protected regions and foreground/diagram ink"
     )
 
 
@@ -633,6 +750,8 @@ def _fit_layout(
     text_rgb: tuple[int, int, int],
     background_rgb: tuple[int, int, int],
     source_height_font_cap_pt: float,
+    *,
+    allow_horizontal_scaling: bool = False,
 ) -> _PlacementLayout | None:
     left, bottom, right, top = rectangle
     if placement.orientation == "vertical":
@@ -645,26 +764,45 @@ def _fit_layout(
         raise PlacementGeometryError(
             f"region {placement.region_id!r} has no usable interior after padding"
         )
-    for font_size in sizes:
-        lines = _wrap_text(placement.english, available_width, font_name, font_size)
-        if lines is None:
-            continue
-        ascent, descent = pdfmetrics.getAscentDescent(font_name, font_size)
-        leading = font_size * config.leading_ratio
-        text_height = ascent - descent + leading * (len(lines) - 1)
-        if text_height <= available_height + 1e-7:
-            return _PlacementLayout(
-                region_id=placement.region_id,
-                lines=lines,
-                font_size=font_size,
-                leading=leading,
-                text_rgb=text_rgb,
-                background_rgb=background_rgb,
-                source_height_font_cap_pt=source_height_font_cap_pt,
-                rectangle=rectangle,
-                alignment=placement.alignment,
-                rotation_degrees=(-90 if placement.orientation == "vertical" else 0),
+    scales = [100.0]
+    if allow_horizontal_scaling:
+        scale = 95.0
+        while scale > config.minimum_horizontal_scale_percent:
+            scales.append(scale)
+            scale -= 5.0
+        if config.minimum_horizontal_scale_percent < 100.0:
+            scales.append(config.minimum_horizontal_scale_percent)
+    for horizontal_scale_percent in scales:
+        logical_width = available_width * 100.0 / horizontal_scale_percent
+        for font_size in sizes:
+            lines = _wrap_text(placement.english, logical_width, font_name, font_size)
+            if lines is None:
+                continue
+            ink_ascent, ink_descent, minimum_leading = _text_ink_metrics(
+                font_name, font_size, lines
             )
+            leading = font_size * config.leading_ratio
+            if len(lines) > 1 and leading + 1e-7 < minimum_leading:
+                continue
+            text_height = ink_ascent + ink_descent + leading * (len(lines) - 1)
+            if text_height + _GLYPH_CLIP_GUARD_PT <= available_height + 1e-7:
+                return _PlacementLayout(
+                    region_id=placement.region_id,
+                    lines=lines,
+                    font_size=font_size,
+                    horizontal_scale_percent=horizontal_scale_percent,
+                    leading=leading,
+                    ink_ascent=ink_ascent,
+                    ink_descent=ink_descent,
+                    text_rgb=text_rgb,
+                    background_rgb=background_rgb,
+                    source_height_font_cap_pt=source_height_font_cap_pt,
+                    rectangle=rectangle,
+                    alignment=placement.alignment,
+                    rotation_degrees=(
+                        -90 if placement.orientation == "vertical" else 0
+                    ),
+                )
     return None
 
 
@@ -785,9 +923,85 @@ def _expanded_horizontal_layout(
         maximum_horizontal_px, left_capacity + right_capacity
     )
     maximum_vertical_added = min(maximum_vertical_px, top_capacity + bottom_capacity)
+    if placement.orientation == "vertical":
+        base_height_pt = right - left
+        for font_size in sizes:
+            leading = font_size * config.leading_ratio
+            for vertical_added in range(maximum_vertical_added + 1):
+                top_added, bottom_added = _balanced_allocation(
+                    vertical_added, top_capacity, bottom_capacity
+                )
+                candidate_top_px = top_px - top_added
+                candidate_bottom_px = bottom_px + bottom_added
+                available_width = (
+                    (candidate_bottom_px - candidate_top_px) / height_px * page_height
+                )
+                lines = _wrap_text(
+                    placement.english, available_width, font_name, font_size
+                )
+                if lines is None:
+                    continue
+                ink_ascent, ink_descent, minimum_leading = _text_ink_metrics(
+                    font_name, font_size, lines
+                )
+                if len(lines) > 1 and leading + 1e-7 < minimum_leading:
+                    continue
+                text_height = ink_ascent + ink_descent + leading * (len(lines) - 1)
+                required_horizontal_px = max(
+                    0,
+                    int(
+                        np.ceil(
+                            (text_height + _GLYPH_CLIP_GUARD_PT - base_height_pt)
+                            / page_width
+                            * width_px
+                        )
+                    ),
+                )
+                for horizontal_added in range(
+                    required_horizontal_px, maximum_horizontal_added + 1
+                ):
+                    if horizontal_added == 0 and vertical_added == 0:
+                        continue
+                    left_added, right_added = _balanced_allocation(
+                        horizontal_added, left_capacity, right_capacity
+                    )
+                    candidate_left_px = left_px - left_added
+                    candidate_right_px = right_px + right_added
+                    if not _candidate_expansion_safe(
+                        candidate_left_px,
+                        candidate_top_px,
+                        candidate_right_px,
+                        candidate_bottom_px,
+                        source_pixels,
+                        own_source_mask,
+                        blocked_mask,
+                        local_background,
+                        config,
+                    ):
+                        continue
+                    return _PlacementLayout(
+                        region_id=placement.region_id,
+                        lines=lines,
+                        font_size=font_size,
+                        horizontal_scale_percent=100.0,
+                        leading=leading,
+                        ink_ascent=ink_ascent,
+                        ink_descent=ink_descent,
+                        rectangle=(
+                            candidate_left_px / width_px * page_width,
+                            (1.0 - candidate_bottom_px / height_px) * page_height,
+                            candidate_right_px / width_px * page_width,
+                            (1.0 - candidate_top_px / height_px) * page_height,
+                        ),
+                        alignment=placement.alignment,
+                        rotation_degrees=-90,
+                        text_rgb=text_rgb,
+                        background_rgb=background_rgb,
+                        source_height_font_cap_pt=source_height_font_cap_pt,
+                    )
+        return None
     base_height_pt = top - bottom
     for font_size in sizes:
-        ascent, descent = pdfmetrics.getAscentDescent(font_name, font_size)
         leading = font_size * config.leading_ratio
         for horizontal_added in range(maximum_horizontal_added + 1):
             left_added, right_added = _balanced_allocation(
@@ -801,10 +1015,21 @@ def _expanded_horizontal_layout(
             lines = _wrap_text(placement.english, available_width, font_name, font_size)
             if lines is None:
                 continue
-            text_height = ascent - descent + leading * (len(lines) - 1)
+            ink_ascent, ink_descent, minimum_leading = _text_ink_metrics(
+                font_name, font_size, lines
+            )
+            if len(lines) > 1 and leading + 1e-7 < minimum_leading:
+                continue
+            text_height = ink_ascent + ink_descent + leading * (len(lines) - 1)
             required_vertical_px = max(
                 0,
-                int(np.ceil((text_height - base_height_pt) / page_height * height_px)),
+                int(
+                    np.ceil(
+                        (text_height + _GLYPH_CLIP_GUARD_PT - base_height_pt)
+                        / page_height
+                        * height_px
+                    )
+                ),
             )
             for vertical_added in range(
                 required_vertical_px, maximum_vertical_added + 1
@@ -832,7 +1057,10 @@ def _expanded_horizontal_layout(
                     region_id=placement.region_id,
                     lines=lines,
                     font_size=font_size,
+                    horizontal_scale_percent=100.0,
                     leading=leading,
+                    ink_ascent=ink_ascent,
+                    ink_descent=ink_descent,
                     rectangle=(
                         candidate_left_px / width_px * page_width,
                         (1.0 - candidate_bottom_px / height_px) * page_height,
@@ -846,6 +1074,113 @@ def _expanded_horizontal_layout(
                     source_height_font_cap_pt=source_height_font_cap_pt,
                 )
     return None
+
+
+def _relocated_layout(
+    source_rectangle: tuple[float, float, float, float],
+    page_width: float,
+    page_height: float,
+    source_pixels: np.ndarray[Any, np.dtype[np.uint8]],
+    own_source_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    blocked_mask: np.ndarray[Any, np.dtype[np.bool_]],
+    placement: TextPlacement,
+    font_name: str,
+    config: TypesetConfig,
+    sizes: Sequence[float],
+    text_rgb: tuple[int, int, int],
+    background_rgb: tuple[int, int, int],
+    source_height_font_cap_pt: float,
+) -> _PlacementLayout | None:
+    maximum_distance = config.maximum_relocation_distance_pt
+    if maximum_distance <= 0:
+        return None
+    source_width = source_rectangle[2] - source_rectangle[0]
+    source_height = source_rectangle[3] - source_rectangle[1]
+    widths = sorted(
+        {
+            min(page_width, max(source_width, width))
+            for width in (24.0, 36.0, 54.0, 72.0, 108.0)
+        }
+    )
+    heights = sorted(
+        {
+            min(page_height, max(source_height, height))
+            for height in (8.0, 12.0, 18.0, 24.0, 36.0)
+        }
+    )
+    offsets = sorted(
+        {
+            (dx, dy)
+            for dx in np.arange(-maximum_distance, maximum_distance + 0.1, 6.0)
+            for dy in np.arange(-maximum_distance, maximum_distance + 0.1, 6.0)
+            if 0 < math.hypot(float(dx), float(dy)) <= maximum_distance
+        },
+        key=lambda item: (math.hypot(float(item[0]), float(item[1])), item),
+    )
+    source_center = (
+        (source_rectangle[0] + source_rectangle[2]) / 2,
+        (source_rectangle[1] + source_rectangle[3]) / 2,
+    )
+    candidates: list[tuple[float, float, float, _PlacementLayout]] = []
+    image_size = (own_source_mask.shape[1], own_source_mask.shape[0])
+    local_background = np.asarray(background_rgb, dtype=np.float64)
+    for dx, dy in offsets:
+        center_x = source_center[0] + float(dx)
+        center_y = source_center[1] + float(dy)
+        for width in widths:
+            for height in heights:
+                rectangle = (
+                    center_x - width / 2,
+                    center_y - height / 2,
+                    center_x + width / 2,
+                    center_y + height / 2,
+                )
+                if (
+                    rectangle[0] < 0
+                    or rectangle[1] < 0
+                    or rectangle[2] > page_width
+                    or rectangle[3] > page_height
+                ):
+                    continue
+                box = _normalized_box(rectangle, page_width, page_height)
+                left, top, right, bottom = normalized_box_pixel_bounds(image_size, box)
+                if not _candidate_expansion_safe(
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    source_pixels,
+                    own_source_mask,
+                    blocked_mask,
+                    local_background,
+                    config,
+                ):
+                    continue
+                layout = _fit_layout(
+                    placement,
+                    rectangle,
+                    font_name,
+                    config,
+                    sizes,
+                    text_rgb,
+                    background_rgb,
+                    source_height_font_cap_pt,
+                    allow_horizontal_scaling=True,
+                )
+                if layout is None:
+                    continue
+                relocated = replace(layout, placement_strategy="relocated")
+                candidates.append(
+                    (
+                        -relocated.font_size,
+                        100.0 - relocated.horizontal_scale_percent,
+                        math.hypot(float(dx), float(dy)),
+                        relocated,
+                    )
+                )
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item[:3])[3]
 
 
 def _background_capacity(
@@ -986,6 +1321,34 @@ def _wrap_text(
     return tuple(lines)
 
 
+@lru_cache(maxsize=4096)
+def _line_ink_metrics(
+    font_path: str, font_size: float, line: str
+) -> tuple[float, float]:
+    scale = 16
+    font = ImageFont.truetype(font_path, max(1, round(font_size * scale)))
+    _left, top, _right, bottom = font.getbbox(line, anchor="ls")
+    return max(0.0, -top / scale), max(0.0, bottom / scale)
+
+
+def _text_ink_metrics(
+    font_name: str, font_size: float, lines: Sequence[str]
+) -> tuple[float, float, float]:
+    font_path = _REGISTERED_FONT_PATHS.get(font_name)
+    if font_path is None:
+        ascent, descent = pdfmetrics.getAscentDescent(font_name, font_size)
+        return ascent, -descent, ascent - descent
+    metrics = [_line_ink_metrics(str(font_path), font_size, line) for line in lines]
+    minimum_leading = max(
+        (
+            metrics[index][1] + metrics[index + 1][0]
+            for index in range(len(metrics) - 1)
+        ),
+        default=0.0,
+    )
+    return metrics[0][0], metrics[-1][1], minimum_leading
+
+
 def _draw_layout(
     document: canvas.Canvas, layout: _PlacementLayout, font_name: str
 ) -> None:
@@ -1018,11 +1381,14 @@ def _draw_lines(
     rectangle: tuple[float, float, float, float],
 ) -> None:
     left, _bottom, right, top = rectangle
-    ascent, _descent = pdfmetrics.getAscentDescent(font_name, layout.font_size)
-    baseline = top - ascent
+    baseline = top - layout.ink_ascent
     document.setFont(font_name, layout.font_size)
     for line in layout.lines:
-        width = pdfmetrics.stringWidth(line, font_name, layout.font_size)
+        width = (
+            pdfmetrics.stringWidth(line, font_name, layout.font_size)
+            * layout.horizontal_scale_percent
+            / 100.0
+        )
         if layout.alignment == "center":
             x = left + (right - left - width) / 2
         elif layout.alignment == "right":
@@ -1033,7 +1399,12 @@ def _draw_lines(
             raise TextFitError(
                 f"layout for region {layout.region_id!r} would be clipped"
             )
-        document.drawString(x, baseline, line)
+        text = document.beginText()
+        text.setTextOrigin(x, baseline)
+        text.setFont(font_name, layout.font_size)
+        text.setHorizScale(layout.horizontal_scale_percent)
+        text.textOut(line)
+        document.drawText(text)
         baseline -= layout.leading
 
 
@@ -1364,21 +1735,6 @@ def _validate_placement_set(placements: list[TextPlacement]) -> None:
                 f"duplicate placement region ID {placement.region_id!r}"
             )
         identifiers.add(placement.region_id)
-    for first_index, first in enumerate(placements):
-        first_bounds = first.polygon.bounds
-        for second in placements[first_index + 1 :]:
-            second_bounds = second.polygon.bounds
-            overlap_width = min(first_bounds[2], second_bounds[2]) - max(
-                first_bounds[0], second_bounds[0]
-            )
-            overlap_height = min(first_bounds[3], second_bounds[3]) - max(
-                first_bounds[1], second_bounds[1]
-            )
-            if overlap_width > 1e-12 and overlap_height > 1e-12:
-                raise PlacementOverlapError(
-                    f"placement bounding boxes overlap: {first.region_id!r} and "
-                    f"{second.region_id!r}"
-                )
 
 
 def _validate_image_aspect(

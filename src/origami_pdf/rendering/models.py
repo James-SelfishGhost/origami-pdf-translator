@@ -104,7 +104,7 @@ class ProtectedMarker(RenderingModel):
     box: NormalizedBox
     component_bbox_px: tuple[int, int, int, int]
     component_rgb: tuple[int, int, int]
-    saturated_pixel_count: int = Field(ge=1)
+    saturated_pixel_count: int = Field(ge=0)
     component_pixel_count: int = Field(ge=1)
     shape: Literal["left_triangle", "right_triangle", "unclassified"]
     evidence: Literal["matched_token", "image_inferred"]
@@ -115,6 +115,8 @@ class ProtectedMarker(RenderingModel):
             raise ValueError("matched marker evidence requires an arrow token")
         if self.evidence == "image_inferred" and self.token is not None:
             raise ValueError("image-inferred marker evidence cannot infer a token")
+        if self.evidence == "image_inferred" and self.saturated_pixel_count == 0:
+            raise ValueError("image-inferred marker evidence requires saturated pixels")
         if any(not 0 <= channel <= 255 for channel in self.component_rgb):
             raise ValueError("marker RGB channels must be in [0, 255]")
         return self
@@ -224,6 +226,8 @@ class ResolvedTextPlacement(RenderingModel):
     english: str = Field(min_length=1)
     disposition: Literal["translated"] = "translated"
     font_size_pt: float = Field(gt=0)
+    horizontal_scale_percent: float = Field(default=100.0, ge=50.0, le=100.0)
+    placement_strategy: Literal["anchored", "relocated"] = "anchored"
     alignment: Literal["left", "center", "right"]
     orientation: Literal["horizontal", "vertical"]
     rotation_degrees: Literal[0, -90]

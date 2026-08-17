@@ -22,6 +22,7 @@ from origami_pdf.translation import (
     GlossaryEntry,
     GlossarySource,
     RegionReviewOutcome,
+    ReviewerFinding,
     TranslationArtifact,
     TranslationBatchResult,
     TranslationConfigurationError,
@@ -29,6 +30,7 @@ from origami_pdf.translation import (
     TranslationLengthError,
     TranslationRequest,
     TranslationResult,
+    TranslationReview,
     TranslationReviewArtifact,
     TranslationReviewBatchResult,
     TranslationReviewRequest,
@@ -261,6 +263,8 @@ def _install_reviewer(
     estimate: float = 0.002,
     before_review: Callable[[int], None] | None = None,
     max_items_before_length: int | None = None,
+    max_items_before_schema: int | None = None,
+    provider_for_request: Callable[[TranslationReviewRequest], str] | None = None,
 ) -> _Recorder:
     recorder = _Recorder()
 
@@ -300,10 +304,26 @@ def _install_reviewer(
                     and len(request.items) > max_items_before_length
                 ):
                     raise TranslationLengthError("finish_reason=length")
+                if (
+                    max_items_before_schema is not None
+                    and len(request.items) > max_items_before_schema
+                ):
+                    raise TranslationSchemaError(
+                        "Structured review region IDs do not match request: "
+                        f"missing=['{request.items[-1].region_id}']"
+                    )
                 return TranslationReviewBatchResult(
                     requested_region_ids=[item.region_id for item in request.items],
                     outcomes=outcomes(request),
-                    provenance=REVIEWER,
+                    provenance=REVIEWER.model_copy(
+                        update={
+                            "provider": (
+                                REVIEWER.provider
+                                if provider_for_request is None
+                                else provider_for_request(request)
+                            )
+                        }
+                    ),
                     cost=cost,
                 )
             finally:
@@ -342,9 +362,11 @@ def test_review_chunks_isolate_exact_glossary_exclusion() -> None:
     assert all(chunk.context == request.context for chunk in chunks)
 
 
-def test_review_bisects_length_limited_chunks(
+@pytest.mark.parametrize("failure_kind", ["length", "coverage"])
+def test_review_bisects_length_and_coverage_limited_chunks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
 ) -> None:
     ocr_path, translation_path = _write_page(
         tmp_path,
@@ -353,7 +375,9 @@ def test_review_bisects_length_limited_chunks(
     )
     recorder = _install_reviewer(
         monkeypatch,
-        max_items_before_length=1,
+        max_items_before_length=1 if failure_kind == "length" else None,
+        max_items_before_schema=1 if failure_kind == "coverage" else None,
+        provider_for_request=lambda request: request.items[0].region_id,
     )
 
     manifest = review_translation_packet(
@@ -364,10 +388,123 @@ def test_review_bisects_length_limited_chunks(
         model=MODEL,
         max_regions_per_review_request=3,
     )
-
     assert manifest.needs_review == 0
     assert [len(request.items) for request in recorder.requests] == [3, 1, 2, 1, 1]
     assert manifest.actual_cost == pytest.approx(0.003)
+    artifact = read_translation_review_artifact(
+        tmp_path / "review" / manifest.pages[0].review_path
+    )
+    assert artifact.result.provenance.provider == (
+        "mixed[p0001-r0001,p0001-r0002,p0001-r0003]"
+    )
+
+
+def test_review_can_recover_a_missing_english_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ocr_path, translation_path = _write_page(tmp_path, 0, ("裏返す",))
+    artifact = TranslationArtifact.model_validate_json(
+        translation_path.read_text(encoding="utf-8")
+    )
+    missing = artifact.result.results[0].model_copy(
+        update={
+            "english": None,
+            "needs_review": False,
+            "review_reason": None,
+            "review": TranslationReview(
+                status="false_positive",
+                model=MODEL,
+                findings=[
+                    ReviewerFinding(
+                        region_id=artifact.result.results[0].region_id,
+                        severity="info",
+                        category="ocr_false_positive",
+                        message="Initial review classified this as non-text.",
+                        requires_human_review=False,
+                    )
+                ],
+            ),
+        }
+    )
+    atomic_write_json(
+        translation_path,
+        artifact.model_copy(
+            update={"result": artifact.result.model_copy(update={"results": [missing]})}
+        ),
+    )
+
+    def outcomes(request: TranslationReviewRequest) -> list[RegionReviewOutcome]:
+        assert request.items[0].draft_english == "[NO ENGLISH DRAFT]"
+        return [
+            _outcome(
+                request.items[0].region_id,
+                disposition="revised",
+                corrected_english="Turn it over.",
+                severity="warning",
+                rationale="Recovered the missing translation from the source.",
+            )
+        ]
+
+    _install_reviewer(monkeypatch, outcomes=outcomes)
+    output_dir = tmp_path / "review"
+    manifest = review_translation_packet(
+        [ocr_path],
+        [translation_path],
+        output_dir=output_dir,
+        glossary=_glossary(),
+        model=MODEL,
+    )
+
+    assert manifest.needs_review == 0
+    assert manifest.pages[0].revised == 1
+    reviewed = TranslationArtifact.model_validate_json(
+        (output_dir / manifest.pages[0].reviewed_translation_path).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert reviewed.result.results[0].english == "Turn it over."
+
+
+def test_review_blocks_accepted_english_that_retains_japanese_script(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ocr_path, translation_path = _write_page(tmp_path, 0, ("使用した紙",))
+    artifact = TranslationArtifact.model_validate_json(
+        translation_path.read_text(encoding="utf-8")
+    )
+    retained = artifact.result.results[0].model_copy(
+        update={"english": "Washi paper (格紙)"}
+    )
+    atomic_write_json(
+        translation_path,
+        artifact.model_copy(
+            update={
+                "result": artifact.result.model_copy(update={"results": [retained]})
+            }
+        ),
+    )
+    _install_reviewer(monkeypatch)
+
+    manifest = review_translation_packet(
+        [ocr_path],
+        [translation_path],
+        output_dir=tmp_path / "review",
+        glossary=_glossary(),
+        model=MODEL,
+    )
+
+    assert manifest.needs_review == 1
+    revision = TranslationRevisionFile.model_validate_json(
+        (tmp_path / "review" / manifest.pages[0].revision_path).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert revision.revisions[0].disposition == "needs_review"
+    assert revision.revisions[0].rationale == (
+        "English output still contains Japanese script"
+    )
 
 
 def test_review_glossary_override_requires_exact_source_occurrence() -> None:
@@ -712,7 +849,7 @@ def test_review_clears_an_exact_correction_already_present_in_draft(
     assert reviewed.result.results[0].needs_review is False
 
 
-def test_review_rejects_a_draft_that_lost_a_preserve_token(
+def test_review_can_recover_a_draft_that_lost_a_preserve_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ocr_path, translation_path = _write_page(tmp_path, 0, ("Aを谷折りする",))
@@ -730,18 +867,30 @@ def test_review_rejects_a_draft_that_lost_a_preserve_token(
             }
         ),
     )
-    recorder = _install_reviewer(monkeypatch)
 
-    with pytest.raises(TranslationConfigurationError, match="omits preserve tokens"):
-        review_translation_packet(
-            [ocr_path],
-            [translation_path],
-            output_dir=tmp_path / "review",
-            glossary=_glossary(),
-            model=MODEL,
-        )
-    assert recorder.calls == []
-    assert not (tmp_path / "review").exists()
+    def outcomes(request: TranslationReviewRequest) -> list[RegionReviewOutcome]:
+        item = request.items[0]
+        assert item.draft_needs_review is True
+        assert item.draft_review_reason == "draft omits preserve tokens: A"
+        return [
+            _outcome(
+                item.region_id,
+                disposition="revised",
+                corrected_english="Valley-fold point A.",
+                severity="warning",
+                rationale="Restore the missing diagram label.",
+            )
+        ]
+
+    _install_reviewer(monkeypatch, outcomes=outcomes)
+    manifest = review_translation_packet(
+        [ocr_path],
+        [translation_path],
+        output_dir=tmp_path / "review",
+        glossary=_glossary(),
+        model=MODEL,
+    )
+    assert manifest.needs_review == 0
 
 
 def test_review_estimates_every_miss_before_dispatch_without_a_ceiling(

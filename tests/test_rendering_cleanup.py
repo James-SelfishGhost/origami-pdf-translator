@@ -13,7 +13,7 @@ from origami_pdf.rendering import (
     SourcePolygon,
     clean_page,
 )
-from origami_pdf.rendering.cleanup import _cleanup_mask
+from origami_pdf.rendering.cleanup import _cleanup_mask, cleanup_polygon_mask
 from origami_pdf.rendering.models import (
     CleanupRegion,
     NormalizedBox,
@@ -32,6 +32,12 @@ def rectangle(
             NormalizedPoint(x=left, y=bottom),
         )
     )
+
+
+def test_cleanup_polygon_mask_uses_normalized_image_boundaries() -> None:
+    mask = cleanup_polygon_mask((10, 10), rectangle(0.2, 0.3, 0.5, 0.6))
+
+    assert mask.getbbox() == (2, 3, 6, 7)
 
 
 def test_clean_page_preserves_every_pixel_outside_polygon(tmp_path: Path) -> None:
@@ -57,11 +63,7 @@ def test_clean_page_preserves_every_pixel_outside_polygon(tmp_path: Path) -> Non
 
     before = np.asarray(Image.open(source_path))
     after = np.asarray(Image.open(output_path))
-    hard_mask = Image.new("1", (80, 60), 0)
-    points = [
-        (round(point.x * 79), round(point.y * 59)) for point in region.polygon.points
-    ]
-    ImageDraw.Draw(hard_mask).polygon(points, fill=1)
+    hard_mask = cleanup_polygon_mask((80, 60), region.polygon)
     outside = np.asarray(hard_mask) == 0
     assert np.array_equal(before[outside], after[outside])
     assert np.any(before[~outside] != after[~outside])
@@ -133,6 +135,101 @@ def test_exclusions_covering_entire_sampling_ring_raise_existing_error(
             output_path,
             config=CleanupConfig(feather_margin_px=0, sample_margin_px=2),
         )
+
+
+@pytest.mark.parametrize(
+    "second_top",
+    (10 / 19, 7 / 19),
+    ids=("one-row-overlap", "substantial-overlap"),
+)
+def test_overlapping_cleanup_masks_merge_deterministically(
+    tmp_path: Path, second_top: float
+) -> None:
+    source_path = tmp_path / "overlap-source.png"
+    forward_path = tmp_path / "overlap-forward.png"
+    reversed_path = tmp_path / "overlap-reversed.png"
+    source_pixels = np.empty((20, 40, 3), dtype=np.uint8)
+    source_pixels[:, :, 0] = np.arange(40, dtype=np.uint8)
+    source_pixels[:, :, 1] = np.arange(20, dtype=np.uint8)[:, None]
+    source_pixels[:, :, 2] = 200
+    source_image = Image.fromarray(source_pixels, mode="RGB")
+    first = CleanupRegion.from_source(
+        SourcePolygon(
+            region_id="first",
+            page_index=0,
+            polygon=rectangle(8 / 39, 4 / 19, 22 / 39, 10 / 19),
+        )
+    )
+    second = CleanupRegion.from_source(
+        SourcePolygon(
+            region_id="second",
+            page_index=0,
+            polygon=rectangle(15 / 39, second_top, 29 / 39, 15 / 19),
+        )
+    )
+    source_image.save(source_path)
+    config = CleanupConfig(feather_margin_px=0, sample_margin_px=3)
+
+    clean_page(source_path, [first, second], forward_path, config=config)
+    clean_page(source_path, [second, first], reversed_path, config=config)
+
+    assert forward_path.read_bytes() == reversed_path.read_bytes()
+    cleaned_pixels = np.asarray(Image.open(forward_path))
+    effective_union = np.logical_or(
+        np.asarray(_cleanup_mask(source_image.size, first), dtype=np.uint8) > 0,
+        np.asarray(_cleanup_mask(source_image.size, second), dtype=np.uint8) > 0,
+    )
+    assert np.array_equal(
+        source_pixels[~effective_union], cleaned_pixels[~effective_union]
+    )
+    assert np.unique(cleaned_pixels[effective_union], axis=0).shape == (1, 3)
+
+
+def test_overlapping_cleanup_component_preserves_exclusion(
+    tmp_path: Path,
+) -> None:
+    source_path = tmp_path / "excluded-overlap-source.png"
+    output_path = tmp_path / "excluded-overlap-cleaned.png"
+    source = Image.new("RGB", (60, 30), (240, 240, 240))
+    first_source = SourcePolygon(
+        region_id="first",
+        page_index=0,
+        polygon=rectangle(5 / 59, 5 / 29, 35 / 59, 24 / 29),
+    )
+    second = CleanupRegion.from_source(
+        SourcePolygon(
+            region_id="second",
+            page_index=0,
+            polygon=rectangle(25 / 59, 8 / 29, 50 / 59, 21 / 29),
+        )
+    )
+    exclusion = NormalizedBox(
+        left=8 / 60,
+        top=8 / 30,
+        right=23 / 60,
+        bottom=21 / 30,
+    )
+    first = CleanupRegion.from_source(
+        first_source,
+        excluded_boxes=(exclusion,),
+    )
+    for region in (first, second):
+        source.paste((20, 20, 20), mask=_cleanup_mask(source.size, region))
+    ImageDraw.Draw(source).rectangle((8, 8, 22, 20), fill=(180, 20, 40))
+    source.save(source_path)
+
+    clean_page(
+        source_path,
+        [first, second],
+        output_path,
+        config=CleanupConfig(feather_margin_px=0, sample_margin_px=3),
+    )
+
+    cleaned = Image.open(output_path).convert("RGB")
+    assert (
+        cleaned.crop((8, 8, 23, 21)).tobytes() == source.crop((8, 8, 23, 21)).tobytes()
+    )
+    assert cleaned.getpixel((30, 10)) == (240, 240, 240)
 
 
 def test_out_of_bounds_and_degenerate_regions_are_rejected() -> None:

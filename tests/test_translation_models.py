@@ -10,6 +10,7 @@ from origami_pdf.translation import (
     TranslationBatchResult,
     TranslationContext,
     TranslationItem,
+    TranslationLayoutHint,
     TranslationRequest,
     TranslationResult,
     TranslatorProvenance,
@@ -22,6 +23,7 @@ def request_for_key(
     text: str = "谷折り",
     step: str = "1",
     english_term: str = "valley fold",
+    layout: TranslationLayoutHint | None = None,
 ) -> TranslationRequest:
     return TranslationRequest(
         items=[
@@ -29,6 +31,7 @@ def request_for_key(
                 region_id="p1-r1",
                 source_text=text,
                 preserve_tokens=["12 cm"],
+                layout=layout,
             )
         ],
         context=TranslationContext(page_index=0, step_number=step),
@@ -80,6 +83,16 @@ def test_cache_key_is_deterministic_and_sensitive_to_meaning_and_routing() -> No
             prompt_version="v1",
         ),
         translation_cache_key(
+            request_for_key(
+                layout=TranslationLayoutHint(
+                    source_box=(0.1, 0.2, 0.3, 0.4),
+                    orientation="vertical",
+                )
+            ),
+            model="provider/model-a",
+            prompt_version="v1",
+        ),
+        translation_cache_key(
             baseline_request,
             model="provider/model-b",
             prompt_version="v1",
@@ -98,6 +111,22 @@ def test_cache_key_is_deterministic_and_sensitive_to_meaning_and_routing() -> No
     ]
     assert all(key != baseline for key in variants)
     assert len(set(variants)) == len(variants)
+
+
+@pytest.mark.parametrize(
+    "source_box",
+    [
+        (0.2, 0.2, 0.2, 0.4),
+        (-0.1, 0.2, 0.3, 0.4),
+        (0.1, 0.2, 1.1, 0.4),
+        (0.1, 0.2, float("nan"), 0.4),
+    ],
+)
+def test_layout_hint_rejects_invalid_normalized_boxes(
+    source_box: tuple[float, float, float, float],
+) -> None:
+    with pytest.raises(ValidationError, match="source_box"):
+        TranslationLayoutHint(source_box=source_box, orientation="horizontal")
 
 
 def test_cache_key_binds_both_ocr_source_identities() -> None:

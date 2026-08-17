@@ -165,6 +165,7 @@ class PacketLayoutRevision(StrictModel):
     cleanup_box: NormalizedBox | None = None
     cleanup_excluded_boxes: tuple[NormalizedBox, ...] = ()
     marker_cleanup_boxes: tuple[NormalizedBox, ...] = ()
+    supplemental_cleanup_boxes: tuple[NormalizedBox, ...] = ()
     orientation: Literal["horizontal", "vertical"] | None = None
     reason: NonEmptyString
 
@@ -177,11 +178,13 @@ class PacketLayoutRevision(StrictModel):
             and self.cleanup_box is None
             and not self.cleanup_excluded_boxes
             and not self.marker_cleanup_boxes
+            and not self.supplemental_cleanup_boxes
             and self.orientation is None
         ):
             raise ValueError(
                 "a layout revision must set a replacement box, a cleanup box, a "
-                "cleanup exclusion, a marker cleanup window, or an orientation"
+                "cleanup exclusion, a marker cleanup window, a supplemental "
+                "cleanup box, or an orientation"
             )
         duplicates = len(self.cleanup_excluded_boxes) - len(
             {
@@ -199,6 +202,14 @@ class PacketLayoutRevision(StrictModel):
         )
         if window_duplicates:
             raise ValueError("marker cleanup windows must be distinct")
+        supplemental_duplicates = len(self.supplemental_cleanup_boxes) - len(
+            {
+                (box.left, box.top, box.right, box.bottom)
+                for box in self.supplemental_cleanup_boxes
+            }
+        )
+        if supplemental_duplicates:
+            raise ValueError("supplemental cleanup boxes must be distinct")
         for index, window in enumerate(self.marker_cleanup_boxes, start=1):
             contradicted = sorted(
                 exclusion_index
@@ -515,15 +526,16 @@ def audit_packet_correction_provenance(
     cleanup_overrides: Sequence[PacketLayoutRevision] = (),
     cleanup_exclusions: Sequence[PacketLayoutRevision] = (),
     marker_cleanup_windows: Sequence[PacketLayoutRevision] = (),
+    supplemental_cleanup_boxes: Sequence[PacketLayoutRevision] = (),
 ) -> AuditCheck:
     """Verify every reviewed correction is covered by its revision provenance.
 
-    Reviewed cleanup masks, reviewed cleanup exclusions, and reviewed marker cleanup
-    windows change no translation, so they cannot be covered by a revision file.
-    They are named here instead, so the blocking provenance record always discloses
-    the exact source geometry a human authorized erasing, the exact source geometry a
-    human ordered preserved, and the exact window of protected marker padding a
-    human reopened.
+    Reviewed cleanup masks, exclusions, marker cleanup windows, and supplemental
+    cleanup boxes change no translation, so they cannot be covered by a revision
+    file. They are named here instead, so the blocking provenance record always
+    discloses the exact source geometry a human authorized erasing, the exact
+    source geometry a human ordered preserved, and the exact window of protected
+    marker padding a human reopened.
     """
 
     problems: list[str] = []
@@ -543,6 +555,7 @@ def audit_packet_correction_provenance(
         cleanup_overrides=cleanup_overrides,
         cleanup_exclusions=cleanup_exclusions,
         marker_cleanup_windows=marker_cleanup_windows,
+        supplemental_cleanup_boxes=supplemental_cleanup_boxes,
     )
 
 
@@ -880,7 +893,7 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
         lines.append(
             "<table><tr><th>Page</th><th>Region</th><th>Replacement box</th>"
             "<th>Cleanup mask box</th><th>Protected exclusions</th>"
-            "<th>Marker cleanup windows</th>"
+            "<th>Marker cleanup windows</th><th>Supplemental cleanup boxes</th>"
             "<th>Orientation</th><th>Reason</th></tr>"
         )
         for revision in artifact.layout_revisions:
@@ -891,6 +904,7 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
                 f"<td>{box_text(revision.cleanup_box)}</td>"
                 f"<td>{boxes_text(revision.cleanup_excluded_boxes)}</td>"
                 f"<td>{boxes_text(revision.marker_cleanup_boxes)}</td>"
+                f"<td>{boxes_text(revision.supplemental_cleanup_boxes)}</td>"
                 f"<td>{text(revision.orientation or 'unchanged')}</td>"
                 f"<td>{text(revision.reason)}</td></tr>"
             )
@@ -1087,6 +1101,11 @@ def _packet_checks(
                 for revision in decision.layout_revisions
                 if revision.marker_cleanup_boxes
             ),
+            supplemental_cleanup_boxes=tuple(
+                revision
+                for revision in decision.layout_revisions
+                if revision.supplemental_cleanup_boxes
+            ),
         ),
         waiver_check,
         page_proof_check(results, effective, name="packet_page_proofs"),
@@ -1252,6 +1271,11 @@ def _render_page(
         for revision in revisions
         if revision.marker_cleanup_boxes
     }
+    supplemental_cleanup_boxes = {
+        str(revision.region_id): revision.supplemental_cleanup_boxes
+        for revision in revisions
+        if revision.supplemental_cleanup_boxes
+    }
     orientations: dict[str, Literal["horizontal", "vertical"]] = {}
     for revision in revisions:
         if revision.orientation is not None:
@@ -1276,6 +1300,7 @@ def _render_page(
             cleanup_overrides=cleanup_boxes or None,
             cleanup_exclusions=cleanup_exclusion_boxes or None,
             marker_cleanup_overrides=marker_cleanup_windows or None,
+            supplemental_cleanup_overrides=supplemental_cleanup_boxes or None,
         )
     except ProofAuditError as failure:
         proof = failure.artifact

@@ -95,6 +95,11 @@ Persist quadrilaterals and bounding boxes in page-relative coordinates from `0.0
 
 This prevents a crop rendered at 300 DPI from silently shifting text in a 400 DPI output.
 
+OCR polygons are normalized by dividing pixel boundaries by the full image
+width and height. Raster mask adapters therefore multiply by those same full
+dimensions and clamp only the inclusive `1.0` edge; using `width - 1` or
+`height - 1` shifts reviewed cleanup pixels outside the approved audit mask.
+
 ### 5.5 Extract full-page scans when safe
 
 If a page is a single image with a simple page transform, extract it without recompression and verify that it reproduces the PDF render. Otherwise render with a pinned PDFium version and explicit scale.
@@ -126,11 +131,15 @@ moving “auto” route because reproducibility matters. Require ZDR routing whe
 available and record requested/resolved model and provider.
 
 Use minimal internal reasoning for translation and exclude reasoning text from
-the response. Prompt version `origami-translation-v6` requires immediate schema
-output, short uncertainty reasons, exactly one result per requested region, and
-an immediate stop after the final ID. The completion cap is 128,000 tokens, the
-maximum currently advertised for `z-ai/glm-5.2`; the cap is a safety boundary,
-not permission for extended deliberation.
+the response. Prompt version `origami-translation-v7` adds normalized source-box
+and orientation hints to the immediate strict-schema contract so physically
+small and vertical labels are translated compactly without dropping meaning.
+It still requires short uncertainty reasons, exactly one result per requested
+region, and an immediate stop after the final ID. The runtime rejects values
+above the 128,000-token maximum advertised for `z-ai/glm-5.2`, but the default
+per-request guard is 16,384 tokens for bounded page chunks. Length-limited
+structured responses are split into smaller exact-region requests instead of
+granting the model a book-scale completion.
 
 Route by throughput within dated maximum endpoint prices, include those prices
 in cache identity, and record the conservative estimate plus measured response
@@ -205,11 +214,11 @@ measurements/labels, terminology consistency, concise English, and safe region
 length. Critical fold, reference, count, or measurement failures cannot be
 accepted or revised; they remain `needs_review`. Corrections stay in a separate
 request-hash-bound revision artifact with reviewer rationale.
-Review prompt `origami-review-v2` uses the same minimal, excluded reasoning
-policy and immediate-output stop rule. Dense review pages use source-ordered
-chunks of at most eight regions because every region returns all eight
-criteria. Valid billed chunks are persisted before aggregation, then merged
-into one exact page revision, reviewed translation, and scorecard.
+Review prompt `origami-review-v3` applies the same layout hints, minimal excluded
+reasoning policy, and immediate-output stop rule. Dense review pages use
+source-ordered chunks of at most eight regions because every region returns all
+eight criteria. Valid billed chunks are persisted before aggregation and then
+merged into one exact page revision, reviewed translation, and scorecard.
 
 
 The completed seven-page review partitions all 167 source regions exactly once:
@@ -249,9 +258,10 @@ A reviewed decision may adjust that mask in exactly one direction at a time. A
 cleanup override widens one region's erased mask; a cleanup exclusion preserves
 exact source pixels inside the erased mask; a marker cleanup window re-enables
 the base polygon mask inside one window of the padding that protects a detected
-marker. No one of the three authorizes another, none authorizes English text,
-and each is validated against the region's own geometry before any pixel
-changes. See section 8.7.
+marker; and a supplemental cleanup box erases a small, nearby source-text
+fragment whose English was merged into the named translated region. None
+authorizes another or authorizes English text, and each is validated before any
+pixel changes. See section 8.7.
 
 LaMa/IOPaint compatibility with the target AMD GPU is unverified. An optional inpainting adapter must not pull a CUDA-only build into the core environment; it must pass a platform capability check, use an explicitly supported CPU path when configured, or report itself unavailable.
 
@@ -344,12 +354,39 @@ Corrective semantic review is bounded and convergent. The first pass applies a
 structured correction as effective English while retaining `needs_review`; the
 corrective stage reviews that effective English up to two more times. If a
 `needs_review` outcome proposes exactly the English already present, the stale
-error is resolved rather than carried forward forever. Length-limited review
-responses are bisected into smaller exact-ID requests, and their cost, usage,
-latency, and provider provenance are recombined only when the provider identity
-remains consistent. Secondary OCR disagreements remain P2 comparison evidence
-unless an actual semantic, label, measurement, or diagram ambiguity creates a
-blocking stage result.
+error is resolved rather than carried forward forever. Length- or
+schema-limited translation and review responses are bisected into smaller
+exact-ID requests. Recoverable HTTP/provider failures may move to the configured
+fallback model. Cost, usage, and latency are summed; one provider name is
+preserved when stable, while a deterministic `mixed[...]` provider set records
+routed subrequests that resolved differently.
+Per-region review results retain their exact reviewer model. When one revision
+file covers regions reviewed by different models, its page-level
+`reviewer_model` is an explicit `mixed[...]` aggregate rather than a false
+single-model attribution.
+Secondary OCR disagreements remain P2 comparison evidence unless an actual
+semantic, label, measurement, or diagram ambiguity creates a blocking stage
+result.
+
+Proof layout uses a deterministic retry ladder before returning `needs_review`.
+Fit height comes from the actual Pillow glyph ink bounds for the registered PDF
+font rather than the font's conservative global ascent/descent box. Compact
+leading can reach 0.8 em only when each adjacent pair of actual glyph ink boxes
+stays disjoint, with another 0.125-point clip guard; the PDF clip and
+visual-integrity audit remain the final spill checks. The ladder then tries
+baseline geometry, zero-padding fit, compact leading, orientation-aware
+background-safe expansion, bounded 75–100% horizontal condensation at the
+unchanged 6-point font-size floor, and a nearest
+background-safe relocation within 36 points. Relocation is never used for an
+exact reviewed replacement box and is recorded as
+`placement_strategy: relocated` in proof evidence. Cleanup masks that overlap
+are filled as deterministic connected components over the exact authorized
+union, and placement collision checks apply to final replacement boxes rather
+than rejecting overlapping source OCR boxes prematurely. Explicit marker tokens
+retain saturation-first detection with a bounded in-region dark/local-contrast
+fallback. Inferred markers keep the stricter original path and only consider
+compact saturated components that overlap the source text row, so unrelated
+red annotations elsewhere in the OCR box cannot be re-included as marker ink.
 
 ## 6. Intermediate data contract
 
@@ -588,11 +625,18 @@ pixel changes:
   polygon, must reach that marker's padding, must restore at least one pixel the
   padding had removed, must never intersect the marker's own component pixels,
   and must never overlap a reviewed exclusion or another window.
+- A **supplemental cleanup box** erases exact nearby source pixels whose meaning
+  is already represented by the named translated region but whose pixels lie
+  outside its OCR polygon. It must name a translated Japanese owner, stay within
+  the bounded area and distance limits, and may overlap another OCR region only
+  when that region was explicitly adjudicated as a non-standalone false positive.
 
-A window therefore cannot reach a pixel the approved polygon did not already
-own, and an exclusion cannot erase anything. Each page records which region IDs
-received an override, an exclusion, a marker window, or any layout revision, so
-every applied change is attributable to one reviewed reason.
+A marker window therefore cannot reach a pixel the approved polygon did not
+already own, and an exclusion cannot erase anything. Supplemental cleanup is
+separately disclosed in the blocking correction-provenance audit. Each page
+records which region IDs received an override, exclusion, marker window,
+supplemental cleanup box, or other layout revision, so every applied change is
+attributable to one reviewed reason.
 
 ### 8.8 Assembly
 
