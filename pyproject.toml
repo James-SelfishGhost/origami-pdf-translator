@@ -5,9 +5,23 @@ build-backend = "hatchling.build"
 [project]
 name = "origami-pdf"
 version = "0.1.0"
-description = "A portable, inspectable pipeline for translating origami PDFs"
+description = "A local-first, inspectable pipeline for translating scanned Japanese origami PDFs"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["document-translation", "japanese-ocr", "origami", "pdf"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+  "Topic :: Text Processing :: Linguistic",
+]
 dependencies = [
   "pydantic>=2.10",
   "typer>=0.15",
@@ -25,6 +39,8 @@ origami-pdf = "origami_pdf.cli:app"
 
 [project.optional-dependencies]
 ocr-yomitoku = [
+    # YomiToku and its weights are separately licensed under CC BY-NC-SA 4.0
+    # with an upstream commercial-use guideline. See README.md before use.
     # Linux must resolve the official CPU wheels. PyPI's Linux torch wheel pulls
     # CUDA libraries even when the application selects CPU execution.
     "torch==2.9.1; sys_platform == 'linux'",

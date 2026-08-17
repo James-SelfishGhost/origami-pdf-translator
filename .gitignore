@@ -8,6 +8,13 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+coverage.xml
+
+# Editor and local tool state
+.idea/
+.vscode/
+*.swp
+*.log
 .coverage
 htmlcov/
 build/
@@ -18,6 +25,11 @@ dist/
 .env
 .env.*
 .origami-pdf/
+.envrc
+.secrets/
+*.key
+*.pem
+*.p12
 
 # Generated and private pipeline artifacts
 runs/
@@ -35,3 +47,16 @@ translation.*.json
 revision.*.json
 *.proof.pdf
 *.reviewed.pdf
+
+# Default-deny source scans, page images, and downloaded model weights.
+# Rights-cleared test fixtures must be reviewed and force-added intentionally.
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.onnx
+*.pt
+*.pth
+*.safetensors

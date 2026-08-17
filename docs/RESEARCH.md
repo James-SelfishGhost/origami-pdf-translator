@@ -57,7 +57,7 @@ The sample is not a born-digital text PDF. A translator that only replaces PDF t
 
 | Tool | What it provides | Fit for this project | Important limits / license | Decision |
 |---|---|---|---|---|
-| **YomiToku** | Japanese-specific OCR, layout analysis, reading-order estimation, tables, JSON/Markdown/searchable-PDF output; supports vertical text and 7,000+ Japanese characters | Strong primary OCR candidate for printed Japanese instructional pages; lightweight CPU mode is relevant on Apple Silicon | Software/models are governed by CC BY-NC-SA plus a restrictive commercial-use guideline. Suitable here only while the project remains personal and non-commercial | Benchmark as primary OCR candidate |
+| **YomiToku** | Japanese-specific OCR, layout analysis, reading-order estimation, tables, JSON/Markdown/searchable-PDF output; supports vertical text and 7,000+ Japanese characters | Strong primary OCR candidate for printed Japanese instructional pages; lightweight CPU mode is relevant on Apple Silicon | Software/models are governed by CC BY-NC-SA plus a restrictive commercial-use guideline. Downstream users must review those separate terms; this backend is not a commercial default | Benchmark as a non-commercial primary OCR candidate |
 | **PaddleOCR / PP-StructureV3** | Apache-2.0 OCR and document layout stack; Japanese support; fine-grained coordinates; broad PDF/image parsing | Strong secondary OCR/layout candidate and commercially permissive fallback | Larger and more complex stack. General document benchmarks do not establish accuracy on this specific book | Benchmark against YomiToku |
 | **PP-DocTranslation** | PP-StructureV3 parsing plus LLM translation; glossary/few-shot hooks; accepts OpenAI-compatible model services | Useful baseline for OCR, reading order, and terminology-aware translation; OpenRouter may fit through its configurable OpenAI-compatible base URL | Documented translation result is structured Markdown, with optional DOCX export—not a repaired page-faithful English scan. It does not solve glyph removal or diagram-safe typesetting | Evaluate as a baseline/component, not final renderer |
 | **manga-ocr** | Apache-2.0 Japanese recognizer robust to vertical/horizontal text, furigana, image backgrounds, fonts, and low-quality scans | Useful fallback recognizer for difficult cropped labels | It is a recognizer, not a detector/layout engine, and its own documentation warns it may hallucinate text on blank images | Optional crop-level fallback only |
@@ -352,7 +352,7 @@ after the full-book scheduler exists and a new profile shows useful headroom.
 
 ## Legal and license constraints
 
-- Keep the project for private, authorized material unless rights are separately resolved.
+- Process only private, authorized material unless rights are separately resolved.
 - Do not assume possession of a scan permits distribution of a translation.
 - YomiToku’s stated non-commercial terms affect both the software and delivery/use of outputs; reassess before any commercial or third-party workflow.
 - AGPL/GPL projects can be executed as external tools, but copying or tightly integrating their code changes distribution obligations. Review before reuse.

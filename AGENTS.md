@@ -67,7 +67,7 @@ Read these before implementation:
 - Never log API keys, base64 image payloads, or full prompt bodies containing page images.
 - Do not commit source scans, generated page images, OCR artifacts, translated books, or API-response caches. Keep only small, rights-cleared fixtures if the user explicitly approves them.
 - The user is responsible for having the right to process a document. Do not publish or redistribute translated books without permission.
-- YomiToku is currently governed by CC BY-NC-SA plus its non-commercial guideline. It is acceptable for this personal non-commercial project, but commercial use or delivery of its outputs requires separate review/licensing.
+- YomiToku is governed by CC BY-NC-SA plus its non-commercial guideline. It is an optional backend with separate terms; the project's Apache-2.0 license does not grant commercial use or delivery rights for YomiToku or its outputs.
 - Check both code and model-weight licenses before adding an OCR or inpainting backend. A repository license does not automatically cover downloaded weights.
 
 ## Implementation conventions

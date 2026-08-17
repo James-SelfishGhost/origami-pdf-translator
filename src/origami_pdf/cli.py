@@ -101,7 +101,7 @@ from .web_app import app_url, create_app_server
 
 app = typer.Typer(
     name="origami-pdf",
-    help="Inspect and render immutable source PDFs.",
+    help="Build page-faithful English PDFs from scanned Japanese origami books.",
     no_args_is_help=True,
     pretty_exceptions_enable=False,
 )

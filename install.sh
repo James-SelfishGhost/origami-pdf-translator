@@ -68,6 +68,10 @@ mkdir -p "$PROJECT_ROOT/.origami-pdf"
     >/dev/null
 
 step 5 "Installing YomiToku with Linux CPU-only PyTorch wheels"
+printf '%s\n' \
+    'License notice: YomiToku and its model weights are separate CC BY-NC-SA 4.0 software.' \
+    'Commercial and third-party output use may require an upstream license:' \
+    'https://github.com/kotaro-kinoshita/yomitoku/blob/main/docs/commercial_use_guideline.en.md'
 uv sync --frozen --no-dev --python 3.12 --extra ocr-yomitoku
 "$PROJECT_ROOT/.venv/bin/python" - <<'PY'
 from importlib import metadata
