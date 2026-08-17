@@ -354,6 +354,11 @@ human quality acceptance; it must not hide or auto-waive Milestone 5 blockers.
 - [x] `serve-run` now provides the fixed-loopback review editor and live,
   no-store projections for the persisted queue, source fallback, regions,
   evidence, editable decision sheets, and queue refresh.
+- [x] The default book browser separates page navigation from the raw issue
+  queue and shows the best available English page: a persisted rendered proof
+  when present, otherwise a labeled browser-only overlay of available English
+  on the source image. Unresolved regions remain visibly marked and this
+  working preview is never a finalizer input.
 - [x] Complete strict revision, book-decision, glossary, and exact
   finding-decision artifacts write to their canonical run paths. Saves are
   atomic and compare the displayed destination digest, so stale browser views
@@ -386,19 +391,22 @@ provenance.
 
 ### Minimum UI
 
-- page list sorted by severity, category, and pipeline stage;
-- source, review-draft, and translated-proof panes with synchronized zoom;
-- explicit indication when the review draft is showing a source fallback;
-- region boxes and crop comparison;
-- OCR alternatives, backend disagreement, and confidence;
-- source/neighbor text plus bounded vision evidence where present;
-- draft/reviewed English editor;
-- glossary lookup, proposed term change, and applicability override;
-- source-mask, cleanup-exclusion, and replacement-box editor;
-- accept/reject/waive actions with typed reasons and reviewer identity;
-- one-click re-run of semantic scorecard, cleanup, typesetting, and audit for
-  one page; and
-- live queue count updates without state existing only in the browser.
+- separate book-page navigation from the raw finding list;
+- compare the source with the best available English page;
+- prefer a persisted translated proof, but show a labeled browser-only working
+  overlay when strict proof rendering is blocked;
+- keep working previews non-authoritative and out of persisted stages, audits,
+  and finalizer inputs;
+- show region highlights only when a reviewer selects an issue or OCR region;
+- keep detailed evidence and mutation controls collapsed during ordinary book
+  browsing;
+- show OCR alternatives, backend disagreement, confidence, source/neighbor
+  text, and bounded vision evidence where present;
+- edit draft/reviewed English, glossary applicability, cleanup geometry,
+  residue decisions, and evidence-bound finding decisions through strict
+  server artifacts;
+- rerun valid one-page stage combinations without finalizing the book; and
+- update live queue counts without making browser state authoritative.
 
 ### Acceptance — open
 

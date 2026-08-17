@@ -1239,6 +1239,26 @@ def test_decision_forms_are_server_bound_and_never_use_browser_storage(
         assert storage not in html
 
 
+def test_dashboard_defaults_to_best_available_book_page_preview() -> None:
+    html = dashboard_module._DASHBOARD_HTML
+
+    assert 'aria-pressed="true">Book pages</button>' in html
+    assert "<b>Best available English</b>" in html
+    assert "function workingArt(" in html
+    assert (
+        "if(proof)art($('proof-viewer'),a.proof,'Rendered proof missing.',shown);"
+        "else workingArt($('proof-viewer'),a.source_image,regions(),shown)"
+    ) in html
+    assert (
+        "Working preview: available English is placed over the source regions below"
+        in html
+    )
+    assert "M.finding=null;M.highlightRegion=false" in html
+    assert "It is hidden while browsing pages." in html
+    assert '<details id="technical-tools"' in html
+    assert 'id="draft-viewer"' not in html
+
+
 def test_dirty_decision_drafts_pin_their_artifact_digest_and_scope() -> None:
     html = dashboard_module._DASHBOARD_HTML
     save_source = html.split("async function save(f){", 1)[1].split(

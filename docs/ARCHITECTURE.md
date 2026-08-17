@@ -330,6 +330,14 @@ translation, vision, or layout fix instead. That fix must regenerate its
 affected persisted artifacts and queue entries normally; an observation in the
 browser is not itself a decision or acceptance record.
 
+Book browsing prefers the persisted rendered proof. If strict proof rendering
+has no page artifact, the browser may compose a non-authoritative working
+preview from the persisted source image, normalized OCR boxes, and best
+available English. It must label that preview, distinguish unresolved regions,
+and keep it out of every persisted stage, audit, and finalizer input. This
+lets the reviewer see the most complete page possible without weakening the
+production proof contract.
+
 ## 6. Intermediate data contract
 
 Names are illustrative until implementation, but the semantics are required.

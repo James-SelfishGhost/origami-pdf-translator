@@ -264,6 +264,13 @@ the next fix belongs in OCR, translation, vision, or layout before spending
 time on individual finding decisions. The strict queue and finalizer still
 prevent an unfinished draft from becoming an accepted PDF.
 
+The default book view shows the real rendered proof whenever one exists. When
+strict proof rendering is blocked, it instead builds a clearly labeled,
+browser-only working preview by placing every available English translation
+over the source page. Dashed amber regions remain unresolved. This preview is
+for diagnosis only: it is not persisted, assembled, or accepted by the strict
+finalizer.
+
 ## Privacy and rights
 
 Scans remain local by default. For this 114-page sample, the user explicitly
