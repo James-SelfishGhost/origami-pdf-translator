@@ -48,11 +48,16 @@ See [`docs/PORTABILITY.md`](docs/PORTABILITY.md) for the exact support contract.
 
 ## Requirements
 
-- Python 3.12
-- [`uv`](https://docs.astral.sh/uv/)
-- enough disk space for immutable source snapshots, rendered pages, OCR models,
-  and review artifacts
-- an OpenRouter API key for translation and semantic review
+- macOS on Apple Silicon, or Fedora Linux on x86_64
+- Bash, `curl`, and an internet connection for installation
+- `sudo` access for Fedora system packages
+- enough disk space for Python, OCR model weights, immutable source snapshots,
+  rendered pages, and review artifacts
+- an OpenRouter API key when translation or semantic review is used
+
+The installer manages Python 3.12, `uv`, the locked environment, and the
+platform-appropriate non-CUDA PyTorch wheel. It does not install GPU drivers,
+Metal/MPS support, ROCm, or CUDA.
 
 PDF inspection, rendering, deterministic cleanup, assembly, and most audits are
 local. Translation sends extracted text to the configured OpenRouter route.
@@ -76,95 +81,136 @@ PaddleOCR is available as a comparison extra, not as the selected portable
 full-page fallback. Model-weight terms can differ from repository code licenses;
 each real run records the resolved weight provenance when available.
 
-## Quick start
+## One-command installation
 
-### 1. Install the locked environment
-
-From a clone of this repository:
+Review the separate YomiToku terms above before installing. Then run:
 
 ```bash
-uv sync --frozen
+curl -fsSL https://raw.githubusercontent.com/James-SelfishGhost/origami-pdf-translator/main/install.sh | bash
 ```
 
-Install the provisional local OCR backend only after reviewing its separate
-license terms:
+The bootstrap resolves GitHub's latest stable release, downloads that tagged
+source archive, installs it under your user account, records a CPU platform
+report, and creates three commands in `~/.local/bin`:
+
+| Command | Purpose |
+|---|---|
+| `origami-pdf-translator` | Start the loopback-only browser workspace |
+| `origami-pdf` | Use the lower-level CLI |
+| `origami-pdf-update` | Check for or install stable GitHub releases |
+
+If `~/.local/bin` is not already on `PATH`, restart your terminal after adding:
 
 ```bash
-uv sync --frozen --extra ocr-yomitoku
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Both OCR stacks are large and may download model weights on first use. To
-reproduce OCR comparisons, install both extras explicitly:
+Start the application:
 
 ```bash
-uv sync --frozen --extra ocr-yomitoku --extra ocr-paddle
+origami-pdf-translator
 ```
 
-### 2. Configure translation credentials
+The browser binds to `127.0.0.1`, not to the LAN. Import a PDF, inspect source
+previews, save the run settings, and start the workflow. A new book pauses for
+document-bound glossary review before translation.
 
-Create an ignored `.env` file in the repository root:
+### Configure OpenRouter
 
-```dotenv
-OPENROUTER_API_KEY=your-key-here
-```
-
-The application can import, inspect, render, and OCR without this key. It blocks
-before the first provider request when translation credentials are unavailable.
-
-### 3. Start the local workspace
+The application can import, inspect, render, and OCR without an API key.
+Translation remains blocked until this private file exists:
 
 ```bash
-uv run origami-pdf serve --run-root runs
+mkdir -p "$HOME/.config/origami-pdf-translator"
+umask 077
+printf 'OPENROUTER_API_KEY=replace-me\n' \
+  > "$HOME/.config/origami-pdf-translator/.env"
 ```
 
-Open the loopback URL printed by the command. The server binds to `127.0.0.1`,
-not to the LAN. Import a PDF, inspect source previews, save the run settings, and
-start the workflow. A new book pauses for document-bound glossary review before
-translation.
+Replace `replace-me` locally. The installer never logs or sends the key.
 
-All source snapshots and generated artifacts stay under the ignored `runs/`
-directory.
+### Updates
 
-## Fedora archive install
-
-For Fedora x86_64, the repository also includes a local archive-style setup:
+Update checks are **explicit**. Starting the application does not silently
+contact GitHub.
 
 ```bash
+# Check without changing the installation
+origami-pdf-update --check
+
+# Check and install the latest stable release
+origami-pdf-update
+```
+
+Each release is installed in a versioned directory before the `current`
+symlink changes. Existing releases, configuration, source snapshots, and runs
+are not deleted by an update.
+
+### Managed installation locations
+
+| Data | Default location |
+|---|---|
+| Versioned application files | `~/.local/share/origami-pdf-translator/versions/` |
+| Current-version link and release marker | `~/.local/share/origami-pdf-translator/` |
+| Private runs and source snapshots | `~/.local/share/origami-pdf-translator/data/runs/` |
+| OpenRouter configuration | `~/.config/origami-pdf-translator/.env` |
+| Launch, CLI, and update commands | `~/.local/bin/` |
+
+### Installer platform boundary
+
+- **Fedora Linux x86_64:** the only accepted Linux distribution. The installer
+  uses `dnf` for `uv`, `curl`, `tar`, font/browser runtime libraries, and the
+  locked CPU environment. Fedora container installation is checked; the target
+  physical AMD host and ROCm remain unverified.
+- **macOS Apple Silicon:** the installer uses an existing `uv` or installs the
+  pinned official standalone build, then resolves the locked native wheels.
+  The project workflow is verified on the M5 Pro development profile, but this
+  does not establish broader Mac hardware or document-quality support.
+- Other Linux distributions, Intel Macs, and Windows are rejected before
+  package installation.
+
+No installer path silently installs or selects CUDA, MPS, or ROCm.
+
+### Inspect before running
+
+To inspect the bootstrap instead of piping it directly to Bash:
+
+```bash
+curl -fsSL \
+  https://raw.githubusercontent.com/James-SelfishGhost/origami-pdf-translator/main/install.sh \
+  -o install.sh
+less install.sh
 bash install.sh
-./launch.sh
 ```
 
-`install.sh` installs minimal Fedora packages, a managed Python 3.12 runtime,
-the locked core, and YomiToku with official CPU-only PyTorch wheels. It rejects
-CUDA/NVIDIA packages, records a CPU platform report, and does not install or
-probe ROCm. Container installation success is packaging evidence only; Fedora
-on physical AMD hardware remains unverified.
+Running `bash install.sh` from a complete cloned or extracted repository keeps
+the developer-style in-place install and starts it with `./launch.sh`.
 
 ## CLI examples
 
 List every command:
 
 ```bash
-uv run origami-pdf --help
+origami-pdf --help
 ```
 
 Inspect a source without changing it:
 
 ```bash
-uv run origami-pdf inspect /path/to/book.pdf
+origami-pdf inspect /path/to/book.pdf
 ```
 
 Run OCR on selected one-based PDF pages:
 
 ```bash
-uv run origami-pdf ocr /path/to/book.pdf \
+origami-pdf ocr /path/to/book.pdf \
   --pages 1,9,10 --dpi 300 --backend yomitoku --device cpu --lite
 ```
 
 Compare at least two OCR backends over identical rendered pages:
 
 ```bash
-uv run origami-pdf benchmark-ocr /path/to/book.pdf \
+origami-pdf benchmark-ocr /path/to/book.pdf \
   --pages 1,9,10 --backends yomitoku,paddle \
   --dpi 300 --device cpu --lite
 ```
@@ -172,14 +218,14 @@ uv run origami-pdf benchmark-ocr /path/to/book.pdf \
 Resume an already initialized full-book run:
 
 ```bash
-uv run origami-pdf run-book runs/<document-sha256>
+origami-pdf run-book /path/to/runs/<document-sha256>
 ```
 
 Rebuild its review queue or create a clearly marked, non-accepted review draft:
 
 ```bash
-uv run origami-pdf review-book runs/<document-sha256>
-uv run origami-pdf build-review-draft runs/<document-sha256>
+origami-pdf review-book /path/to/runs/<document-sha256>
+origami-pdf build-review-draft /path/to/runs/<document-sha256>
 ```
 
 The browser workspace is the recommended entry point for a new user. The
@@ -189,8 +235,10 @@ recovery.
 ## Run data and Git safety
 
 A run is addressed by the source PDF SHA-256 and contains an immutable
-`source.pdf` snapshot plus stage artifacts. Do not delete `runs/` unless those
-private inputs and generated documents are no longer needed.
+`source.pdf` snapshot plus stage artifacts. Managed installs keep these under
+`~/.local/share/origami-pdf-translator/data/runs/`; source checkouts default to
+`runs/`. Do not delete either run root unless those private inputs and generated
+documents are no longer needed.
 
 The repository ignore policy default-denies:
 
