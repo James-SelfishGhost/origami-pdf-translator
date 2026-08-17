@@ -42,6 +42,7 @@ from .pdf import (
     parse_page_selection,
     render_pdf_pages,
 )
+from .platform_probe import collect_platform_report, write_platform_report
 from .progress import utc_now
 from .rendering import (
     BOOK_ROOT_DIR,
@@ -131,6 +132,51 @@ def _echo_json(payload: dict[str, Any]) -> None:
 
 def _command_error(error: Exception, parameter: str) -> typer.BadParameter:
     return typer.BadParameter(str(error), param_hint=parameter)
+
+
+@app.command("probe-platform")
+def probe_platform_command(
+    backend: Annotated[
+        Literal["cpu", "rocm"],
+        typer.Option(
+            "--backend",
+            help="Execution backend to probe; CPU skips ROCm execution.",
+        ),
+    ] = "cpu",
+    uv_lock: Annotated[
+        Path | None,
+        typer.Option(
+            "--uv-lock",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            help="Lock file whose SHA-256 should enter the report.",
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            file_okay=True,
+            dir_okay=False,
+            writable=True,
+            help="Optional JSON evidence destination.",
+        ),
+    ] = None,
+) -> None:
+    """Observe host, runtime, GPU, and optional ROCm capability without changes."""
+
+    try:
+        report = collect_platform_report(
+            requested_backend=backend,
+            uv_lock_path=uv_lock,
+        )
+        if output is not None:
+            write_platform_report(output, report)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "--backend") from error
+    _echo_json(report.model_dump(mode="json"))
 
 
 @app.command("inspect")

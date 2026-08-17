@@ -52,17 +52,69 @@ The portable core targets Python 3.12 managed with `uv`. OCR backends sit behind
 
 ## Runtime and portability
 
-Development currently runs on macOS Apple Silicon (M5 Pro, 64 GB). Deployment also targets Linux x86_64 on a Ryzen CPU with an AMD GPU expected to have 12+ GB VRAM. The exact Linux distribution, CPU, GPU, driver, and ROCm support status are not yet verified.
+Development currently runs on macOS Apple Silicon (M5 Pro, 64 GB). Deployment
+targets Fedora Linux on x86_64 with an AM5 Ryzen CPU and an AMD Radeon RX 9070
+XT 16 GiB (`gfx1201`). The exact Fedora release, CPU model, kernel, driver, and
+runtime still require an on-device report.
 
 - The core path must work CPU-only on both profiles. CUDA is never required.
 - Apple Metal/MPS and AMD ROCm are optional accelerators, not dependencies.
+- AMD's current ROCm 7.14.0 matrix lists the RX 9070 XT but does not list Fedora for that Radeon group. GPU support does not establish support for this OS pairing.
 - Optional OCR and inpainting adapters must use an explicitly supported CPU path or report themselves unavailable. They must not silently select incompatible wheels.
 - YomiToku, PaddleOCR, and LaMa/IOPaint are candidates, not promises of AMD GPU support.
-- Tests and representative-page smoke runs must eventually pass on both profiles. Only the current Mac can be executed now; Linux hardware verification is a later release gate.
+- Tests and representative-page smoke runs must pass on both physical profiles. Linux/Fedora remains a Milestone 7 hardware gate.
 
 See [`docs/PORTABILITY.md`](docs/PORTABILITY.md) for deployment profiles, environment detection, model-memory limits, evidence, and reproducibility requirements.
 
-## Quick start
+Before installing optional accelerator packages on a verification host, record
+the CPU baseline:
+
+```bash
+uv run origami-pdf probe-platform \
+  --backend cpu \
+  --uv-lock uv.lock \
+  --output \"runs/<document-id>/platform/linux-cpu.json\"
+```
+
+The command is observational. Explicit `--backend rocm` may run `rocminfo`, but
+a successful runtime probe does not prove Fedora or adapter/model support.
+
+## Fedora archive install
+
+For the Fedora x86_64 machine, keep the extracted folder intact and run:
+
+```bash
+bash install.sh
+./launch.sh
+```
+
+`install.sh` uses `sudo` only to install the Fedora packages `uv`,
+`fontconfig`, `xdg-utils`, `libglvnd-glx`, and `glib2`. The project-local
+environment and run data stay inside the extracted folder:
+
+- a Python 3.12 virtual environment in `.venv/`;
+- the exact committed dependency lock;
+- YomiToku 0.14.0 with official Linux CPU-only PyTorch wheels;
+- a CPU platform report in `.origami-pdf/platform.cpu.json`;
+- private source snapshots and generated artifacts under `runs/`.
+
+The managed Python installation, package download cache, and model cache use
+`uv`/YomiToku's normal per-user data and cache locations outside the archive.
+
+The installer rejects CUDA packages and does not install ROCm. It optionally
+asks for the OpenRouter key without echoing it and stores it in the ignored,
+user-readable-only `.env` file. Press Enter to configure the key later. Model
+weights are not bundled; YomiToku downloads them when OCR first needs them.
+
+`launch.sh` opens the loopback-only browser workspace and keeps all run data in
+the extracted folder. Stop it with Ctrl-C. Do not delete `runs/` unless the
+source snapshots and generated documents are no longer needed. To update,
+replace the project files with a newer complete archive while retaining
+`.env`, `.origami-pdf/`, and `runs/`, then run `bash install.sh` again.
+
+## Developer setup
+
+### Manual environment setup
 
 Install the provisional YomiToku lite OCR extra. Install both extras only to reproduce the comparison:
 

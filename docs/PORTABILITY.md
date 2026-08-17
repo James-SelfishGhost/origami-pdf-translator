@@ -6,8 +6,8 @@ Origami PDF Translator targets **Python 3.12 managed by `uv`** on two platform f
 
 | Profile | Architecture | Hardware | Current verification state |
 |---|---|---|---|
-| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR/accepted seven-page packet, one audited full-book artifact, and local review/run-root browser mechanics verified; broader-book human quality and production gates remain open |
-| Deployment | Linux on x86_64 | Ryzen CPU and an AMD GPU expected to have 12+ GB VRAM | Exact CPU, GPU, distribution, driver, runtime, and every project workflow remain unverified on the target host |
+| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR, accepted seven-page packet, accepted 114-page sample, and local review/run-root browser workflow verified; broader books remain open |
+| Deployment | Fedora Linux on x86_64 | AM5 Ryzen CPU (exact model pending), AMD Radeon RX 9070 XT 16 GiB (RDNA 4 / `gfx1201`) | Host not yet probed; every project workflow remains unverified there, and AMD's current ROCm matrix does not list Fedora for this Radeon |
 
 The portable core is CPU-first. PDF inspection, page rendering, manifests, deterministic cleanup, vector typesetting, assembly, and audits must work without CUDA, Metal/MPS, ROCm, or an accelerator-specific Python wheel. CUDA is never a project requirement.
 
@@ -24,11 +24,18 @@ Optional OCR and inpainting integrations are adapters with lazy imports. Each ad
 
 An adapter must not infer compatibility from the operating system or GPU vendor alone. It must not silently install or select CUDA wheels, reuse an Apple-only path on Linux, or treat a failed ROCm/MPS probe as proof that an incompatible package will work on CPU.
 
-YomiToku lite is the provisional OCR default for the current sample on macOS CPU; PaddleOCR and LaMa/IOPaint remain benchmark candidates. Their compatibility with the eventual AMD GPU and ROCm stack is **unverified**. The project makes no claim that any of them supports that device until the exact hardware and package combination passes a representative-page smoke run. A deterministic fixture backend is for tests only and is not a production fallback.
+YomiToku lite is the provisional OCR default for the current sample on macOS CPU; PaddleOCR and LaMa/IOPaint remain benchmark candidates. Their compatibility with the RX 9070 XT and any ROCm stack on Fedora is **unverified**. The project makes no claim that any of them supports that device until the exact hardware and package combination passes a representative-page smoke run. A deterministic fixture backend is for tests only and is not a production fallback.
 
 YomiToku's official README documents Linux, macOS, and Windows; a CPU-oriented lite mode (including an ONNX detector option); and CUDA 11.8 or newer for its documented GPU path. It does not document MPS, ROCm, or AMD GPU support. This is evidence for evaluating a portable CPU candidate, not evidence that the project adapter or the target AMD host has passed verification.
 
 Both OCR candidates install as pinned optional extras (`uv sync --extra ocr-yomitoku`, `uv sync --extra ocr-paddle`). PyPI publishes `paddlepaddle==3.3.1` CPython 3.12 wheels for macOS arm64 and manylinux x86_64, and `paddleocr[doc-parser]==3.7.0` is pure Python. On the seven-page M5 Pro CPU packet, YomiToku lite completed OCR in 10.81 seconds and peaked at 3.19 GiB isolated RSS; PaddleOCR took 165.51 seconds and peaked at 42.36 GiB. This selects YomiToku only for the current Mac/sample gate. A resolvable Linux wheel does not prove practical memory use, OCR quality, or AMD/ROCm compatibility. Every real run records effective profile toggles, runtime package versions, and byte-computed checksums from a stable post-load model-cache snapshot. These are reproducibility records, not a pre-download authenticity guarantee.
+
+The lock now forks the YomiToku dependency graph by platform: Linux resolves
+`torch==2.9.1+cpu` and the matching CPU `torchvision` from PyTorch's explicit
+CPU index, while macOS retains its native wheel. The locked Linux graph contains
+no `nvidia-*` or CUDA runtime packages. This prevents a nominal CPU install from
+silently downloading PyPI's CUDA-enabled Linux torch stack; it is dependency
+evidence, not yet a Fedora execution result.
 
 The controlled `benchmark-vision-crops` path adds no local vision-model
 accelerator claim. On the M5 Pro, local CPU work generated bounded crop pairs,
@@ -155,21 +162,67 @@ portable Pillow/NumPy CPU optimization with differential pixel-equivalence
 tests, so it does not introduce Metal, MPS, ROCm, OpenCL, or Vulkan as a
 dependency. Linux CPU execution still requires its own on-device gate.
 
-### Linux x86_64: Ryzen CPU and AMD GPU with 12+ GB VRAM
+### Linux x86_64: Fedora, AM5 Ryzen, Radeon RX 9070 XT 16 GiB
 
-This is the deployment target and a later physical-hardware verification gate. The exact processor, GPU model, Linux distribution, kernel, AMD driver, ROCm version, and device support status are not yet known.
+The deployment target is now bounded to Fedora Linux, an AM5 Ryzen CPU, and an
+AMD Radeon RX 9070 XT with 16 GiB VRAM. The exact Fedora release, processor
+model, kernel, host memory, AMD driver, and installed runtime remain unknown
+until the physical host is probed.
+
+AMD's ROCm 7.14.0 system-requirements table lists the RX 9070 XT as supported
+RDNA 4 hardware with LLVM target `gfx1201`. For that Radeon group, however, AMD
+lists only Ubuntu 24.04.4, Ubuntu 22.04.5, RHEL 10.1, and RHEL 9.7. Fedora is
+absent. Hardware support therefore does not establish an officially supported
+RX 9070 XT/Fedora pairing. Fedora remains the deployment target, but the
+portable CPU path is the compatibility baseline and any ROCm work there is an
+unverified experiment until the exact host and adapter pass.
+
+The archive-root `install.sh` is the normal Fedora setup path. It installs only
+minimal Fedora libraries plus `uv`, creates the locked core first, writes
+`.origami-pdf/platform.cpu.json`, and only then installs the pinned YomiToku
+extra. Installation fails if the resulting Python environment contains an
+`nvidia-*` distribution or reports a CUDA-enabled PyTorch build. `launch.sh`
+then serves the browser workbench against the archive-local `runs/` directory.
+Neither script installs or probes ROCm.
+
+This exact archive install completed in a clean Fedora 44 x86_64 Docker
+container using Fedora `uv` 0.11.32 and managed CPython 3.12.13. The core,
+platform report, YomiToku 0.14.0, `torch==2.9.1+cpu`, and
+`torchvision==0.24.1+cpu` installed; imports and the CLI smoke passed with no
+CUDA/NVIDIA distributions. Container success verifies packaging and dependency
+resolution only. It does not pass the physical AM5/RX 9070 XT, model-weight,
+real-page OCR, desktop-browser, or output-equivalence gates.
+
+Run the observational probe before installing optional accelerator packages:
+
+```bash
+uv run origami-pdf probe-platform \
+  --backend cpu \
+  --uv-lock uv.lock \
+  --output runs/<document-id>/platform/linux-cpu.json
+```
+
+The strict report records the distribution, kernel, architecture, Python and
+`uv` versions, lock hash, CPU and memory, Linux DRM GPU identifiers, VRAM,
+driver, and the requested accelerator-probe outcome. It changes no package,
+driver, runtime, or model. A later `--backend rocm` report may run `rocminfo`,
+but success establishes only that the runtime sees an architecture; it does not
+establish Fedora support or adapter/model compatibility.
 
 - Verify the complete portable core on CPU with accelerator extras absent.
-- Establish the exact hardware and operating-system identifiers before selecting any ROCm packages.
-- Treat ROCm enablement as host provisioning outside the core Python environment. Use AMD's compatibility matrix for the identified distribution and GPU; the project does not prescribe an unverified driver/runtime or OCR-wheel installation command.
+- Use the report to establish the exact host identifiers before selecting any ROCm packages.
+- Treat ROCm enablement as host provisioning outside the core Python environment. Do not prescribe an unverified driver/runtime or OCR wheel for Fedora.
 - Enable an adapter's ROCm path only after its own dependency stack and model pass capability, memory, and representative-page checks on that host.
 - If no candidate supports the device, retain CPU execution or mark the optional adapter unavailable. Never substitute a CUDA build.
 
-The Linux profile is not considered verified merely because Linux unit tests pass in a generic CI runner. It requires the named CPU smoke path on the target architecture and, separately, an on-device probe for any claimed AMD acceleration.
+The Linux profile is not considered verified merely because Linux unit tests
+pass in a generic CI runner or because `rocminfo` reports `gfx1201`. It requires
+the named CPU smoke path on the target architecture and, separately, an
+on-device adapter probe for any claimed AMD acceleration.
 
 ## Model-memory boundaries
 
-“12+ GB VRAM” is a planning estimate, not proof that a model fits. Weights, precision, activations, temporary workspaces, image dimensions, batch size, and runtime reservations all contribute to peak memory. Unified memory on Apple Silicon and dedicated VRAM on an AMD GPU are not directly interchangeable.
+“16 GiB VRAM” is a hardware fact, not proof that a model fits or an adapter supports the target stack. Weights, precision, activations, temporary workspaces, image dimensions, batch size, and runtime reservations all contribute to peak memory. Unified memory on Apple Silicon and dedicated VRAM on an AMD GPU are not directly interchangeable.
 
 For every model-backed adapter:
 
@@ -210,19 +263,22 @@ The same core contract tests and smoke scenarios must cover both profiles:
    exact decision/queue refresh, and digest-pinned one-page reruns.
 
 Only the macOS M5 Pro profile can be executed in the current development
-environment. Its recorded evidence is limited to the cited OCR packet, the
-crop-benchmark control path, the seven-page cleanup/typesetting/assembly/audit
-packet, and the local editor foundation. No human review or accepted PDF is
-included in that editor evidence. Linux x86_64 CPU behavior, the editor on the
-deployment host, provider-backed model reruns there, and any AMD/ROCm
-acceleration remain acceptance gates to run on the eventual target hardware;
-none has been executed, and nothing in the macOS evidence bears on them. Until
-those runs are recorded, documentation and release notes must label
-Linux/ROCm/editor support as unverified rather than inferred.
+environment. Its recorded evidence includes the accepted seven-page packet,
+the accepted 114-page full-book PDF, and the local review/run-root browser
+workflow. Linux x86_64 CPU behavior, the editor on Fedora, provider-backed model
+reruns there, and any AMD/ROCm acceleration remain acceptance gates to run on
+the physical deployment host; none has been executed, and nothing in the macOS
+evidence bears on them. Until those runs are recorded, documentation and
+release notes must label Linux/Fedora/ROCm support as unverified rather than
+inferred.
 
 ## Evidence boundary
 
 - [YomiToku official README](https://github.com/kotaro-kinoshita/yomitoku) — documented operating systems, CUDA requirement for its GPU path, and CPU lite/ONNX options.
-- [AMD ROCm compatibility matrix](https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html) — device and operating-system compatibility must be checked for the exact deployment host.
+- [AMD ROCm 7.14.0 compatibility matrix](https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html) — identifies the RX 9070 XT as `gfx1201` hardware.
+- [AMD ROCm Linux system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html) — limits the RX 9070 XT Radeon group to named Ubuntu and RHEL releases; Fedora is not listed.
 
-No cited source establishes that YomiToku, PaddleOCR, LaMa/IOPaint, or this project currently accelerates on the unknown target AMD GPU. That remains a hardware-gated benchmark question.
+AMD's matrix establishes current GPU support, not support for the target Fedora
+pairing or for a project adapter. No cited source establishes that YomiToku,
+PaddleOCR, LaMa/IOPaint, or this project currently accelerates on the RX 9070
+XT under Fedora. That remains a hardware-gated benchmark question.

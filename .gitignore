@@ -17,6 +17,7 @@ dist/
 # Secrets and local configuration
 .env
 .env.*
+.origami-pdf/
 
 # Generated and private pipeline artifacts
 runs/

@@ -41,7 +41,7 @@ The runtime target is Python 3.12 managed with `uv`. CPU behavior is the compati
 The verification matrix has two physical profiles:
 
 1. **Current development profile:** macOS Apple Silicon, M5 Pro, 64 GB unified memory. Run core tests and representative-page smoke scenarios CPU-only first. Exercise MPS only for an adapter/package/model combination that documents and passes that path.
-2. **Deployment profile:** Linux x86_64, Ryzen CPU, AMD GPU expected to have 12+ GB VRAM. The exact distribution, kernel, CPU, GPU, driver, and ROCm support status remain unknown. Repeat the same CPU suite on that host, then evaluate ROCm separately only after the hardware appears in AMD's compatibility guidance and each adapter passes an on-device probe.
+2. **Deployment profile:** Fedora Linux on x86_64, AM5 Ryzen CPU (exact model pending), AMD Radeon RX 9070 XT 16 GiB (`gfx1201`). The exact Fedora release, kernel, CPU model, driver, and installed runtime remain unknown. Repeat the same CPU suite on that host. AMD's current ROCm 7.14.0 matrix lists the GPU but not Fedora for this Radeon group, so any ROCm path remains a separate, exact-stack experimental gate.
 
 Tests must be profile-neutral and cover optional dependencies being absent, explicit unavailable-backend errors, configured CPU fallback, immutable source bytes, persisted data contracts, cleanup/typesetting/audit behavior, and resume. Cross-platform acceptance requires equivalent contracts and audit outcomes, not assumed byte-identical OCR/model output.
 
@@ -746,17 +746,47 @@ secret back into browser state, persists it, or includes it in logs.
 
 ## Milestone 7 — Linux x86_64 hardware portability gate
 
-This milestone requires access to the actual deployment host. Until then, its hardware identity and all AMD acceleration results remain unverified.
+### Status — host identification started on 2026-08-17; on-device gate pending
+
+The target is Fedora Linux on x86_64 with an AM5 Ryzen CPU and an AMD Radeon
+RX 9070 XT 16 GiB. The exact Fedora release, CPU model, kernel, host memory,
+driver, and runtime still require the physical machine. AMD's current ROCm
+7.14.0 documentation identifies the GPU as RDNA 4 / `gfx1201`, but supports
+that Radeon group only on named Ubuntu and RHEL releases; Fedora is not listed.
+This does not block the required CPU path. It prevents an inferred ROCm support
+claim.
+
+`origami-pdf probe-platform` now produces a strict atomic host report. CPU mode
+records the distribution, kernel, Python/`uv` and lock state, CPU, memory, DRM
+GPU IDs, VRAM, and driver without executing or installing ROCm. Explicit ROCm
+mode may run `rocminfo`, but its success is only runtime visibility evidence.
+No SSH target is available from the development workstation, so the physical
+gate remains pending.
+
+The distributable Fedora workflow is now two archive-root scripts:
+`bash install.sh` installs minimal system packages, a managed Python 3.12
+environment, the locked core, the CPU host report, and YomiToku; `./launch.sh`
+opens the browser workspace against the archive-local run root. The Linux lock
+selects official `torch==2.9.1+cpu` and `torchvision==0.24.1+cpu` wheels and
+contains no CUDA/NVIDIA distributions.
+
+The complete installer passed in a clean Fedora 44 x86_64 Docker container:
+Fedora `uv` 0.11.32 installed managed CPython 3.12.13, the locked core, the
+strict CPU report, YomiToku 0.14.0, and CPU-only PyTorch/torchvision; package
+imports and the CLI smoke passed. Script behavior also has local regression
+coverage. This validates archive/package resolution, not the physical AM5/RX
+9070 XT host, model-weight loading, representative-page OCR, or browser
+interaction on Fedora.
 
 ### Work
 
-- Record the exact Linux distribution, kernel, Ryzen CPU, AMD GPU/device identifier, available host memory/VRAM, driver, and any ROCm runtime.
-- Recreate the Python 3.12 environment from the committed `uv` lock state without optional accelerator packages.
+- On the target, run the archive-root `bash install.sh`. It creates the locked core first and persists `.origami-pdf/platform.cpu.json` before installing the OCR extra.
+- Inspect the report and installer CPU-only checks; retain the exact Fedora, CPU, memory, GPU, driver, Python, `uv`, and lock evidence.
 - Run the same core contract tests used on the M5 Pro.
 - Smoke inspect/render and the representative-page cleanup, vector-typesetting, assembly, audit, and resume paths on Linux CPU.
 - Run representative-page OCR only through a backend whose CPU dependency set is verified on that host; record unavailable candidates rather than substituting a fixture or incompatible wheel.
-- Consult AMD's compatibility matrix for the exact GPU and distribution before any ROCm setup. Host driver/runtime provisioning remains outside the portable core environment.
-- If ROCm is supported, probe candidate adapters individually and measure representative-page runtime, OCR/cleanup quality, peak host memory, and peak device memory. Do not prescribe a package combination before this evidence exists.
+- Retain AMD's compatibility evidence: RX 9070 XT is listed as `gfx1201`, while Fedora is absent from the supported OS list for that Radeon group. Host driver/runtime provisioning remains outside the portable core environment.
+- If ROCm is intentionally provisioned on Fedora, treat it as an exact-stack experiment. Probe candidate adapters individually and measure representative-page runtime, OCR/cleanup quality, peak host memory, and peak device memory before making any project support claim.
 - Repeat the relevant M5 Pro CPU smoke with the same locked revision and compare persisted contracts and audit outcomes.
 
 ### Acceptance
@@ -798,14 +828,15 @@ This milestone requires access to the actual deployment host. Until then, its ha
 | OCR dependency license blocks future use | Rework/compliance risk | adapter boundary, PaddleOCR fallback, record code/weight licenses |
 | Whole-book cost or failure is large | Wasted spend and time | representative packet, text batch path, content-hash cache, recorded per-page cost, resume |
 | Apple-only behavior reaches the core | Linux deployment fails | CPU-first contracts, lazy optional adapters, profile-neutral tests, Linux hardware gate |
-| Unknown AMD device or 12+ GB estimate is treated as compatible | Unsupported ROCm packages or out-of-memory failures | record exact hardware, consult the current compatibility matrix, probe each adapter/model, measure peak memory |
+| RX 9070 XT support or 16 GiB VRAM is treated as Fedora/adapter compatibility | Unsupported ROCm packages or out-of-memory failures | retain the exact OS/driver/runtime boundary, probe each adapter/model, and measure memory on-device |
 | Optional backend silently selects a CUDA wheel | Broken or irreproducible environment | explicit backend states, no CUDA requirement, locked core environment, actionable unavailable errors |
 
 ## Immediate next action
 
 Preserve the accepted M5 Pro artifact and its complete run evidence without
-replaying billable work. Milestone 7 starts only on the actual Linux x86_64
-target: record the exact Ryzen/AMD hardware and software stack, run the
-CPU-only representative-page and contract gates first, then probe ROCm as an
-optional accelerator. Do not infer Linux, AMD, or ROCm support from the accepted
-macOS result.
+replaying billable work. On the physical Fedora host, first persist the CPU
+`probe-platform` report and record the exact AM5 CPU, release, kernel, memory,
+driver, and lock state. Then run the CPU-only representative-page and contract
+gates. Treat RX 9070 XT / `gfx1201` ROCm work as a separate exact-stack
+experiment because AMD's current supported Radeon OS list omits Fedora; do not
+infer adapter support from the GPU listing or a successful `rocminfo` call.

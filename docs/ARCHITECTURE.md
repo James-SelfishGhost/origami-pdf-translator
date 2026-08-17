@@ -66,11 +66,11 @@ flowchart TD
 
 ### 5.1 Runtime portability is a core contract
 
-The runtime is Python 3.12 managed with `uv`. The development profile is macOS Apple Silicon on an M5 Pro with 64 GB unified memory. The deployment profile is Linux x86_64 on a Ryzen CPU with an AMD GPU expected to have 12+ GB VRAM; its exact distribution, CPU, GPU, driver, and ROCm compatibility remain unverified.
+The runtime is Python 3.12 managed with `uv`. The development profile is macOS Apple Silicon on an M5 Pro with 64 GB unified memory. The deployment profile is Fedora Linux on x86_64 with an AM5 Ryzen CPU and an AMD Radeon RX 9070 XT 16 GiB (`gfx1201`); the exact Fedora release, processor model, kernel, driver, and installed runtime remain unverified.
 
 Every required stage has a CPU path. CUDA is never required. Metal/MPS and ROCm are optional accelerators selected only after a capability probe verifies the adapter, package build, model, runtime, and device together. Failure to verify acceleration must resolve to a documented, configured CPU path or an explicit unavailable-adapter result, never a silently selected wheel.
 
-Environment detection records OS/kernel/architecture, Python and `uv`/lock state, CPU/GPU identity, available memory, requested and selected backend, probe outcome, runtime/package versions, and model-weight identity/checksum. Detection observes the host; it does not install drivers, runtimes, optional frameworks, or weights.
+Environment detection records OS/kernel/architecture, Python and `uv`/lock state, CPU/GPU identity, available memory, requested and selected backend, probe outcome, runtime/package versions, and model-weight identity/checksum. `probe-platform` persists the host-level subset as a strict atomic report and runs `rocminfo` only when ROCm is explicitly requested. Detection observes the host; it does not install drivers, runtimes, optional frameworks, or weights, and a successful runtime probe does not establish adapter support.
 
 See `docs/PORTABILITY.md` for the support matrix and evidence boundaries.
 
@@ -914,7 +914,7 @@ OpenRouter calls should:
 
 The same core contract tests and representative-page smoke scenarios cover both target profiles. CPU-only runs execute with accelerator extras absent and verify source immutability, stable manifests, explicit unavailable/fallback behavior, page geometry, searchable text, audit results, and resume behavior. Optional MPS and ROCm runs are separate performance/capability checks; they do not replace the CPU gate.
 
-Only the macOS M5 Pro/64 GB profile is executable in the current development environment. Linux x86_64 on the exact Ryzen/AMD host is a later hardware acceptance gate. Before any ROCm claim, record the distribution, kernel, CPU, GPU, driver/runtime, package build, weights, precision, and measured host/device memory, then run the same representative-page path on-device. Nominal 12+ GB VRAM does not prove a model fits or that an adapter supports the GPU.
+Only the macOS M5 Pro/64 GB profile is executable in the current development environment. Linux x86_64 on the Fedora/AM5/RX 9070 XT host is a later hardware acceptance gate. AMD's ROCm 7.14.0 matrix identifies the GPU as `gfx1201`, but its supported OS list for that Radeon group omits Fedora. Before any ROCm claim, record the Fedora release, kernel, exact CPU, GPU, driver/runtime, package build, weights, precision, and measured host/device memory, then run the same representative-page path on-device. Nominal 16 GiB VRAM and a successful `rocminfo` call do not prove that an adapter supports the GPU.
 
 Cross-platform acceptance requires equivalent persisted contracts and audit outcomes, not assumed byte-identical model output. Meaningful OCR, cleanup, or layout differences remain inspectable benchmark evidence.
 
