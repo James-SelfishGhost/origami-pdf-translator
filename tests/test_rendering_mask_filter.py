@@ -68,7 +68,9 @@ def test_roi_max_filter_matches_deterministic_random_masks() -> None:
                     _assert_matches_full_frame(mask, size)
 
 
-def test_roi_max_filter_preserves_halo_at_edges_corners_and_between_components() -> None:
+def test_roi_max_filter_preserves_halo_at_edges_corners_and_between_components() -> (
+    None
+):
     _assert_matches_full_frame(Image.new("L", (31, 23), 0), 25)
 
     mask = Image.new("L", (31, 23), 0)
@@ -112,9 +114,7 @@ def test_roi_max_filter_matches_production_polygons_exclusions_and_reincludes() 
             NormalizedBox(left=0.31, top=0.0, right=0.36, bottom=1.0),
             NormalizedBox(left=0.67, top=0.42, right=0.78, bottom=0.61),
         ),
-        reinclude_boxes=(
-            NormalizedBox(left=0.32, top=0.47, right=0.35, bottom=0.53),
-        ),
+        reinclude_boxes=(NormalizedBox(left=0.32, top=0.47, right=0.35, bottom=0.53),),
     )
     cleanup_mask = _cleanup_mask((180, 120), cleanup_region)
 

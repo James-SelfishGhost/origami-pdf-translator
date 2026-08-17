@@ -117,7 +117,7 @@ The seven-page packet completed with pinned package/model provenance, strict nor
   no cleanup mask, and receives no English.
 - The controlled `benchmark-vision-crops` workflow uploaded only nine named,
   rights-cleared crop pairs. All calls explicitly used `--no-zdr`, strict
-  schemas, pinned route/pricing provenance, request/run budgets, and
+  schemas, pinned route/pricing provenance, recorded cost estimates, and
   content-hash caching. Gemini 3.7 Flash confirmed 9/9 decisions with strict
   results; Gemini 3.1 Flash Lite and Gemini 2.5 Flash supplied usable
   corroboration. Qwen3-VL and GPT-5.6 Luna routes returned HTTP 404, which is
@@ -172,7 +172,7 @@ Any error in fold direction, count, measurement, or reference point is critical 
 - Critical semantic errors are zero in the accepted representative packet.
 - All unresolved ambiguities are blocked as `needs_review`.
 - Re-running with unchanged inputs makes no new billable request.
-- Enforce a configured per-request and per-run cost ceiling before scaling beyond the representative packet.
+- Record the conservative per-request estimate and the measured per-page and per-packet cost; costs are reported, never capped.
 - No vision route becomes the default without a dated benchmark report containing exact model/provider slugs, output quality, latency, and actual OpenRouter cost.
 
 ## Milestone 3 — One-page cleanup and typesetting proof
@@ -301,44 +301,119 @@ the Milestone 5, 7, and 8 gates.
 
 ## Milestone 5 — Full-book run
 
+**Status (2026-08-16): engineering-complete; quality acceptance moved to
+Milestone 6.** The production orchestration path completed the 114-page M5 Pro
+run through render, OCR, translation, semantic review, corrective crop vision,
+revision, and proof attempts. Translation and semantic review cover all 114
+pages with resumable model/provider/token/cost evidence. Thirteen bounded
+non-ZDR crop pairs were explicitly authorized for diagram ambiguity; no full
+page or PDF was uploaded.
+
+The run retains 46 unresolved translation regions across 33 pages. Proof audit
+passes on 15 pages, blocks 66, and leaves 33 translation-blocked pages pending.
+The deterministic review queue contains 472 findings for Milestone 6. A
+114-page `REVIEW DRAFT / NOT ACCEPTED` PDF was assembled with 12 translated
+proof pages and 102 immutable source-render fallbacks; its manifest enumerates
+every substitution and preserves the production finalizer's refusal to emit an
+accepted PDF. Review-draft SHA-256:
+`d19381045b3c1bec44f7251fbb012a27f0dd42270e54080d8fccba82c06d74a1`.
+
+Malformed or length-limited primary translation chunks have a
+provenance-preserving GPT-5.6 Terra fallback. Optional `vision_correct` submits
+only bounded crops for eligible ambiguity and feeds evidence through the normal
+semantic scorecard. Milestone 6 now owns human adjudication, layout tuning,
+per-page re-render, and final quality acceptance.
+
 ### Work
 
 - Add bounded page/API concurrency and robust resume.
-- Add progress, cost ceiling, failure summary, and independent page retry.
+- Add progress, cost reporting, failure summary, and independent page retry.
 - Process terminology/reference pages first, then the full book.
 - Review only after automated gates have produced a prioritized queue.
 - Assemble the complete PDF and final audit package.
 
 ### Acceptance
 
-- All 114 sample pages complete or are explicitly review-blocked; no silent skips.
-- A stopped run resumes without repeating accepted OCR/translation/API work.
-- Page count, order, and dimensions match the source.
-- No unwaived Japanese remains.
-- All audit failures are resolved or documented in a signed-off waiver file.
-- The final PDF opens in at least two independent viewers and its English text can be copied.
+- All 114 pages reached an explicit stage disposition; none was silently
+  skipped.
+- Interrupted translation/review resumed without repeating accepted API work.
+- The non-accepted review draft preserves source page count, order, dimensions,
+  orientation, and per-page source/proof provenance.
+- Every unresolved semantic, OCR, residue, layout, and missing-artifact finding
+  remains in the deterministic Milestone 6 queue.
+- Production finalization still rejects unresolved P0/P1 findings; the review
+  draft is not an accepted translated deliverable.
 
 ## Milestone 6 — Local review UI
 
-Build only after the JSON/revision contracts survive the representative packet and full-book run.
+Build from the persisted full-book review draft and queue. This milestone owns
+human quality acceptance; it must not hide or auto-waive Milestone 5 blockers.
+
+### Status — editor foundation implemented; user-led inspection active
+
+- [x] `serve-run` now provides the fixed-loopback review editor and live,
+  no-store projections for the persisted queue, source fallback, regions,
+  evidence, editable decision sheets, and queue refresh.
+- [x] Complete strict revision, book-decision, glossary, and exact
+  finding-decision artifacts write to their canonical run paths. Saves are
+  atomic and compare the displayed destination digest, so stale browser views
+  conflict rather than overwrite.
+- [x] Exact decisions are identity- and evidence-digest-bound. Confirmed,
+  unresolved, stale, P0, and unhashed-evidence findings remain open under the
+  strict queue/finalizer rules.
+- [x] One-page rerun planning/core supports saved-revision, semantic-review,
+  and proof actions in the five valid combinations, pins queue/ledger/input
+  digests, persists per-action records, rebuilds the queue, and never finalizes
+  the book. Network review is explicitly unavailable without the strict
+  persisted text-review configuration.
+
+This is mechanism completion plus a representative cross-section, not book
+acceptance. The current live queue reports 43 unresolved translation regions,
+down from 46 at the Milestone 5 handoff. No exact finding-decision file or
+accepted final PDF exists, and no human acceptance is claimed.
+
+The next step is deliberately exploratory. The user will inspect pages in the
+localhost editor and identify recurring failures that belong in OCR,
+translation, vision, or layout before the project spends time adjudicating
+individual findings. This changes review order, not the queue or finalizer
+rules.
+
+For this sample, the user states that the material is not private and
+authorizes relevant image evidence on recorded vision routes, including
+non-ZDR routes. The implemented adapters remain crop-bounded; use the smallest
+image that supplies the missing context and preserve route, privacy, and input
+provenance.
 
 ### Minimum UI
 
-- page list sorted by severity;
-- source and output page panes with synchronized zoom;
+- page list sorted by severity, category, and pipeline stage;
+- source, review-draft, and translated-proof panes with synchronized zoom;
+- explicit indication when the review draft is showing a source fallback;
 - region boxes and crop comparison;
-- OCR alternatives and confidence;
+- OCR alternatives, backend disagreement, and confidence;
+- source/neighbor text plus bounded vision evidence where present;
 - draft/reviewed English editor;
-- glossary lookup and proposed term change;
-- source-mask editor;
-- accept/reject/waive actions with reasons; and
-- re-run cleanup/typesetting/audit for one page.
+- glossary lookup, proposed term change, and applicability override;
+- source-mask, cleanup-exclusion, and replacement-box editor;
+- accept/reject/waive actions with typed reasons and reviewer identity;
+- one-click re-run of semantic scorecard, cleanup, typesetting, and audit for
+  one page; and
+- live queue count updates without state existing only in the browser.
 
-### Acceptance
+### Acceptance — open
 
-- UI decisions write the same revision files the CLI consumes.
-- No state exists only in a browser database.
-- The UI binds to localhost by default and does not expose scans externally.
+The foundation above does not satisfy these human/output gates:
+
+- [ ] Resolve, correct, or explicitly waive with exact evidence the 43 current
+  translation blockers and 66 proof blockers.
+- [ ] Rebuild the live queue with zero unresolved P0/P1 items and pass every
+  document audit; confirmed or stale decisions do not count as resolution.
+- [ ] Run the strict production finalizer for all 114 source pages and complete
+  PDF QA for source geometry, page order, selectable English, and unwaived
+  Japanese residue.
+- [ ] Open the resulting candidate in two independent PDF viewers and record
+  explicit human acceptance. Until then, the review draft and any candidate PDF
+  are not accepted deliverables.
 
 ## Milestone 7 — Linux x86_64 hardware portability gate
 
@@ -390,19 +465,18 @@ This milestone requires access to the actual deployment host. Until then, its ha
 | Model choice changes over time | Non-reproducible quality | explicit slugs/providers, model discovery only for benchmark, record resolved endpoint |
 | API sends private/copyrighted scans | Privacy/rights exposure | local OCR, named crop pairs only, ZDR by default, explicit non-ZDR benchmark acknowledgement, no plugins/logged payloads |
 | OCR dependency license blocks future use | Rework/compliance risk | adapter boundary, PaddleOCR fallback, record code/weight licenses |
-| Whole-book cost or failure is large | Wasted spend and time | representative packet, text batch path, content-hash cache, budget ceiling, resume |
+| Whole-book cost or failure is large | Wasted spend and time | representative packet, text batch path, content-hash cache, recorded per-page cost, resume |
 | Apple-only behavior reaches the core | Linux deployment fails | CPU-first contracts, lazy optional adapters, profile-neutral tests, Linux hardware gate |
 | Unknown AMD device or 12+ GB estimate is treated as compatible | Unsupported ROCm packages or out-of-memory failures | record exact hardware, consult the current compatibility matrix, probe each adapter/model, measure peak memory |
 | Optional backend silently selects a CUDA wheel | Broken or irreproducible environment | explicit backend states, no CUDA requirement, locked core environment, actionable unavailable errors |
 
 ## Immediate next action
 
-The seven-page representative packet is accepted; do not reopen it by weakening
-the thresholds that produced it. Take Milestone 5 next: bounded page/API
-concurrency, resume, cost ceilings, failure summary, and a prioritized review
-queue over the full 114-page book, reusing the accepted packet contracts
-unchanged. Carry the three nonblocking packet review findings — the page-74
-label association, the page-81 flat cleanup strip, and the five page-10
-marker-padding pixels — into that run as open inputs rather than closed items.
-Keep the web UI, production claims, broader books, and Linux/AMD support blocked
-until their separate quality, privacy, scale, and hardware gates pass.
+Treat the seven-page packet as accepted baseline evidence and the Milestone 5
+review draft as non-accepted full-book evidence. Build the Milestone 6 local
+review editor directly on `full-book/review-queue.json`, the per-page source,
+translation, scorecard, crop-vision, proof, and audit artifacts, and the strict
+revision/layout/waiver schemas already consumed by the CLI. Start with the 46
+translation blockers and 66 proof blockers; rerun only the affected page after
+each decision. Do not weaken the production finalizer, residue audit, protected
+geometry checks, or 6 pt floor to make the queue clear.

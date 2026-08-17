@@ -15,13 +15,16 @@ from typer.testing import CliRunner
 from origami_pdf import cli
 from origami_pdf.ocr import BackendMetadata, OCRPage, OCRRegion, write_ocr_page
 from origami_pdf.translation import (
+    VISION_BENCHMARK_REPORT_NAME,
     VISION_PROMPT_VERSION,
     OpenRouterVisionReviewer,
+    TranslationConfigurationError,
     VisionCandidate,
     VisionFinding,
     VisionReviewError,
     benchmark_vision_crops,
     create_vision_crop_manifest,
+    read_vision_benchmark_report,
     vision_request_sha256,
 )
 
@@ -49,7 +52,9 @@ def candidate(
     )
 
 
-def fixture_page(tmp_path: Path, *, polygon: tuple[tuple[float, float], ...] | None = None) -> tuple[Path, Path]:
+def fixture_page(
+    tmp_path: Path, *, polygon: tuple[tuple[float, float], ...] | None = None
+) -> tuple[Path, Path]:
     image_path = tmp_path / "p0001.png"
     image = Image.new("RGB", (400, 400), "white")
     for x in range(160, 201):
@@ -60,8 +65,7 @@ def fixture_page(tmp_path: Path, *, polygon: tuple[tuple[float, float], ...] | N
     region = OCRRegion(
         region_id="p001-r0001",
         page_index=0,
-        polygon=polygon
-        or ((0.4, 0.5), (0.5, 0.5), (0.5, 0.55), (0.4, 0.55)),
+        polygon=polygon or ((0.4, 0.5), (0.5, 0.5), (0.5, 0.55), (0.4, 0.55)),
         text="点線で谷折り",
         confidence=0.4,
         orientation="horizontal",
@@ -95,7 +99,9 @@ def finding(*, region_id: str = "p001-r0001") -> dict[str, object]:
     }
 
 
-def response(*, model: str, provider: str, content: object | None = None) -> dict[str, Any]:
+def response(
+    *, model: str, provider: str, content: object | None = None
+) -> dict[str, Any]:
     return {
         "id": "gen-vision-1",
         "model": model,
@@ -177,9 +183,10 @@ def test_output_token_parameter_changes_payload_and_cache_identity(
         candidate=route,
         zdr=False,
         max_tokens=321,
-        max_estimated_request_dollars=1,
         timeout=5,
-        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(500))),
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(500))
+        ),
     )
     region = manifest.regions[0]
     completion_key, payload, _, _, _ = reviewer.prepare(manifest, region, output)
@@ -217,11 +224,15 @@ def test_crop_geometry_hashes_and_source_identity_are_exact(tmp_path: Path) -> N
         assert crop.area_ratio < 0.70
         with Image.open(output / crop.relative_path) as opened:
             assert opened.size == (crop.output_width_px, crop.output_height_px)
-    assert manifest.source_image_sha256 == hashlib.sha256(image.read_bytes()).hexdigest()
+    assert (
+        manifest.source_image_sha256 == hashlib.sha256(image.read_bytes()).hexdigest()
+    )
     assert manifest.source_ocr_sha256 == hashlib.sha256(ocr.read_bytes()).hexdigest()
 
 
-def test_crop_generation_rejects_whole_page_or_oversized_regions(tmp_path: Path) -> None:
+def test_crop_generation_rejects_whole_page_or_oversized_regions(
+    tmp_path: Path,
+) -> None:
     polygon = ((0.05, 0.05), (0.95, 0.05), (0.95, 0.95), (0.05, 0.95))
     ocr, image = fixture_page(tmp_path, polygon=polygon)
     with pytest.raises(ValueError, match="privacy size guard|whole-page"):
@@ -233,7 +244,11 @@ def test_crop_generation_rejects_whole_page_or_oversized_regions(tmp_path: Path)
 def test_finding_schema_enforces_text_translation_contract() -> None:
     with pytest.raises(ValidationError, match="English is required"):
         VisionFinding(
-            **{**finding(), "english_instruction": None, "candidate_interpretations": None}
+            **{
+                **finding(),
+                "english_instruction": None,
+                "candidate_interpretations": None,
+            }
         )
     with pytest.raises(ValidationError, match="English is required"):
         VisionFinding(
@@ -245,7 +260,13 @@ def test_finding_schema_enforces_text_translation_contract() -> None:
             }
         )
     with pytest.raises(ValidationError, match="candidate_interpretations"):
-        VisionFinding.model_validate({key: value for key, value in finding().items() if key != "candidate_interpretations"})
+        VisionFinding.model_validate(
+            {
+                key: value
+                for key, value in finding().items()
+                if key != "candidate_interpretations"
+            }
+        )
 
 
 def test_transport_sends_only_two_crops_and_records_full_provenance(
@@ -254,7 +275,9 @@ def test_transport_sends_only_two_crops_and_records_full_provenance(
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
     ocr, image = fixture_page(tmp_path)
     output = tmp_path / "vision"
-    manifest = create_vision_crop_manifest(ocr, image, ["p001-r0001"], output, page_index=0)
+    manifest = create_vision_crop_manifest(
+        ocr, image, ["p001-r0001"], output, page_index=0
+    )
     captured: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -273,13 +296,14 @@ def test_transport_sends_only_two_crops_and_records_full_provenance(
         candidate=candidate(),
         zdr=True,
         max_tokens=512,
-        max_estimated_request_dollars=0.1,
         timeout=5,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
         monotonic=lambda: next(clock),
     )
     region = manifest.regions[0]
-    key, payload, estimate, text_tokens, image_tokens = reviewer.prepare(manifest, region, output)
+    key, payload, estimate, text_tokens, image_tokens = reviewer.prepare(
+        manifest, region, output
+    )
     success = reviewer.review_prepared(
         manifest=manifest,
         region=region,
@@ -293,7 +317,10 @@ def test_transport_sends_only_two_crops_and_records_full_provenance(
     assert isinstance(request_payload, dict)
     parts = request_payload["messages"][1]["content"]
     assert [part["type"] for part in parts] == ["text", "image_url", "image_url"]
-    assert all(part["image_url"]["url"].startswith("data:image/png;base64,") for part in parts[1:])
+    assert all(
+        part["image_url"]["url"].startswith("data:image/png;base64,")
+        for part in parts[1:]
+    )
     assert request_payload["provider"] == {
         "only": ["google-vertex"],
         "allow_fallbacks": False,
@@ -324,9 +351,10 @@ def test_transport_sends_only_two_crops_and_records_full_provenance(
     assert success.provenance.prompt_version == VISION_PROMPT_VERSION
     assert success.provenance.source_ocr_sha256 == manifest.source_ocr_sha256
     assert success.provenance.source_image_sha256 == manifest.source_image_sha256
-    assert success.provenance.source_text_sha256 == hashlib.sha256(
-        region.source_text.encode()
-    ).hexdigest()
+    assert (
+        success.provenance.source_text_sha256
+        == hashlib.sha256(region.source_text.encode()).hexdigest()
+    )
     assert success.provenance.tight_crop_sha256 == region.tight.png_sha256
     assert success.provenance.context_crop_sha256 == region.context.png_sha256
     assert success.provenance.validation_outcome == "strict-schema-valid"
@@ -360,7 +388,6 @@ def test_transport_rejects_genuinely_different_provider(
         candidate=candidate(),
         zdr=True,
         max_tokens=256,
-        max_estimated_request_dollars=1,
         timeout=5,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
@@ -412,12 +439,8 @@ def test_endpoint_tag_suffix_matches_returned_provider_display(
         page_index=0,
         zdr=False,
         max_output_tokens=256,
-        max_estimated_request_dollars=1,
-        max_estimated_run_dollars=1,
         timeout=5,
-        client_factory=lambda _: httpx.Client(
-            transport=httpx.MockTransport(handler)
-        ),
+        client_factory=lambda _: httpx.Client(transport=httpx.MockTransport(handler)),
     )
     success = report.attempts[0].success
     assert success is not None
@@ -455,23 +478,23 @@ def test_gemini_25_report_labels_conservative_image_token_assumption(
         page_index=0,
         zdr=False,
         max_output_tokens=256,
-        max_estimated_request_dollars=1,
-        max_estimated_run_dollars=1,
         timeout=5,
-        client_factory=lambda _: httpx.Client(
-            transport=httpx.MockTransport(handler)
-        ),
+        client_factory=lambda _: httpx.Client(transport=httpx.MockTransport(handler)),
     )
     note = report.image_token_accounting_notes[route.model]
     assert "Conservative 1120" in note
     assert "unverified upper bound" in note
 
 
-def test_malformed_structured_output_has_no_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_malformed_structured_output_has_no_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
     ocr, image = fixture_page(tmp_path)
     output = tmp_path / "vision"
-    manifest = create_vision_crop_manifest(ocr, image, ["p001-r0001"], output, page_index=0)
+    manifest = create_vision_crop_manifest(
+        ocr, image, ["p001-r0001"], output, page_index=0
+    )
 
     def handler(_: httpx.Request) -> httpx.Response:
         body = response(model=candidate().model, provider=candidate().provider)
@@ -482,12 +505,13 @@ def test_malformed_structured_output_has_no_recovery(tmp_path: Path, monkeypatch
         candidate=candidate(),
         zdr=True,
         max_tokens=256,
-        max_estimated_request_dollars=0.1,
         timeout=5,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     region = manifest.regions[0]
-    _, payload, estimate, text_tokens, image_tokens = reviewer.prepare(manifest, region, output)
+    _, payload, estimate, text_tokens, image_tokens = reviewer.prepare(
+        manifest, region, output
+    )
     with pytest.raises(VisionReviewError, match="malformed"):
         reviewer.review_prepared(
             manifest=manifest,
@@ -521,17 +545,20 @@ def test_billed_schema_invalid_response_preserves_safe_evidence_and_cost(
         image_token_model="qwen_32px_grid",
     )
 
-    def handler(_: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_model = json.loads(request.content)["model"]
         body = response(
-            model=candidate().model,
-            provider="Google Vertex",
+            model=requested_model,
+            provider=(
+                "Google Vertex" if requested_model == candidate().model else "Novita"
+            ),
             content=invalid_finding,
         )
         body["cost"] = 0.02
         body["usage"]["cost"] = 0.02
         return httpx.Response(200, json=body)
 
-    clock = iter((20.0, 20.4))
+    clock = iter((20.0, 20.4, 21.0, 21.4))
     report = benchmark_vision_crops(
         ocr,
         image,
@@ -541,17 +568,14 @@ def test_billed_schema_invalid_response_preserves_safe_evidence_and_cost(
         page_index=0,
         zdr=True,
         max_output_tokens=512,
-        max_estimated_request_dollars=1,
-        max_estimated_run_dollars=0.01,
         timeout=5,
-        client_factory=lambda _: httpx.Client(
-            transport=httpx.MockTransport(handler)
-        ),
+        client_factory=lambda _: httpx.Client(transport=httpx.MockTransport(handler)),
         monotonic=lambda: next(clock),
     )
 
-    assert report.actual_network_cost == 0.02
-    assert report.network_requests == 1
+    assert report.actual_network_cost == pytest.approx(0.04)
+    assert report.network_requests == 2
+    assert report.estimated_network_cost > 0.0
     attempt = report.attempts[0]
     assert attempt.status == "failure"
     failure_record = attempt.failure
@@ -570,16 +594,21 @@ def test_billed_schema_invalid_response_preserves_safe_evidence_and_cost(
     assert failure_record.structured_output_text is not None
     assert json.loads(failure_record.structured_output_text) == invalid_finding
     assert failure_record.parsed_candidate_fields == invalid_finding
-    blocked_failure = report.attempts[1].failure
+    billed_second = report.attempts[1].failure
     assert report.attempts[1].status == "failure"
-    assert blocked_failure is not None
-    assert blocked_failure.error_type == "budget"
+    assert billed_second is not None
+    assert billed_second.error_type == "schema"
+    assert billed_second.observed_actual_cost == 0.02
 
 
-def test_cache_identity_covers_route_prices_privacy_prompt_text_and_crops(tmp_path: Path) -> None:
+def test_cache_identity_covers_route_prices_privacy_prompt_text_and_crops(
+    tmp_path: Path,
+) -> None:
     ocr, image = fixture_page(tmp_path)
     output = tmp_path / "vision"
-    manifest = create_vision_crop_manifest(ocr, image, ["p001-r0001"], output, page_index=0)
+    manifest = create_vision_crop_manifest(
+        ocr, image, ["p001-r0001"], output, page_index=0
+    )
     region = manifest.regions[0]
     default_route = candidate()
 
@@ -610,46 +639,64 @@ def test_cache_identity_covers_route_prices_privacy_prompt_text_and_crops(tmp_pa
     assert key(item=region.model_copy(update={"tight": changed_tight})) != baseline
 
 
-def test_budget_preflight_blocks_network_and_partial_failures_are_retained(
+def test_expensive_route_still_dispatches_and_partial_failures_are_retained(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
     ocr, image = fixture_page(tmp_path)
-    calls = 0
+    expensive = candidate(input_price=1_000_000.0)
 
-    def forbidden(_: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        raise AssertionError("network must not be reached")
+    def priced(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=response(model=expensive.model, provider=expensive.provider)
+        )
 
-    blocked = benchmark_vision_crops(
+    destination = tmp_path / "expensive"
+    dispatched = benchmark_vision_crops(
         ocr,
         image,
         ["p001-r0001"],
-        [candidate()],
-        tmp_path / "blocked",
+        [expensive],
+        destination,
         page_index=0,
         zdr=False,
         max_output_tokens=512,
-        max_estimated_request_dollars=1,
-        max_estimated_run_dollars=0.000001,
         timeout=5,
-        client_factory=lambda _: httpx.Client(transport=httpx.MockTransport(forbidden)),
+        client_factory=lambda _: httpx.Client(transport=httpx.MockTransport(priced)),
     )
-    assert calls == 0
-    assert blocked.attempts[0].status == "failure"
-    blocked_record = blocked.attempts[0].failure
-    assert blocked_record is not None
-    assert blocked_record.error_type == "budget"
-    assert blocked.zdr is False
+    attempt = dispatched.attempts[0]
+    assert dispatched.network_requests == 1
+    assert attempt.status == "success"
+    assert attempt.estimated_cost > 1_000.0
+    assert dispatched.estimated_network_cost == pytest.approx(attempt.estimated_cost)
+    assert dispatched.actual_network_cost == pytest.approx(0.0011)
+    dispatched_success = attempt.success
+    assert dispatched_success is not None
+    assert dispatched_success.provenance.predicted_cost == pytest.approx(
+        attempt.estimated_cost
+    )
+    assert dispatched_success.provenance.actual_cost == pytest.approx(0.0011)
+    assert dispatched.zdr is False
+    persisted = read_vision_benchmark_report(destination / VISION_BENCHMARK_REPORT_NAME)
+    assert persisted.estimated_network_cost == pytest.approx(attempt.estimated_cost)
+    assert persisted.actual_network_cost == pytest.approx(0.0011)
+    recorded = json.loads((destination / VISION_BENCHMARK_REPORT_NAME).read_text())
+    assert "max_estimated_request_dollars" not in recorded
+    assert "max_estimated_run_dollars" not in recorded
 
-    models = [candidate(), candidate(model="qwen/qwen3-vl-30b-a3b-instruct", provider="novita")]
+    models = [
+        candidate(),
+        candidate(model="qwen/qwen3-vl-30b-a3b-instruct", provider="novita"),
+    ]
 
     def factory(route: VisionCandidate) -> httpx.Client:
         def handler(_: httpx.Request) -> httpx.Response:
             if route.model.startswith("qwen"):
                 return httpx.Response(503, json={"error": {"message": "unavailable"}})
-            return httpx.Response(200, json=response(model=route.model, provider=route.provider))
+            return httpx.Response(
+                200, json=response(model=route.model, provider=route.provider)
+            )
+
         return httpx.Client(transport=httpx.MockTransport(handler))
 
     partial = benchmark_vision_crops(
@@ -661,8 +708,6 @@ def test_budget_preflight_blocks_network_and_partial_failures_are_retained(
         page_index=0,
         zdr=True,
         max_output_tokens=512,
-        max_estimated_request_dollars=1,
-        max_estimated_run_dollars=1,
         timeout=5,
         client_factory=factory,
     )
@@ -680,7 +725,77 @@ def test_budget_preflight_blocks_network_and_partial_failures_are_retained(
     assert not hasattr(partial, "winner")
 
 
-def test_success_cache_reuses_response_without_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_structural_crop_and_configuration_failures_never_reach_the_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def forbidden(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("network must not be reached")
+
+    forbidding_factory = lambda _: httpx.Client(
+        transport=httpx.MockTransport(forbidden)
+    )
+    whole_page = tmp_path / "whole-page"
+    whole_page.mkdir()
+    oversized_ocr, oversized_image = fixture_page(
+        whole_page, polygon=((0.05, 0.05), (0.95, 0.05), (0.95, 0.95), (0.05, 0.95))
+    )
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    with pytest.raises(ValueError, match="privacy size guard|whole-page"):
+        benchmark_vision_crops(
+            oversized_ocr,
+            oversized_image,
+            ["p001-r0001"],
+            [candidate()],
+            tmp_path / "oversized-out",
+            page_index=0,
+            zdr=False,
+            max_output_tokens=512,
+            timeout=5,
+            client_factory=forbidding_factory,
+        )
+    assert calls == 0
+
+    ocr, image = fixture_page(tmp_path)
+    with pytest.raises(ValueError, match="unique"):
+        benchmark_vision_crops(
+            ocr,
+            image,
+            ["p001-r0001"],
+            [candidate(), candidate()],
+            tmp_path / "duplicate-out",
+            page_index=0,
+            zdr=False,
+            max_output_tokens=512,
+            timeout=5,
+            client_factory=forbidding_factory,
+        )
+    assert calls == 0
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr("origami_pdf.translation.vision.load_dotenv", lambda **_: None)
+    with pytest.raises(TranslationConfigurationError, match="OPENROUTER_API_KEY"):
+        benchmark_vision_crops(
+            ocr,
+            image,
+            ["p001-r0001"],
+            [candidate()],
+            tmp_path / "unconfigured-out",
+            page_index=0,
+            zdr=False,
+            max_output_tokens=512,
+            timeout=5,
+            client_factory=forbidding_factory,
+        )
+    assert calls == 0
+
+
+def test_success_cache_reuses_response_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
     ocr, image = fixture_page(tmp_path)
     calls = 0
@@ -688,7 +803,9 @@ def test_success_cache_reuses_response_without_network(tmp_path: Path, monkeypat
     def handler(_: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(200, json=response(model=candidate().model, provider=candidate().provider))
+        return httpx.Response(
+            200, json=response(model=candidate().model, provider=candidate().provider)
+        )
 
     factory = lambda _: httpx.Client(transport=httpx.MockTransport(handler))
     arguments = {
@@ -700,8 +817,6 @@ def test_success_cache_reuses_response_without_network(tmp_path: Path, monkeypat
         "page_index": 0,
         "zdr": True,
         "max_output_tokens": 512,
-        "max_estimated_request_dollars": 1,
-        "max_estimated_run_dollars": 1,
         "timeout": 5,
         "client_factory": factory,
     }
@@ -726,6 +841,9 @@ def test_cli_privacy_defaults_and_explicit_no_zdr_acknowledgement() -> None:
     assert "--region" in result.output
     assert "--candidate" in result.output
     assert "--timeout" in result.output
+    assert "--max-estimated-request-dollars" not in help_text
+    assert "--max-estimated-run-dollars" not in help_text
+    assert "dollar" not in help_text
 
 
 def test_cli_no_zdr_is_executable_and_recorded(
@@ -741,6 +859,7 @@ def test_cli_no_zdr_is_executable_and_recorded(
             attempts=[],
             cache_hits=0,
             network_requests=0,
+            estimated_network_cost=1_234.5,
             actual_network_cost=0.0,
             zdr=kwargs["zdr"],
         )
@@ -770,10 +889,6 @@ def test_cli_no_zdr_is_executable_and_recorded(
             "--output-dir",
             str(tmp_path / "external"),
             "--allow-external-output",
-            "--max-estimated-request-dollars",
-            "0.10",
-            "--max-estimated-run-dollars",
-            "0.50",
             "--timeout",
             "30",
             "--no-zdr",
@@ -794,3 +909,6 @@ def test_cli_no_zdr_is_executable_and_recorded(
     ]
     assert captured["kwargs"]["zdr"] is False
     assert json.loads(result.output)["zdr"] is False
+    assert "max_estimated_request_dollars" not in captured["kwargs"]
+    assert "max_estimated_run_dollars" not in captured["kwargs"]
+    assert json.loads(result.output)["estimated_network_cost"] == 1_234.5

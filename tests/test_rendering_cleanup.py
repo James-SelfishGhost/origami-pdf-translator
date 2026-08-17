@@ -102,9 +102,10 @@ def test_excluded_marker_pixels_do_not_bias_cleanup_background(
 
     cleaned = Image.open(output_path).convert("RGB")
     assert cleaned.getpixel((12, 9)) == background
-    assert cleaned.crop((15, 3, 21, 17)).tobytes() == source.crop(
-        (15, 3, 21, 17)
-    ).tobytes()
+    assert (
+        cleaned.crop((15, 3, 21, 17)).tobytes()
+        == source.crop((15, 3, 21, 17)).tobytes()
+    )
 
 
 def test_exclusions_covering_entire_sampling_ring_raise_existing_error(
@@ -250,9 +251,10 @@ def test_reviewed_reinclude_window_erases_only_the_trapped_glyph_sliver(
         reopened_rgb = opened.convert("RGB")
         reopened = np.asarray(reopened_rgb)
         # Every marker component pixel is byte-identical to the source scan.
-        assert reopened_rgb.crop(PAGE10_COMPONENT_PX).tobytes() == source.crop(
-            PAGE10_COMPONENT_PX
-        ).tobytes()
+        assert (
+            reopened_rgb.crop(PAGE10_COMPONENT_PX).tobytes()
+            == source.crop(PAGE10_COMPONENT_PX).tobytes()
+        )
 
     changed = np.any(before != reopened, axis=2)
     padding = normalized_box_pixel_bounds(PAGE10_SIZE, PAGE10_MARKER_BOX)
@@ -293,9 +295,7 @@ def test_reinclude_window_authorizes_only_its_own_pixels_in_the_cleanup_mask() -
     left, top, right, bottom = PAGE10_WINDOW_PX
     assert authorized[top:bottom, left:right].all()
     padding = normalized_box_pixel_bounds(PAGE10_SIZE, PAGE10_MARKER_BOX)
-    inside_padding = authorized[
-        padding[1] : padding[3], padding[0] : padding[2]
-    ].copy()
+    inside_padding = authorized[padding[1] : padding[3], padding[0] : padding[2]].copy()
     inside_padding[
         top - padding[1] : bottom - padding[1], left - padding[0] : right - padding[0]
     ] = False

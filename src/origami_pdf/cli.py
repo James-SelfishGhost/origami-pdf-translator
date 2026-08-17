@@ -9,8 +9,30 @@ from typing import Annotated, Any, Literal
 
 import typer
 
+from .book_workflow import (
+    BOOK_REVIEW_MANIFEST_NAME,
+    BOOK_TRANSLATION_MANIFEST_NAME,
+    REFERENCE_PAGES,
+    BookBatchManifest,
+    BookStageWorker,
+    BookWorkflowConfig,
+    BookWorkflowError,
+    book_review_dir,
+    book_translation_dir,
+    build_full_book_spec,
+)
 from .config import PipelineConfig
 from .dashboard import HOST, serve_run
+from .full_book import (
+    LEDGER_ARTIFACT_NAME,
+    MAX_STAGE_ATTEMPTS,
+    MAX_STAGE_WORKERS,
+    REPORT_ARTIFACT_NAME,
+    FullBookError,
+    FullBookRunReport,
+    FullBookRunSpec,
+    run_full_book,
+)
 from .manifest import DocumentManifest, RenderManifest, atomic_write_json
 from .ocr import (
     OCRBackend,
@@ -29,26 +51,52 @@ from .pdf import (
     preflight_pdf,
     render_pdf_pages,
 )
+from .progress import PROGRESS_ARTIFACT_NAME, RunProgressState, utc_now
 from .rendering import (
+    BOOK_ARTIFACT_NAME,
+    BOOK_ROOT_DIR,
+    BookAuditArtifact,
+    BookDecisionFile,
+    BookError,
     PacketError,
     ProofAuditError,
+    ReviewDraftError,
+    build_review_draft,
+    finalize_book,
+    read_book_decision_file,
     render_packet,
     render_page_proof,
 )
-from .run import RunContext, SourceChangedError, create_run
+from .review_queue import (
+    DEFAULT_PRIMARY_OCR_BACKEND,
+    DEFAULT_SECONDARY_OCR_BACKEND,
+    ReviewPriority,
+    ReviewQueue,
+    ReviewQueueError,
+    ReviewQueueStatus,
+    build_review_queue,
+    review_queue_path,
+    write_review_queue,
+)
+from .run import RunContext, SourceChangedError, create_run, sha256_file
 from .translation import (
-    DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
-    DEFAULT_MAX_ESTIMATED_RUN_DOLLARS,
+    DEFAULT_CORRECTIVE_FALLBACK_MODEL,
+    DEFAULT_MAX_API_CONCURRENCY,
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_OPENROUTER_MODEL,
+    DEFAULT_PROMPT_VERSION,
+    DEFAULT_REVIEW_PROMPT_VERSION,
     DEFAULT_VISION_MAX_OUTPUT_TOKENS,
+    MAX_API_CONCURRENCY,
     PINNED_MODEL_PRICING,
     TRANSLATION_PACKET_MANIFEST_NAME,
     VISION_BENCHMARK_REPORT_NAME,
+    GlossaryArtifact,
     ModelPricePolicy,
     TranslationArtifact,
     TranslationError,
     VisionCandidate,
+    VisionCorrectiveConfig,
     apply_translation_revisions,
     benchmark_vision_crops,
     read_glossary,
@@ -452,6 +500,7 @@ def _translation_output_is_inside_run(ocr_json: Path, output: Path) -> bool:
     page = read_ocr_page(ocr_json)
     return _output_is_inside_document_run(ocr_json, page.document_id, output)
 
+
 def _translation_packet_output_is_inside_run(
     ocr_jsons: list[Path], output_dir: Path
 ) -> bool:
@@ -497,6 +546,28 @@ def _translation_price_policy(
     )
 
 
+def _fallback_price_policy(
+    *,
+    fallback_model: str | None,
+    allow_unpriced_model: bool,
+    input_price_per_million_tokens: float | None,
+    output_price_per_million_tokens: float | None,
+) -> ModelPricePolicy | None:
+    if fallback_model is None:
+        if (
+            input_price_per_million_tokens is not None
+            or output_price_per_million_tokens is not None
+        ):
+            raise ValueError("fallback prices require --fallback-model")
+        return None
+    return _translation_price_policy(
+        model=fallback_model,
+        allow_unpriced_model=allow_unpriced_model,
+        input_price_per_million_tokens=input_price_per_million_tokens,
+        output_price_per_million_tokens=output_price_per_million_tokens,
+    )
+
+
 @app.command("translate-page")
 def translate_page_command(
     ocr_json: Annotated[
@@ -522,16 +593,9 @@ def translate_page_command(
         int,
         typer.Option(
             "--max-output-tokens",
-            help="Maximum completion tokens included in the pre-request budget.",
+            help="Maximum completion tokens included in the pre-request cost estimate.",
         ),
     ] = DEFAULT_MAX_OUTPUT_TOKENS,
-    max_estimated_request_dollars: Annotated[
-        float,
-        typer.Option(
-            "--max-estimated-request-dollars",
-            help="Reject requests whose conservative estimate exceeds this ceiling.",
-        ),
-    ] = DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
     allow_unpriced_model: Annotated[
         bool,
         typer.Option(
@@ -551,6 +615,27 @@ def translate_page_command(
         typer.Option(
             "--output-price-per-million-tokens",
             help="Output price for an explicitly allowed unpriced model.",
+        ),
+    ] = None,
+    fallback_model: Annotated[
+        str | None,
+        typer.Option(
+            "--fallback-model",
+            help="Corrective model for schema-invalid or length-truncated responses.",
+        ),
+    ] = None,
+    fallback_input_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--fallback-input-price-per-million-tokens",
+            help="Input price for an explicitly allowed unpriced fallback model.",
+        ),
+    ] = None,
+    fallback_output_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--fallback-output-price-per-million-tokens",
+            help="Output price for an explicitly allowed unpriced fallback model.",
         ),
     ] = None,
     allow_external_output: Annotated[
@@ -577,15 +662,22 @@ def translate_page_command(
             input_price_per_million_tokens=input_price_per_million_tokens,
             output_price_per_million_tokens=output_price_per_million_tokens,
         )
+        fallback_price_policy = _fallback_price_policy(
+            fallback_model=fallback_model,
+            allow_unpriced_model=allow_unpriced_model,
+            input_price_per_million_tokens=(fallback_input_price_per_million_tokens),
+            output_price_per_million_tokens=(fallback_output_price_per_million_tokens),
+        )
         artifact, cache_hit = translate_ocr_page(
             ocr_json,
             output_path=output,
             model=model,
             zdr=zdr,
             max_output_tokens=max_output_tokens,
-            max_estimated_request_dollars=max_estimated_request_dollars,
             allow_unpriced_model=allow_unpriced_model,
             price_policy=price_policy,
+            fallback_model=fallback_model,
+            fallback_price_policy=fallback_price_policy,
         )
         _echo_json(
             {
@@ -605,7 +697,6 @@ def translate_page_command(
         raise typer.Exit(code=1) from error
     except (OSError, ValueError, RuntimeError) as error:
         raise _command_error(error, "OCR_JSON") from error
-
 
 
 @app.command("translate-packet")
@@ -652,20 +743,15 @@ def translate_packet_command(
             help="Maximum completion tokens included in every request estimate.",
         ),
     ] = DEFAULT_MAX_OUTPUT_TOKENS,
-    max_estimated_request_dollars: Annotated[
-        float,
+    max_api_concurrency: Annotated[
+        int,
         typer.Option(
-            "--max-estimated-request-dollars",
-            help="Reject any request whose conservative estimate exceeds this ceiling.",
+            "--max-api-concurrency",
+            min=1,
+            max=MAX_API_CONCURRENCY,
+            help="Maximum simultaneous translation requests; defaults to one.",
         ),
-    ] = DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
-    max_estimated_run_dollars: Annotated[
-        float,
-        typer.Option(
-            "--max-estimated-run-dollars",
-            help="Reject all cache misses before dispatch when their estimate exceeds this total.",
-        ),
-    ] = DEFAULT_MAX_ESTIMATED_RUN_DOLLARS,
+    ] = DEFAULT_MAX_API_CONCURRENCY,
     allow_unpriced_model: Annotated[
         bool,
         typer.Option(
@@ -685,6 +771,27 @@ def translate_packet_command(
         typer.Option(
             "--output-price-per-million-tokens",
             help="Output price for an explicitly allowed unpriced model.",
+        ),
+    ] = None,
+    fallback_model: Annotated[
+        str | None,
+        typer.Option(
+            "--fallback-model",
+            help="Corrective model for schema-invalid or length-truncated responses.",
+        ),
+    ] = None,
+    fallback_input_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--fallback-input-price-per-million-tokens",
+            help="Input price for an explicitly allowed unpriced fallback model.",
+        ),
+    ] = None,
+    fallback_output_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--fallback-output-price-per-million-tokens",
+            help="Output price for an explicitly allowed unpriced fallback model.",
         ),
     ] = None,
     allow_external_output: Annotated[
@@ -711,6 +818,12 @@ def translate_packet_command(
             input_price_per_million_tokens=input_price_per_million_tokens,
             output_price_per_million_tokens=output_price_per_million_tokens,
         )
+        fallback_price_policy = _fallback_price_policy(
+            fallback_model=fallback_model,
+            allow_unpriced_model=allow_unpriced_model,
+            input_price_per_million_tokens=(fallback_input_price_per_million_tokens),
+            output_price_per_million_tokens=(fallback_output_price_per_million_tokens),
+        )
         manifest = translate_ocr_packet(
             ocr_jsons,
             output_dir=output_dir,
@@ -718,10 +831,11 @@ def translate_packet_command(
             model=model,
             zdr=zdr,
             max_output_tokens=max_output_tokens,
-            max_estimated_request_dollars=max_estimated_request_dollars,
-            max_estimated_run_dollars=max_estimated_run_dollars,
+            max_api_concurrency=max_api_concurrency,
             allow_unpriced_model=allow_unpriced_model,
             price_policy=price_policy,
+            fallback_model=fallback_model,
+            fallback_price_policy=fallback_price_policy,
         )
         _echo_json(
             {
@@ -740,6 +854,7 @@ def translate_packet_command(
         raise typer.Exit(code=1) from error
     except (OSError, ValueError, RuntimeError) as error:
         raise _command_error(error, "OCR_JSONS") from error
+
 
 def _parse_vision_candidates(specifications: list[str]) -> list[VisionCandidate]:
     candidates: list[VisionCandidate] = []
@@ -784,8 +899,7 @@ def _parse_vision_candidates(specifications: list[str]) -> list[VisionCandidate]
             output_token_parameter = "max_completion_tokens"
         else:
             raise ValueError(
-                "OUTPUT_TOKEN_PARAMETER must be 'max_tokens' or "
-                "'max_completion_tokens'"
+                "OUTPUT_TOKEN_PARAMETER must be 'max_tokens' or 'max_completion_tokens'"
             )
         try:
             candidates.append(
@@ -824,7 +938,9 @@ def benchmark_vision_crops_command(
     ],
     regions: Annotated[
         list[str],
-        typer.Option("--region", help="Explicit OCR region ID; repeat for each crop pair."),
+        typer.Option(
+            "--region", help="Explicit OCR region ID; repeat for each crop pair."
+        ),
     ],
     candidate_specs: Annotated[
         list[str],
@@ -841,29 +957,17 @@ def benchmark_vision_crops_command(
         ),
     ],
     output_dir: Annotated[Path, typer.Option("--output-dir")],
-    max_estimated_request_dollars: Annotated[
-        float,
-        typer.Option(
-            "--max-estimated-request-dollars",
-            help="Required per-request estimated and actual dollar ceiling.",
-        ),
-    ],
-    max_estimated_run_dollars: Annotated[
-        float,
-        typer.Option(
-            "--max-estimated-run-dollars",
-            help="Required preflight and actual run dollar ceiling.",
-        ),
-    ],
     timeout: Annotated[
         float,
-        typer.Option("--timeout", help="Required OpenRouter request timeout in seconds."),
+        typer.Option(
+            "--timeout", help="Required OpenRouter request timeout in seconds."
+        ),
     ],
     max_output_tokens: Annotated[
         int,
         typer.Option(
             "--max-output-tokens",
-            help="Explicit completion-token ceiling used for routing and budgeting.",
+            help="Explicit completion-token ceiling used for routing and estimates.",
         ),
     ] = DEFAULT_VISION_MAX_OUTPUT_TOKENS,
     zdr: Annotated[
@@ -901,8 +1005,6 @@ def benchmark_vision_crops_command(
             page_index=page - 1,
             zdr=zdr,
             max_output_tokens=max_output_tokens,
-            max_estimated_request_dollars=max_estimated_request_dollars,
-            max_estimated_run_dollars=max_estimated_run_dollars,
             timeout=timeout,
         )
         _echo_json(
@@ -912,6 +1014,7 @@ def benchmark_vision_crops_command(
                 "failures": sum(item.status == "failure" for item in report.attempts),
                 "cache_hits": report.cache_hits,
                 "network_requests": report.network_requests,
+                "estimated_network_cost": report.estimated_network_cost,
                 "actual_network_cost": report.actual_network_cost,
                 "zdr": report.zdr,
                 "report": str(output_dir / VISION_BENCHMARK_REPORT_NAME),
@@ -1163,9 +1266,7 @@ def render_packet_command(
                 "report": error.artifact.report_html,
                 "artifact": str(error.artifact_path),
                 "progress_error": (
-                    None
-                    if error.progress_error is None
-                    else str(error.progress_error)
+                    None if error.progress_error is None else str(error.progress_error)
                 ),
             }
         )
@@ -1213,6 +1314,806 @@ def serve_run_command(
         typer.echo("Dashboard stopped.")
     except (OSError, ValueError) as error:
         raise _command_error(error, "RUN_DIR") from error
+
+
+# --------------------------------------------------------------------------- #
+# Whole-book workflow
+# --------------------------------------------------------------------------- #
+
+BOOK_DECISION_NAME = "book.decision.json"
+ACCEPTED_GLOSSARY_RELATIVE_PATH = "glossary/accepted.json"
+
+_MAX_BOOK_BATCH_MANIFEST_BYTES = 8 * 1024 * 1024
+_BLOCKING_REVIEW_PRIORITIES = (ReviewPriority.P0, ReviewPriority.P1)
+# The baseline decision exists so a run can name every source page it must
+# cover. It is configuration, never a reviewer's acceptance of any page.
+_BASELINE_DECISION_NOTE = (
+    "Baseline whole-book configuration written by init-book-decision. It declares "
+    "exact source page coverage only, and records no review acceptance, no layout "
+    "revision, and no residue waiver."
+)
+
+
+def _confined_book_output(
+    run_dir: Path,
+    default_path: Path,
+    output: Path | None,
+    *,
+    label: str,
+    allow_external_output: bool,
+) -> Path:
+    """Keep one generated book artifact inside its content-addressed run."""
+
+    run_resolved = run_dir.expanduser().resolve()
+    if not default_path.expanduser().resolve().is_relative_to(run_resolved):
+        raise RuntimeError(
+            f"the generated {label} resolves outside its content-addressed run"
+        )
+    destination = default_path if output is None else output
+    if (
+        not destination.expanduser().resolve().is_relative_to(run_resolved)
+        and not allow_external_output
+    ):
+        raise ValueError(
+            f"an external {label} requires --allow-external-output; the default "
+            f"path is {default_path}"
+        )
+    return destination
+
+
+def _accepted_glossary_path(run_dir: Path, glossary_json: Path | None) -> Path:
+    """Return the named glossary, or the run's accepted glossary when it exists."""
+
+    if glossary_json is not None:
+        return glossary_json
+    default_path = run_dir / ACCEPTED_GLOSSARY_RELATIVE_PATH
+    if default_path.is_file():
+        return default_path
+    raise ValueError(
+        f"no accepted glossary exists at {default_path}; name one with --glossary"
+    )
+
+
+def _book_glossary(
+    run_dir: Path, glossary_json: Path | None, *, document_id: str
+) -> GlossaryArtifact:
+    """Read one accepted glossary and bind it to this run's own document."""
+
+    glossary = read_glossary(_accepted_glossary_path(run_dir, glossary_json))
+    if glossary.document_id != document_id:
+        raise ValueError(
+            f"the accepted glossary belongs to another document: {glossary.document_id}"
+        )
+    if not glossary.accepted_entries:
+        raise ValueError(
+            "a whole-book run requires an accepted glossary entry; the reviewed "
+            "terminology pages must settle first"
+        )
+    return glossary
+
+
+def _book_decision(
+    decision_json: Path, *, document_id: str, page_count: int
+) -> BookDecisionFile:
+    """Read one book decision and prove it covers exactly every source page."""
+
+    decision = read_book_decision_file(decision_json)
+    if decision.document_id != document_id:
+        raise ValueError(
+            f"the book decision belongs to another document: {decision.document_id}"
+        )
+    if tuple(decision.page_indexes) != tuple(range(page_count)):
+        raise ValueError(
+            "the book decision must declare exactly source pages 1 through "
+            f"{page_count}; create one with init-book-decision"
+        )
+    return decision
+
+
+def _book_price_policy(
+    model: str,
+    *,
+    allow_unpriced_model: bool,
+    input_price_per_million_tokens: float | None,
+    output_price_per_million_tokens: float | None,
+) -> ModelPricePolicy | None:
+    """Resolve one configured model's price policy.
+
+    A book run configures primary, fallback, and review models. Pinned pricing
+    always wins, so explicit prices reach only models that have none without
+    overriding a pinned route.
+    """
+
+    if model.strip().lower() in PINNED_MODEL_PRICING:
+        return _translation_price_policy(
+            model=model,
+            allow_unpriced_model=allow_unpriced_model,
+            input_price_per_million_tokens=None,
+            output_price_per_million_tokens=None,
+        )
+    return _translation_price_policy(
+        model=model,
+        allow_unpriced_model=allow_unpriced_model,
+        input_price_per_million_tokens=input_price_per_million_tokens,
+        output_price_per_million_tokens=output_price_per_million_tokens,
+    )
+
+
+def _read_book_batch_manifest(path: Path) -> BookBatchManifest | None:
+    """Read one persisted whole-book batch manifest, or None when absent."""
+
+    if not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        payload = stream.read(_MAX_BOOK_BATCH_MANIFEST_BYTES + 1)
+    if len(payload) > _MAX_BOOK_BATCH_MANIFEST_BYTES:
+        raise ValueError(
+            f"book batch manifest exceeds its {_MAX_BOOK_BATCH_MANIFEST_BYTES} "
+            f"byte input limit: {path}"
+        )
+    return BookBatchManifest.model_validate_json(payload)
+
+
+def _book_batch_costs(run_dir: Path) -> dict[str, Any]:
+    """Report both persisted whole-book batch manifests as recorded cost."""
+
+    sources = (
+        ("translate", book_translation_dir(run_dir) / BOOK_TRANSLATION_MANIFEST_NAME),
+        ("revise", book_review_dir(run_dir) / BOOK_REVIEW_MANIFEST_NAME),
+    )
+    costs: dict[str, Any] = {}
+    for label, path in sources:
+        manifest = _read_book_batch_manifest(path)
+        if manifest is None:
+            costs[label] = None
+            continue
+        costs[label] = {
+            "status": manifest.status,
+            "model": manifest.model,
+            "prompt_version": manifest.prompt_version,
+            "zdr": manifest.zdr,
+            "pages": len(manifest.pages),
+            "cache_hits": manifest.cache_hits,
+            "needs_review": manifest.needs_review,
+            "estimated_cost": manifest.estimated_cost,
+            "actual_cost": manifest.actual_cost,
+            "failures": [
+                {
+                    "page": (
+                        None if failure.page_index is None else failure.page_index + 1
+                    ),
+                    "error_type": failure.error_type,
+                    "detail": failure.detail,
+                    "retryable": failure.retryable,
+                }
+                for failure in manifest.failures
+            ],
+            "manifest": str(path),
+        }
+    return costs
+
+
+def _review_queue_summary(queue: ReviewQueue, queue_path: Path) -> dict[str, Any]:
+    """Summarize one derived queue's state, unresolved counts, and blockers."""
+
+    return {
+        "status": queue.status,
+        "include_informational": queue.include_informational,
+        "page_count": queue.page_count,
+        "reviewed_pages": [index + 1 for index in queue.reviewed_pages],
+        "items": len(queue.items),
+        "unresolved_by_priority": {
+            priority.value: queue.counts.by_priority[priority]
+            for priority in ReviewPriority
+        },
+        "unresolved_by_category": {
+            category.value: count
+            for category, count in sorted(
+                queue.counts.by_category.items(), key=lambda entry: entry[0].value
+            )
+        },
+        "blocking_items": [
+            {
+                "priority": item.priority,
+                "category": item.category,
+                "action": item.action,
+                "page": item.page_index + 1,
+                "region_id": item.region_id,
+                "rationale": item.rationale,
+            }
+            for item in queue.items
+            if item.priority in _BLOCKING_REVIEW_PRIORITIES
+        ],
+        "ledger": queue.ledger.artifact,
+        "report": None if queue.report is None else queue.report.artifact,
+        "queue": str(queue_path),
+    }
+
+
+def _book_final_summary(
+    audit: BookAuditArtifact, artifact_path: Path
+) -> dict[str, Any]:
+    """Report one finalized book's audited outputs and blocking checks."""
+
+    return {
+        "status": audit.status,
+        "pages": len(audit.pages),
+        "missing_pages": [index + 1 for index in audit.missing_pages],
+        "book_pdf": audit.book_pdf,
+        "book_pdf_sha256": audit.book_pdf_sha256,
+        "source_reference_pdf": audit.source_reference_pdf,
+        "report_html": audit.report_html,
+        "audit": str(artifact_path),
+        "checks": [
+            {
+                "name": check.name,
+                "status": check.status,
+                "blocking": check.blocking,
+                "message": check.message,
+            }
+            for check in audit.checks
+        ],
+    }
+
+
+def _book_run_summary(
+    *,
+    context: RunContext,
+    spec: FullBookRunSpec,
+    report: FullBookRunReport,
+    queue: ReviewQueue,
+    queue_path: Path,
+) -> dict[str, Any]:
+    """Build the one console summary a whole-book invocation reports."""
+
+    run_dir = context.run_dir
+    return {
+        "document_id": report.document_id,
+        "run_directory": str(run_dir),
+        "pages": {
+            "count": report.page_count,
+            "selected": [index + 1 for index in report.selected_pages],
+            "completed": [index + 1 for index in report.completed_pages],
+            "reference": [index + 1 for index in spec.reference_pages],
+            "subset": spec.execute_pages is not None,
+        },
+        "run": {
+            "status": report.status,
+            "started_at": report.started_at.isoformat(),
+            "updated_at": report.updated_at.isoformat(),
+            "reused_stages": report.reused_stages,
+            "executed_attempts": report.executed_attempts,
+            "failures": [
+                {
+                    "page": failure.page_index + 1,
+                    "stage": failure.stage,
+                    "attempts": failure.attempts,
+                    "detail": failure.detail,
+                }
+                for failure in report.failures
+            ],
+            "reviews": [
+                {
+                    "page": review.page_index + 1,
+                    "stage": review.stage,
+                    "artifact": review.output_artifact,
+                    "detail": review.detail,
+                }
+                for review in report.reviews
+            ],
+        },
+        "artifacts": {
+            "ledger": str(run_dir / LEDGER_ARTIFACT_NAME),
+            "report": str(run_dir / REPORT_ARTIFACT_NAME),
+            "progress": str(run_dir / PROGRESS_ARTIFACT_NAME),
+            "queue": str(queue_path),
+        },
+        "costs": _book_batch_costs(run_dir),
+        "queue": _review_queue_summary(queue, queue_path),
+        "blockers": [],
+        "finalized": False,
+        "final": None,
+    }
+
+
+@app.command("init-book-decision")
+def init_book_decision_command(
+    source_pdf: SourceArgument,
+    reviewer: Annotated[
+        str,
+        typer.Option("--reviewer", help="Person accountable for this configuration."),
+    ],
+    run_root: RunRootOption = Path("runs"),
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            help="Decision path; defaults inside the content-addressed run.",
+        ),
+    ] = None,
+    allow_external_output: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-output",
+            help="Acknowledge that --output is outside the generated run.",
+        ),
+    ] = False,
+) -> None:
+    """Declare exact whole-book page coverage with no correction of any kind.
+
+    The written decision is configuration, not review: it carries no layout
+    revision and no residue waiver, so it accepts and waives nothing.
+    """
+
+    try:
+        context, preflight, _ = _prepare(source_pdf, PipelineConfig(run_root=run_root))
+        default_path = context.run_dir / BOOK_ROOT_DIR / BOOK_DECISION_NAME
+        destination = _confined_book_output(
+            context.run_dir,
+            default_path,
+            output,
+            label="book decision",
+            allow_external_output=allow_external_output,
+        )
+        decision = BookDecisionFile(
+            document_id=context.document_id,
+            reviewer=reviewer,
+            reviewed_at=utc_now(),
+            page_indexes=tuple(range(preflight.page_count)),
+            layout_revisions=(),
+            residue_waivers=(),
+            notes=_BASELINE_DECISION_NOTE,
+        )
+        atomic_write_json(destination, decision)
+        decision_path = destination.expanduser().resolve(strict=True)
+    except (OSError, ValueError, PDFError, SourceChangedError, RuntimeError) as error:
+        raise _command_error(error, "SOURCE_PDF") from error
+
+    _echo_json(
+        {
+            "document_id": decision.document_id,
+            "reviewer": decision.reviewer,
+            "reviewed_at": decision.reviewed_at.isoformat(),
+            "page_count": preflight.page_count,
+            "pages": [index + 1 for index in decision.page_indexes],
+            "layout_revisions": len(decision.layout_revisions),
+            "residue_waivers": len(decision.residue_waivers),
+            "notes": decision.notes,
+            "decision": str(decision_path),
+            "decision_sha256": sha256_file(decision_path),
+            "run_directory": str(context.run_dir),
+        }
+    )
+
+
+@app.command("run-book")
+def run_book_command(
+    source_pdf: SourceArgument,
+    decision_json: Annotated[
+        Path,
+        typer.Option(
+            "--decision",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            help="Book decision covering every source page.",
+        ),
+    ],
+    run_root: RunRootOption = Path("runs"),
+    glossary_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--glossary",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            help="Accepted glossary; defaults to the run's glossary/accepted.json.",
+        ),
+    ] = None,
+    pages: Annotated[
+        str | None,
+        typer.Option(
+            "--pages",
+            help="1-based subset to execute; a subset is never finalized.",
+        ),
+    ] = None,
+    reference_pages: Annotated[
+        str | None,
+        typer.Option(
+            "--reference-pages",
+            help="1-based reviewed terminology pages; defaults to the reviewed set.",
+        ),
+    ] = None,
+    dpi: Annotated[
+        int, typer.Option("--dpi", min=72, max=600, help="Raster resolution.")
+    ] = 300,
+    ocr_device: Annotated[
+        str, typer.Option("--ocr-device", help="Torch device for local OCR.")
+    ] = "cpu",
+    ocr_lite: Annotated[
+        bool,
+        typer.Option(
+            "--ocr-lite/--no-ocr-lite",
+            help="Pinned CPU recognizer profile; enabled by default.",
+        ),
+    ] = True,
+    model: Annotated[
+        str,
+        typer.Option("--model", help="OpenRouter text model used for translation."),
+    ] = DEFAULT_OPENROUTER_MODEL,
+    prompt_version: Annotated[
+        str, typer.Option("--prompt-version", help="Translation prompt version.")
+    ] = DEFAULT_PROMPT_VERSION,
+    review_model: Annotated[
+        str, typer.Option("--review-model", help="OpenRouter model used for review.")
+    ] = DEFAULT_OPENROUTER_MODEL,
+    review_prompt_version: Annotated[
+        str, typer.Option("--review-prompt-version", help="Review prompt version.")
+    ] = DEFAULT_REVIEW_PROMPT_VERSION,
+    zdr: Annotated[
+        bool,
+        typer.Option(
+            "--zdr/--no-zdr",
+            help="Require ZDR by default; --no-zdr allows retained routing.",
+        ),
+    ] = True,
+    max_output_tokens: Annotated[
+        int,
+        typer.Option(
+            "--max-output-tokens",
+            help="Maximum completion tokens allowed for each model request.",
+        ),
+    ] = DEFAULT_MAX_OUTPUT_TOKENS,
+    max_api_concurrency: Annotated[
+        int,
+        typer.Option(
+            "--max-api-concurrency",
+            min=1,
+            max=MAX_API_CONCURRENCY,
+            help="Maximum simultaneous model requests; defaults to one.",
+        ),
+    ] = DEFAULT_MAX_API_CONCURRENCY,
+    max_page_workers: Annotated[
+        int,
+        typer.Option(
+            "--max-page-workers",
+            min=1,
+            max=MAX_STAGE_WORKERS,
+            help="Maximum simultaneous page workers per stage; defaults to one.",
+        ),
+    ] = 1,
+    max_attempts: Annotated[
+        int,
+        typer.Option(
+            "--max-attempts",
+            min=1,
+            max=MAX_STAGE_ATTEMPTS,
+            help="Bounded attempts per page-stage; defaults to one.",
+        ),
+    ] = 1,
+    allow_unpriced_model: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unpriced-model",
+            help="Acknowledge a model without pinned pricing; prices are required.",
+        ),
+    ] = False,
+    input_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--input-price-per-million-tokens",
+            help="Input price for every configured model without pinned pricing.",
+        ),
+    ] = None,
+    output_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--output-price-per-million-tokens",
+            help="Output price for every configured model without pinned pricing.",
+        ),
+    ] = None,
+    fallback_model: Annotated[
+        str | None,
+        typer.Option(
+            "--fallback-model",
+            help="Corrective translation model for malformed or truncated responses.",
+        ),
+    ] = DEFAULT_CORRECTIVE_FALLBACK_MODEL,
+    fallback_input_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--fallback-input-price-per-million-tokens",
+            help="Input price for an unpriced corrective fallback model.",
+        ),
+    ] = None,
+    fallback_output_price_per_million_tokens: Annotated[
+        float | None,
+        typer.Option(
+            "--fallback-output-price-per-million-tokens",
+            help="Output price for an unpriced corrective fallback model.",
+        ),
+    ] = None,
+    vision_corrective_config_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--vision-corrective-config",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            help="Strict JSON route config enabling bounded crop-vision correction.",
+        ),
+    ] = None,
+    include_informational: Annotated[
+        bool,
+        typer.Option(
+            "--include-informational",
+            help="Keep informational audit-trail items in the derived review queue.",
+        ),
+    ] = False,
+) -> None:
+    """Resume one whole book: every stage, then the review queue, then the book.
+
+    Finalization runs only when this invocation settled every source page and
+    the derived review queue holds no blocking item. A --pages subset is a
+    resumable slice and is never finalized.
+    """
+
+    try:
+        context, preflight, _ = _prepare(
+            source_pdf, PipelineConfig(run_root=run_root, dpi=dpi)
+        )
+        page_count = preflight.page_count
+        execute_pages = (
+            None if pages is None else tuple(parse_page_selection(pages, page_count))
+        )
+        references = (
+            REFERENCE_PAGES
+            if reference_pages is None
+            else tuple(parse_page_selection(reference_pages, page_count))
+        )
+        glossary = _book_glossary(
+            context.run_dir, glossary_json, document_id=context.document_id
+        )
+        decision = _book_decision(
+            decision_json, document_id=context.document_id, page_count=page_count
+        )
+        book_config = BookWorkflowConfig(
+            dpi=dpi,
+            ocr_device=ocr_device,
+            ocr_lite=ocr_lite,
+            translation_model=model,
+            translation_prompt_version=prompt_version,
+            translation_price_policy=_book_price_policy(
+                model,
+                allow_unpriced_model=allow_unpriced_model,
+                input_price_per_million_tokens=input_price_per_million_tokens,
+                output_price_per_million_tokens=output_price_per_million_tokens,
+            ),
+            fallback_model=fallback_model,
+            fallback_price_policy=_fallback_price_policy(
+                fallback_model=fallback_model,
+                allow_unpriced_model=allow_unpriced_model,
+                input_price_per_million_tokens=(
+                    fallback_input_price_per_million_tokens
+                ),
+                output_price_per_million_tokens=(
+                    fallback_output_price_per_million_tokens
+                ),
+            ),
+            review_model=review_model,
+            review_prompt_version=review_prompt_version,
+            review_price_policy=_book_price_policy(
+                review_model,
+                allow_unpriced_model=allow_unpriced_model,
+                input_price_per_million_tokens=input_price_per_million_tokens,
+                output_price_per_million_tokens=output_price_per_million_tokens,
+            ),
+            vision_corrective=(
+                None
+                if vision_corrective_config_json is None
+                else VisionCorrectiveConfig.model_validate_json(
+                    vision_corrective_config_json.read_text(encoding="utf-8")
+                )
+            ),
+            zdr=zdr,
+            max_output_tokens=max_output_tokens,
+            allow_unpriced_model=allow_unpriced_model,
+            reference_pages=references,
+            max_api_concurrency=max_api_concurrency,
+            max_page_workers=max_page_workers,
+            max_attempts=max_attempts,
+        )
+        spec = build_full_book_spec(
+            book_config,
+            document_id=context.document_id,
+            page_count=page_count,
+            glossary=glossary,
+            execute_pages=execute_pages,
+        )
+        worker = BookStageWorker(
+            book_config,
+            spec=spec,
+            run_root=context.run_dir,
+            source_pdf=context.source_copy,
+            glossary=glossary,
+            decision=decision,
+        )
+        report = run_full_book(spec, context.run_dir, worker=worker)
+        # The queue is derived from persisted evidence before anything is
+        # assembled, so one blocking finding stops finalization.
+        queue = build_review_queue(
+            context.run_dir, include_informational=include_informational
+        )
+        queue_path = review_queue_path(context.run_dir)
+        write_review_queue(queue_path, queue)
+    except (
+        BookWorkflowError,
+        FullBookError,
+        ReviewQueueError,
+        TranslationError,
+    ) as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, PDFError, SourceChangedError, RuntimeError) as error:
+        raise _command_error(error, "SOURCE_PDF") from error
+
+    summary = _book_run_summary(
+        context=context,
+        spec=spec,
+        report=report,
+        queue=queue,
+        queue_path=queue_path,
+    )
+    blockers: list[str] = []
+    if report.status is not RunProgressState.COMPLETE:
+        blockers.append(
+            f"the whole-book run status is {report.status.value} with "
+            f"{len(report.failures)} failed and {len(report.reviews)} "
+            "reviewed page-stage(s)"
+        )
+    if queue.status is ReviewQueueStatus.BLOCKED:
+        blocking = sum(
+            queue.counts.by_priority[priority]
+            for priority in _BLOCKING_REVIEW_PRIORITIES
+        )
+        blockers.append(f"the review queue holds {blocking} blocking item(s)")
+    if blockers:
+        summary["blockers"] = blockers
+        _echo_json(summary)
+        typer.echo(f"Error: {'; '.join(blockers)}", err=True)
+        raise typer.Exit(code=1)
+
+    if execute_pages is not None or tuple(report.completed_pages) != tuple(
+        range(page_count)
+    ):
+        summary["finalization_skipped"] = (
+            "whole-book finalization requires every source page; this invocation "
+            f"settled {len(report.completed_pages)} of {page_count}"
+        )
+        _echo_json(summary)
+        return
+
+    audit_path = context.run_dir / BOOK_ROOT_DIR / BOOK_ARTIFACT_NAME
+    try:
+        audit = finalize_book(
+            context.source_copy, context.run_dir, decision_json=decision_json
+        )
+    except BookError as error:
+        summary["blockers"] = [str(error)]
+        summary["final"] = _book_final_summary(error.artifact, error.artifact_path)
+        _echo_json(summary)
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "--decision") from error
+
+    summary["finalized"] = True
+    summary["final"] = _book_final_summary(audit, audit_path)
+    _echo_json(summary)
+
+
+@app.command("review-book")
+def review_book_command(
+    run_dir: RunDirectoryArgument,
+    include_informational: Annotated[
+        bool,
+        typer.Option(
+            "--include-informational",
+            help="Keep informational audit-trail items in the derived queue.",
+        ),
+    ] = False,
+    primary_ocr_backend: Annotated[
+        str,
+        typer.Option(
+            "--primary-ocr-backend", help="Backend whose regions are canonical."
+        ),
+    ] = DEFAULT_PRIMARY_OCR_BACKEND,
+    secondary_ocr_backend: Annotated[
+        str,
+        typer.Option(
+            "--secondary-ocr-backend", help="Backend used only to corroborate."
+        ),
+    ] = DEFAULT_SECONDARY_OCR_BACKEND,
+) -> None:
+    """Rebuild and print one run's deterministic, prioritized review queue."""
+
+    try:
+        root = run_dir.expanduser().resolve(strict=True)
+        queue = build_review_queue(
+            root,
+            include_informational=include_informational,
+            primary_ocr_backend=primary_ocr_backend,
+            secondary_ocr_backend=secondary_ocr_backend,
+        )
+        queue_path = review_queue_path(root)
+        write_review_queue(queue_path, queue)
+    except ReviewQueueError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "RUN_DIR") from error
+
+    summary = _review_queue_summary(queue, queue_path)
+    summary["document_id"] = queue.document_id
+    summary["generated_at"] = queue.generated_at.isoformat()
+    summary["run_directory"] = str(root)
+    _echo_json(summary)
+
+
+@app.command("build-review-draft")
+def build_review_draft_command(
+    run_dir: RunDirectoryArgument,
+    render_manifest: Annotated[
+        Path | None,
+        typer.Option(
+            "--render-manifest",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            help="Source-render manifest; defaults to render-300dpi.json in the run.",
+        ),
+    ] = None,
+) -> None:
+    """Build an explicit REVIEW DRAFT / NOT ACCEPTED PDF for human review."""
+
+    try:
+        root = run_dir.expanduser().resolve(strict=True)
+        artifact = build_review_draft(
+            root / "source.pdf",
+            root,
+            render_manifest_json=render_manifest,
+        )
+    except (OSError, ValueError, ReviewDraftError, RuntimeError) as error:
+        raise _command_error(error, "RUN_DIR") from error
+
+    _echo_json(
+        {
+            "accepted": artifact.accepted,
+            "artifact_label": artifact.artifact_label,
+            "document_id": artifact.document_id,
+            "page_count": artifact.page_count,
+            "translated_proof_pages": [
+                page.page_index + 1
+                for page in artifact.pages
+                if page.disposition == "translated_proof"
+            ],
+            "source_review_blocked_pages": [
+                {
+                    "page": page.page_index + 1,
+                    "region_ids": list(page.blocked_region_ids),
+                    "categories": list(page.blocked_categories),
+                }
+                for page in artifact.pages
+                if page.disposition == "source_review_blocked"
+            ],
+            "review_draft_pdf": artifact.review_draft_pdf,
+            "review_draft_pdf_sha256": artifact.review_draft_pdf_sha256,
+        }
+    )
 
 
 if __name__ == "__main__":

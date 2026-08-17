@@ -21,8 +21,6 @@ from origami_pdf.progress import (
 DOCUMENT_ID = "a" * 64
 
 
-
-
 def test_progress_schema_is_strict_aware_and_supports_full_books() -> None:
     now = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
     progress = create_progress(DOCUMENT_ID, tuple(range(120)), clock=lambda: now)
@@ -45,7 +43,9 @@ def test_progress_schema_is_strict_aware_and_supports_full_books() -> None:
         RunProgress.model_validate_json(json.dumps(escaped))
 
 
-@pytest.mark.parametrize("path", ["/tmp/proof.pdf", "a//proof.pdf", "a/./proof.pdf", "a\\proof.pdf"])
+@pytest.mark.parametrize(
+    "path", ["/tmp/proof.pdf", "a//proof.pdf", "a/./proof.pdf", "a\\proof.pdf"]
+)
 def test_progress_rejects_non_normalized_artifact_paths(path: str) -> None:
     now = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
     progress = create_progress(DOCUMENT_ID, (0,), clock=lambda: now)
@@ -153,3 +153,100 @@ def test_explicit_complete_finalization_records_effectively_accepted_page() -> N
     assert progress.pages[0].state is PageProgressState.COMPLETE
     assert progress.pages[0].stage == "accepted by final run audit"
     assert progress.pages[0].updated_at == finished
+
+
+def test_running_page_refreshes_its_stage_without_finishing() -> None:
+    start = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
+    later = start + timedelta(seconds=1)
+    progress = create_progress(DOCUMENT_ID, (0,), clock=lambda: start)
+    progress = update_page_progress(
+        progress,
+        0,
+        PageProgressState.RUNNING,
+        stage="page 1 ocr",
+        clock=lambda: start,
+    )
+
+    progress = update_page_progress(
+        progress,
+        0,
+        PageProgressState.RUNNING,
+        stage="page 1 translate",
+        clock=lambda: later,
+    )
+
+    assert progress.pages[0].state is PageProgressState.RUNNING
+    assert progress.pages[0].stage == "page 1 translate"
+    assert progress.pages[0].updated_at == later
+    assert progress.status is RunProgressState.RUNNING
+
+
+def test_needs_review_page_can_reenter_running_for_a_corrective_stage() -> None:
+    start = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
+    corrective_at = start + timedelta(seconds=1)
+    progress = create_progress(DOCUMENT_ID, (0,), clock=lambda: start)
+    progress = update_page_progress(
+        progress,
+        0,
+        PageProgressState.RUNNING,
+        stage="page 1 revise",
+        clock=lambda: start,
+    )
+    progress = update_page_progress(
+        progress,
+        0,
+        PageProgressState.NEEDS_REVIEW,
+        stage="page 1 revise awaiting review",
+        clock=lambda: start,
+        output_artifact="review/page-0001.json",
+    )
+
+    corrected = update_page_progress(
+        progress,
+        0,
+        PageProgressState.RUNNING,
+        stage="page 1 vision_correct",
+        clock=lambda: corrective_at,
+    )
+
+    assert corrected.pages[0].state is PageProgressState.RUNNING
+    assert corrected.pages[0].stage == "page 1 vision_correct"
+    assert corrected.pages[0].output_artifact is None
+    assert corrected.pages[0].updated_at == corrective_at
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        PageProgressState.PENDING,
+        PageProgressState.COMPLETE,
+        PageProgressState.NEEDS_REVIEW,
+        PageProgressState.FAILED,
+    ],
+)
+def test_complete_page_remains_terminal(state: PageProgressState) -> None:
+    start = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
+    progress = create_progress(DOCUMENT_ID, (0,), clock=lambda: start)
+    progress = update_page_progress(
+        progress,
+        0,
+        PageProgressState.RUNNING,
+        stage="page 1 proof",
+        clock=lambda: start,
+    )
+    progress = update_page_progress(
+        progress,
+        0,
+        PageProgressState.COMPLETE,
+        stage="page 1 accepted",
+        clock=lambda: start,
+    )
+
+    with pytest.raises(ValueError, match="invalid page progress transition"):
+        update_page_progress(
+            progress,
+            0,
+            state,
+            stage="invalid reopening",
+            clock=lambda: start,
+        )

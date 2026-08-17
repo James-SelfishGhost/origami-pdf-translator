@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from origami_pdf.manifest import Sha256, atomic_write_json
 
@@ -42,6 +43,30 @@ class TranslationRevisionFile(StrictModel):
     reviewer_provider: Annotated[str, Field(min_length=1)] | None = None
     accepted_region_ids: list[Annotated[str, Field(min_length=1)]]
     revisions: list[TranslationRevisionEntry]
+    reviewer: Annotated[str, Field(min_length=1)] | None = None
+    reviewed_at: datetime | None = None
+
+    @field_validator("reviewer")
+    @classmethod
+    def reviewer_is_not_blank(cls, reviewer: str | None) -> str | None:
+        if reviewer is not None and not reviewer.strip():
+            raise ValueError("reviewer must not be blank")
+        return reviewer
+
+    @field_validator("reviewed_at")
+    @classmethod
+    def reviewed_at_has_timezone(cls, reviewed_at: datetime | None) -> datetime | None:
+        if reviewed_at is not None and (
+            reviewed_at.tzinfo is None or reviewed_at.utcoffset() is None
+        ):
+            raise ValueError("reviewed_at must be timezone-aware")
+        return reviewed_at
+
+    @model_validator(mode="after")
+    def validate_human_provenance(self) -> TranslationRevisionFile:
+        if (self.reviewer is None) != (self.reviewed_at is None):
+            raise ValueError("reviewer and reviewed_at must be provided together")
+        return self
 
     @model_validator(mode="after")
     def validate_region_sets(self) -> TranslationRevisionFile:
@@ -99,7 +124,17 @@ def apply_translation_revisions(
                 model=revision.reviewer_model,
                 provider=revision.reviewer_provider,
             )
-            results.append(result.model_copy(update={"review": review}))
+            results.append(
+                result.model_copy(
+                    update={
+                        "confidence": "high",
+                        "ambiguities": [],
+                        "needs_review": False,
+                        "review_reason": None,
+                        "review": review,
+                    }
+                )
+            )
             continue
 
         if entry.english is not None:

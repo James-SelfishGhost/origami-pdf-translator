@@ -99,9 +99,7 @@ def test_evaluator_cer_is_segmentation_neutral_across_split_regions() -> None:
 
 
 def test_evaluator_without_truth_leaves_metrics_unscored() -> None:
-    result = evaluate_predictions(
-        "raw", METADATA, (make_page(),), runtime_seconds=1.0
-    )
+    result = evaluate_predictions("raw", METADATA, (make_page(),), runtime_seconds=1.0)
 
     assert result.region_count == 1
     assert result.character_error_rate is None
@@ -155,6 +153,7 @@ def test_missed_polygons_lower_mean_iou_honestly() -> None:
     assert result.mean_polygon_iou == pytest.approx(0.5)
     assert result.reading_order_accuracy == 1.0
 
+
 def test_mean_polygon_iou_clamps_floating_point_overshoot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -173,7 +172,6 @@ def test_mean_polygon_iou_clamps_floating_point_overshoot(
     )
 
     assert result.mean_polygon_iou == 1.0
-
 
 
 def test_evaluator_rejects_mismatched_identities() -> None:
@@ -218,9 +216,7 @@ def test_evaluate_backend_runs_requires_matching_page_sets() -> None:
     with pytest.raises(ValueError, match="at least one backend run"):
         evaluate_backend_runs({})
     runs = {
-        "one": BackendRun(
-            metadata=METADATA, pages=(make_page(),), runtime_seconds=1.0
-        ),
+        "one": BackendRun(metadata=METADATA, pages=(make_page(),), runtime_seconds=1.0),
         "two": BackendRun(
             metadata=METADATA,
             pages=(make_page(page_index=3),),
@@ -268,7 +264,10 @@ def test_evaluate_backend_runs_reports_recorded_resources(tmp_path: Path) -> Non
     assert exact["peak_rss_mib"] == 512.0
     summary = summary_path.read_text(encoding="utf-8")
     assert "Peak RSS (MiB)" in summary
-    assert "exact | 1.5000 | 512.0 | 1 | 0.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000" in summary
+    assert (
+        "exact | 1.5000 | 512.0 | 1 | 0.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000"
+        in summary
+    )
     assert "changed | 2.5000 | n/a | 1 |" in summary
     assert "No automatic winner is selected" in summary
     assert "recorded config tier" in summary

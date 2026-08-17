@@ -396,13 +396,10 @@ def audit_text_contrast(
     failing = sorted(
         (
             placement.region_id,
-            round(
-                _contrast_ratio(placement.text_rgb, placement.background_rgb), 2
-            ),
+            round(_contrast_ratio(placement.text_rgb, placement.background_rgb), 2),
         )
         for placement in placements
-        if _contrast_ratio(placement.text_rgb, placement.background_rgb)
-        < minimum_ratio
+        if _contrast_ratio(placement.text_rgb, placement.background_rgb) < minimum_ratio
     )
     if failing:
         return AuditCheck(
@@ -410,23 +407,18 @@ def audit_text_contrast(
             status=AuditStatus.FAIL,
             blocking=True,
             message=(
-                f"resolved text/background contrast below {minimum_ratio:g}: "
-                f"{failing}"
+                f"resolved text/background contrast below {minimum_ratio:g}: {failing}"
             ),
         )
     return AuditCheck(
         name="text_contrast",
         status=AuditStatus.PASS,
         blocking=True,
-        message=(
-            f"all {len(placements)} placements meet {minimum_ratio:g}:1 contrast"
-        ),
+        message=(f"all {len(placements)} placements meet {minimum_ratio:g}:1 contrast"),
     )
 
 
-def _contrast_ratio(
-    first: tuple[int, int, int], second: tuple[int, int, int]
-) -> float:
+def _contrast_ratio(first: tuple[int, int, int], second: tuple[int, int, int]) -> float:
     def luminance(color: tuple[int, int, int]) -> float:
         channels = [
             channel / 255 / 12.92
@@ -556,9 +548,7 @@ def audit_visual_integrity(
         _assert_canonical_raster_size(
             "source-image reference", source.size, canonical_size
         )
-        output = _rasterize_single_page_pdf_unchecked(
-            Path(output_pdf), canonical_size
-        )
+        output = _rasterize_single_page_pdf_unchecked(Path(output_pdf), canonical_size)
         _assert_canonical_raster_size("final PDF", output.size, canonical_size)
         if source.size != output.size:
             raise ValueError(
@@ -637,9 +627,7 @@ def _coerce_cleanup_region(
     return CleanupRegion.from_source(coerce_source_polygon(region))
 
 
-def _replacement_box_mask(
-    size: tuple[int, int], box: NormalizedBox
-) -> Image.Image:
+def _replacement_box_mask(size: tuple[int, int], box: NormalizedBox) -> Image.Image:
     mask = Image.new("L", size, 0)
     left, top, right, bottom = normalized_box_pixel_bounds(size, box)
     ImageDraw.Draw(mask).rectangle(
@@ -671,14 +659,17 @@ def _box_polygon_overlap_area(
         clipped = _clip_polygon(clipped, boundary, value)
         if len(clipped) < 3:
             return 0.0
-    return abs(
-        sum(
-            first[0] * second[1] - second[0] * first[1]
-            for first, second in zip(
-                clipped, (*clipped[1:], clipped[0]), strict=True
+    return (
+        abs(
+            sum(
+                first[0] * second[1] - second[0] * first[1]
+                for first, second in zip(
+                    clipped, (*clipped[1:], clipped[0]), strict=True
+                )
             )
         )
-    ) / 2
+        / 2
+    )
 
 
 def _clip_polygon(

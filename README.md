@@ -111,8 +111,8 @@ uv run origami-pdf translate-packet <ocr-json-path>... \
 ```
 
 Packet translation supplies context only from genuinely adjacent selected pages,
-content-hash caches each page, and conservatively checks the sum of every cache
-miss before the first billable call. `z-ai/glm-5.2` is now the provisional
+content-hash caches each page, and structurally validates every cache miss
+before the first billable call. `z-ai/glm-5.2` is now the provisional
 text-only default for this sample: it completed all seven pages for $0.0158245344,
 while DeepSeek V4 Flash failed the latency gate and V4 Pro repeatedly hit HTTP
 429 before completing the packet. This is representative-packet evidence, not a
@@ -120,8 +120,8 @@ production-quality claim.
 
 Translation disables hidden reasoning tokens and requires strict structured
 output. Provider routing prefers throughput but is bounded by the maximum
-per-token endpoint prices pinned on 2026-08-15. The default conservative ceilings
-are $0.10 per request and $0.50 per packet; lower values remain configurable.
+per-token endpoint prices pinned on 2026-08-15. Estimated and actual costs are
+recorded per page and per packet, but no dollar ceiling rejects or halts a run.
 The tested route requires the `--no-zdr` acknowledgement shown above. Unknown
 model overrides require explicit input and output prices. No page image is
 uploaded.
@@ -172,9 +172,10 @@ visual/protected content. The YomiToku CPU audit processed 38 OCR regions in
 judged the page presentable. This is one accepted sample proof, not production or
 full-book evidence.
 
-Vision review is exposed only through the controlled, crop-only benchmark
-command. It generates exact source/diagram crop pairs from named OCR regions;
-it never uploads a full page:
+Vision review starts with the controlled crop-only benchmark and remains limited
+to exact source/diagram crop pairs from named OCR regions. The optional
+full-book corrective stage uses the same confinement and never uploads a full
+page:
 
 ```bash
 uv run origami-pdf benchmark-vision-crops \
@@ -182,20 +183,32 @@ uv run origami-pdf benchmark-vision-crops \
   --page 13 --region p0012-r0003 \
   --candidate "google/gemini-3.7-flash,google-ai-studio,google-ai-studio:gemini-3.7-flash,2026-08-16T04:50:19Z,0.75,3.75,3.75,gemini3_fixed" \
   --output-dir <same-run-vision-benchmark-directory> \
-  --max-estimated-request-dollars 0.05 \
-  --max-estimated-run-dollars 0.50 \
   --max-output-tokens 1024 --timeout 30 \
   --no-zdr
 ```
 
 `--no-zdr` is an explicit acknowledgement that the tested route may retain
 source crop pixels; every retained crop report records `zdr=false`. The command
-requires explicit route, endpoint tag, dated prices, image-token policy,
-per-request/run ceilings, output bound, and timeout. It validates strict
-responses and local report invariants, persists crop/request hashes and
-requested/resolved provenance, accounts for estimated and actual cost, and
-content-hash caches successful responses so identical requests make no new
-network call.
+requires explicit route, endpoint tag, dated prices, image-token policy, output
+bound, and timeout. Estimated and actual costs are recorded for every candidate
+request, but no dollar ceiling rejects a request or halts a run. It validates
+strict responses and local report invariants, persists crop/request hashes and
+requested/resolved provenance, and content-hash caches successful responses so
+identical requests make no new network call.
+
+Resume the production full-book workflow, rebuild its deterministic review
+queue, or assemble an explicitly non-accepted review draft:
+
+```bash
+uv run origami-pdf run-book <run-directory> [options]
+uv run origami-pdf review-book <run-directory>
+uv run origami-pdf build-review-draft <run-directory>
+```
+
+`build-review-draft` uses a hash-verified proof only for pages without blocking
+queue items and falls back to the immutable source render everywhere else. Its
+filename, PDF metadata, and strict manifest say `REVIEW DRAFT / NOT ACCEPTED`.
+It never bypasses the production finalizer.
 
 The aggregate report at
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`
@@ -229,29 +242,36 @@ The project should reuse proven components and ideas while owning the origami-sp
 
 ## Current status
 
-The executable page-faithful slice, initial OCR bakeoff, seven-page semantic
-review, controlled crop-vision benchmark, and first Milestone 3 sample proof are
-complete on the M5 Pro CPU profile. The reviewed packet now partitions all 167
-regions into 130 accepted, 33 revised, 4 `false_positive`, and 0
-`needs_review`; a graphical false positive preserves its pixels, receives no
-cleanup mask, and receives no English overlay. The crop benchmark corroborated
-the nine previously blocked decisions, but its findings apply only to those
-crops and all calls explicitly used non-ZDR routing.
+Milestones 1–5 are engineering-complete on the M5 Pro CPU profile. The accepted
+seven-page packet partitions all 167 regions into 130 accepted, 33 revised, 4
+`false_positive`, and 0 `needs_review`; its proof and audit contracts remain the
+quality baseline.
 
-The page-13 proof cited above passes all 10 blocking audits and independent
-visual QA. The renderer can protect mixed-content markers while expanding four
-replacement boxes without overlap. PDF page 74 remains blocked: its
-load-bearing valley/mountain micro-labels have no safe box or connector that
-keeps English at or above 6 pt, so that gate is not waived. Linux/AMD, broader
-reviewed OCR truth, the complete representative packet, the 114-page run, and
-production quality all remain open.
+The 114-page Milestone 5 run completed render, OCR, translation, semantic
+review, 13 explicitly authorized bounded crop-vision corrections, revision, and
+proof attempts. The current live queue reports 43 unresolved translation
+regions across 33 pages; proof passes on 15 pages and blocks 66. Its 472
+findings are the input to Milestone 6 review.
+
+The generated 114-page `REVIEW DRAFT / NOT ACCEPTED` PDF contains 12
+hash-verified translated proof pages and 102 immutable source-render fallbacks.
+It is full-book engineering evidence, not a translated publication or
+production-quality claim. Linux/AMD and broader reviewed OCR truth remain open.
+
+The Milestone 6 localhost editor foundation is implemented. Review now starts
+with user-led page inspection: use visible failure patterns to decide whether
+the next fix belongs in OCR, translation, vision, or layout before spending
+time on individual finding decisions. The strict queue and finalizer still
+prevent an unfinished draft from becoming an accepted PDF.
 
 ## Privacy and rights
 
-Scans remain local by default. Text-only translation sends OCR text and never a
-page image. The controlled crop benchmark is the sole documented exception:
-the cited evidence sent only nine ambiguous, rights-cleared source crops, and
-every run explicitly used `--no-zdr`. Treat that as non-ZDR benchmark evidence,
-not as a privacy approval for production uploads.
+Scans remain local by default. For this 114-page sample, the user explicitly
+states that the material is not private and authorizes relevant image evidence
+to be sent to vision models, including recorded non-ZDR routes. The current
+vision adapters still send bounded source/diagram crop pairs rather than full
+pages or PDFs; future experiments should use the smallest image that supplies
+the needed context and retain model, provider, privacy, and artifact provenance.
+This sample-specific permission is not a default for other runs.
 
 Only process documents you are entitled to use. A translated edition may remain protected by the source work’s copyright; do not publish or redistribute it without permission. This is a project constraint, not legal advice.

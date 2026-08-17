@@ -8,9 +8,10 @@ import pytest
 from pydantic import ValidationError
 
 from origami_pdf.translation import (
-    DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
+    DEFAULT_CORRECTIVE_FALLBACK_MODEL,
     DEFAULT_OPENROUTER_MODEL,
     DEFAULT_PROMPT_VERSION,
+    DEFAULT_REVIEW_PROMPT_VERSION,
     MAX_ITEM_TEXT_UTF8_BYTES,
     MAX_OUTPUT_TOKENS,
     MAX_REQUEST_ITEMS,
@@ -18,13 +19,17 @@ from origami_pdf.translation import (
     GlossaryEntry,
     GlossarySource,
     ModelPricePolicy,
+    OpenRouterSemanticReviewer,
     OpenRouterTranslator,
     TranslationConfigurationError,
     TranslationContext,
     TranslationHTTPError,
     TranslationItem,
+    TranslationLengthError,
     TranslationProviderError,
     TranslationRequest,
+    TranslationReviewItem,
+    TranslationReviewRequest,
     TranslationSchemaError,
 )
 
@@ -43,11 +48,14 @@ def test_default_model_has_immutable_dated_price_metadata() -> None:
     with pytest.raises(TypeError):
         PINNED_MODEL_PRICING[MODEL] = policy  # type: ignore[index]
 
-def test_default_prompt_version_tracks_milestone_two_contract() -> None:
-    assert DEFAULT_PROMPT_VERSION == "origami-translation-v5"
 
-def test_benchmark_models_have_dated_pinned_price_metadata() -> None:
+def test_default_prompt_version_tracks_milestone_two_contract() -> None:
+    assert DEFAULT_PROMPT_VERSION == "origami-translation-v6"
+
+
+def test_supported_models_have_dated_pinned_price_metadata() -> None:
     assert set(PINNED_MODEL_PRICING) == {
+        "openai/gpt-5.6-terra",
         "deepseek/deepseek-v4-flash-0731",
         "deepseek/deepseek-v4-pro-0813",
         "z-ai/glm-5.2",
@@ -62,8 +70,26 @@ def test_benchmark_models_have_dated_pinned_price_metadata() -> None:
         glm.input_usd_per_million_tokens,
         glm.output_usd_per_million_tokens,
     ) == (2.31, 7.26)
-    assert all(policy.as_of == "2026-08-15" for policy in PINNED_MODEL_PRICING.values())
+    assert all(
+        PINNED_MODEL_PRICING[model].as_of == "2026-08-15"
+        for model in (
+            "deepseek/deepseek-v4-flash-0731",
+            "deepseek/deepseek-v4-pro-0813",
+            "z-ai/glm-5.2",
+        )
+    )
     assert "~deepseek/deepseek-v4-flash-latest" not in PINNED_MODEL_PRICING
+
+
+def test_corrective_fallback_has_immutable_dated_price_identity() -> None:
+    policy = PINNED_MODEL_PRICING[DEFAULT_CORRECTIVE_FALLBACK_MODEL]
+    assert DEFAULT_CORRECTIVE_FALLBACK_MODEL == "openai/gpt-5.6-terra"
+    assert (
+        policy.input_usd_per_million_tokens,
+        policy.output_usd_per_million_tokens,
+    ) == (1.0, 6.0)
+    assert policy.as_of == "2026-08-16"
+    assert policy.source.endswith("/openai/gpt-5.6-terra/endpoints")
 
 
 def make_request(*, two_items: bool = False, image: bool = False) -> TranslationRequest:
@@ -195,7 +221,7 @@ def test_request_enforces_zdr_strict_schema_and_local_images(
     }
     assert payload["temperature"] == 0.0
     assert payload["stream"] is False
-    assert "reasoning" not in payload
+    assert payload["reasoning"] == {"effort": "minimal", "exclude": True}
     assert "plugins" not in payload
     assert "tools" not in payload
     response_format = payload["response_format"]
@@ -306,10 +332,6 @@ def test_success_retains_allowlisted_provenance_usage_and_cost(
     assert batch.usage.completion_tokens == 37
     assert batch.usage.total_tokens == 138
     assert batch.usage.cost == 0.0012
-    assert (
-        translator.max_estimated_request_dollars
-        == DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS
-    )
     assert batch.cost == 0.0013
     persisted = batch.model_dump(mode="json")
     assert set(persisted["usage"]) == {
@@ -321,8 +343,7 @@ def test_success_retains_allowlisted_provenance_usage_and_cost(
     assert "response_metadata" not in persisted
 
 
-
-def test_estimate_uses_the_exact_dispatched_payload_budget(
+def test_estimate_uses_the_exact_dispatched_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
@@ -335,7 +356,6 @@ def test_estimate_uses_the_exact_dispatched_payload_budget(
     translator = OpenRouterTranslator(
         model=MODEL,
         max_tokens=257,
-        max_estimated_request_dollars=1.0,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     request = make_request()
@@ -350,10 +370,14 @@ def test_estimate_uses_the_exact_dispatched_payload_budget(
         sort_keys=True,
     ).encode("utf-8")
     policy = PINNED_MODEL_PRICING[MODEL]
-    assert estimate == (
-        len(serialized) * policy.input_usd_per_million_tokens
-        + 257 * policy.output_usd_per_million_tokens
-    ) / 1_000_000
+    assert (
+        estimate
+        == (
+            len(serialized) * policy.input_usd_per_million_tokens
+            + 257 * policy.output_usd_per_million_tokens
+        )
+        / 1_000_000
+    )
 
 
 def test_unaccepted_glossary_term_from_model_is_rejected(
@@ -372,6 +396,7 @@ def test_unaccepted_glossary_term_from_model_is_rejected(
     )
     with pytest.raises(TranslationSchemaError, match="not present"):
         translator.translate(make_request())
+
 
 def test_malformed_structured_json_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
@@ -522,10 +547,17 @@ def test_remote_image_urls_are_rejected_without_echoing_input() -> None:
     assert remote not in str(caught.value)
 
 
-@pytest.mark.parametrize("finish_reason", ["length", "content_filter"])
+@pytest.mark.parametrize(
+    ("finish_reason", "error_type"),
+    [
+        ("length", TranslationLengthError),
+        ("content_filter", TranslationProviderError),
+    ],
+)
 def test_non_success_finish_reason_is_rejected_before_parsing(
     monkeypatch: pytest.MonkeyPatch,
     finish_reason: str,
+    error_type: type[TranslationProviderError],
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
 
@@ -539,11 +571,11 @@ def test_non_success_finish_reason_is_rejected_before_parsing(
         model=MODEL,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    with pytest.raises(TranslationProviderError, match=finish_reason):
+    with pytest.raises(error_type, match=finish_reason):
         translator.translate(make_request())
 
 
-def test_oversized_and_over_budget_requests_make_no_http_call(
+def test_oversized_requests_make_no_http_call_and_costly_requests_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
@@ -574,17 +606,26 @@ def test_oversized_and_over_budget_requests_make_no_http_call(
     with pytest.raises(TranslationConfigurationError, match="byte limit"):
         translator.translate(oversized)
 
-    translator = OpenRouterTranslator(
-        model=MODEL,
-        client=client,
-        max_estimated_request_dollars=0.000001,
-    )
-    with pytest.raises(TranslationConfigurationError, match="estimated OpenRouter"):
-        translator.translate(make_request())
     assert calls == 0
 
+    expensive = OpenRouterTranslator(
+        model="example/unpriced",
+        client=client,
+        allow_unpriced_model=True,
+        price_policy=ModelPricePolicy(
+            input_usd_per_million_tokens=1_000.0,
+            output_usd_per_million_tokens=1_000.0,
+        ),
+        max_tokens=MAX_OUTPUT_TOKENS,
+    )
+    request = make_request()
+    assert expensive.estimate_request_cost(request) > 1.0
+    batch = expensive.translate(request)
+    assert batch.cost == 0.0013
+    assert calls == 1
 
-def test_unpriced_model_requires_explicit_opt_in_price_policy_and_ceiling(
+
+def test_unpriced_model_requires_explicit_opt_in_price_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
@@ -614,22 +655,345 @@ def test_unpriced_model_requires_explicit_opt_in_price_policy_and_ceiling(
             output_usd_per_million_tokens=1.0,
         ),
         max_tokens=1,
-        max_estimated_request_dollars=0.000001,
-    )
-    with pytest.raises(TranslationConfigurationError, match="estimated OpenRouter"):
-        translator.translate(make_request())
-    assert calls == 0
-
-    translator = OpenRouterTranslator(
-        model="example/unpriced",
-        client=client,
-        allow_unpriced_model=True,
-        price_policy=ModelPricePolicy(
-            input_usd_per_million_tokens=1.0,
-            output_usd_per_million_tokens=1.0,
-        ),
-        max_tokens=1,
-        max_estimated_request_dollars=1.0,
     )
     translator.translate(make_request())
     assert calls == 1
+
+
+def make_review_request(*, two_items: bool = False) -> TranslationReviewRequest:
+    items = [
+        TranslationReviewItem(
+            region_id="p001-r0001",
+            source_text="Aを谷折りする",
+            draft_english="Valley-fold point A.",
+            preserve_tokens=["A"],
+            reading_order=1,
+            draft_confidence="high",
+            draft_needs_review=False,
+        )
+    ]
+    if two_items:
+        items.append(
+            TranslationReviewItem(
+                region_id="p001-r0002",
+                source_text="裏返す",
+                draft_english="Turn it over.",
+                reading_order=2,
+                draft_confidence="high",
+                draft_needs_review=False,
+            )
+        )
+    return TranslationReviewRequest(
+        items=items,
+        context=TranslationContext(
+            page_index=0,
+            step_number="3",
+            page_title="Basic folds",
+            preceding_text=["Begin with the colored side down."],
+            following_text=["Open the flap."],
+        ),
+        glossary=make_request().glossary,
+    )
+
+
+def review_outcome(
+    *,
+    region_id: str = "p001-r0001",
+    disposition: str = "accepted",
+    corrected_english: str | None = None,
+    severity: str = "info",
+    rationale: str | None = None,
+    critical_errors: list[dict[str, str]] | None = None,
+    failed: tuple[str, ...] = (),
+) -> dict[str, object]:
+    criteria = (
+        "source_meaning_preserved",
+        "fold_type_and_direction",
+        "reference_point_or_edge",
+        "layer_repetition_and_symmetry",
+        "measurements_and_labels_preserved",
+        "terminology_consistency",
+        "natural_concise_english",
+        "safe_region_length",
+    )
+    outcome: dict[str, object] = {
+        "region_id": region_id,
+        "critical_errors": critical_errors or [],
+        "disposition": disposition,
+        "corrected_english": corrected_english,
+        "severity": severity,
+        "category": "semantic",
+        "rationale": rationale,
+        "notes": None,
+    }
+    for name in criteria:
+        outcome[name] = {
+            "status": "fail" if name in failed else "pass",
+            "notes": None,
+        }
+    return outcome
+
+
+def openrouter_review_response(regions: list[dict[str, object]]) -> dict[str, Any]:
+    body = openrouter_response([model_result()])
+    body["choices"][0]["message"]["content"] = json.dumps(
+        {"regions": regions}, ensure_ascii=False
+    )
+    return body
+
+
+def test_review_request_is_text_only_zdr_and_strictly_schemad(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    captured: dict[str, object] = {}
+    clock = iter((4.0, 4.5))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["raw"] = request.content
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=openrouter_review_response(
+                [
+                    review_outcome(),
+                    review_outcome(
+                        region_id="p001-r0002",
+                        disposition="revised",
+                        corrected_english="Turn the model over.",
+                        severity="warning",
+                        rationale="the draft omitted the model",
+                    ),
+                ]
+            ),
+        )
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        monotonic=lambda: next(clock),
+    )
+    result = reviewer.review(make_review_request(two_items=True))
+
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    assert payload["provider"] == {
+        "zdr": True,
+        "require_parameters": True,
+        "sort": "throughput",
+        "max_price": {"prompt": 2.31, "completion": 7.26},
+    }
+    assert payload["temperature"] == 0.0
+    assert payload["stream"] is False
+    assert isinstance(payload["messages"][1]["content"], str)
+    assert b"image_url" not in captured["raw"]  # type: ignore[operator]
+    assert b"image_data_urls" not in captured["raw"]  # type: ignore[operator]
+    assert "image_data_urls" not in TranslationReviewRequest.model_fields
+    assert reviewer.allow_image_upload is False
+    system_prompt = payload["messages"][0]["content"]
+    assert DEFAULT_REVIEW_PROMPT_VERSION in system_prompt
+    for expected in (
+        "fold type and direction",
+        "reference point",
+        "layer counts",
+        "preserve tokens",
+        "terminology",
+        "concise English",
+        "length safe",
+    ):
+        assert expected in system_prompt
+    json_schema = payload["response_format"]["json_schema"]
+    assert json_schema["name"] == "origami_translation_review"
+    assert json_schema["strict"] is True
+    schema = json_schema["schema"]
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["regions"]
+    outcome_schema = schema["$defs"]["RegionReviewOutcome"]
+    assert outcome_schema["additionalProperties"] is False
+    assert set(outcome_schema["required"]) == set(outcome_schema["properties"])
+    prompt_request = json.loads(payload["messages"][1]["content"])
+    assert prompt_request["items"][0]["draft_english"] == "Valley-fold point A."
+    assert prompt_request["items"][0]["preserve_tokens"] == ["A"]
+    assert prompt_request["context"]["preceding_text"] == [
+        "Begin with the colored side down."
+    ]
+    assert set(prompt_request["glossary"][0]) == {
+        "english",
+        "normalized_variants",
+        "part_of_speech",
+        "source_term",
+    }
+
+    assert result.requested_region_ids == ["p001-r0001", "p001-r0002"]
+    assert [outcome.region_id for outcome in result.outcomes] == [
+        "p001-r0001",
+        "p001-r0002",
+    ]
+    assert result.outcomes[1].corrected_english == "Turn the model over."
+    assert result.outcomes[0].failed_criteria() == []
+    assert result.provenance.prompt_version == DEFAULT_REVIEW_PROMPT_VERSION
+    assert result.provenance.resolved_model == "example/resolved-model-2026-08"
+    assert result.cost == 0.0013
+    assert result.usage is not None
+    assert result.usage.total_tokens == 138
+    assert result.latency_seconds == 0.5
+
+
+def test_review_can_disable_zdr(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(200, json=openrouter_review_response([review_outcome()]))
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        zdr=False,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    reviewer.review(make_review_request())
+
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    assert payload["provider"]["zdr"] is False
+
+
+def test_review_requires_exact_region_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    regions: list[dict[str, object]] = []
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=openrouter_review_response(regions))
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    regions = [review_outcome()]
+    with pytest.raises(TranslationSchemaError, match=r"missing=\['p001-r0002'\]"):
+        reviewer.review(make_review_request(two_items=True))
+
+    regions = [review_outcome(), review_outcome(region_id="p001-r0003")]
+    with pytest.raises(TranslationSchemaError, match=r"extra=\['p001-r0003'\]"):
+        reviewer.review(make_review_request())
+
+    regions = [review_outcome(), review_outcome()]
+    with pytest.raises(TranslationSchemaError, match="duplicate region IDs"):
+        reviewer.review(make_review_request())
+
+
+def test_review_revision_must_repeat_every_preserve_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=openrouter_review_response(
+                [
+                    review_outcome(
+                        disposition="revised",
+                        corrected_english="Valley-fold the marked corner.",
+                        severity="error",
+                        rationale="clearer wording",
+                    )
+                ]
+            ),
+        )
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(TranslationSchemaError, match="omitted preserve tokens"):
+        reviewer.review(make_review_request())
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        review_outcome(rationale="accepted regions cannot explain themselves here"),
+        review_outcome(
+            disposition="revised", severity="warning", rationale="missing correction"
+        ),
+        review_outcome(
+            disposition="false_positive",
+            rationale="graphical",
+            corrected_english="not allowed",
+        ),
+        review_outcome(disposition="needs_review", severity="error"),
+        review_outcome(corrected_english="accepted regions carry no correction"),
+    ],
+)
+def test_review_outcomes_must_map_onto_a_revision_entry(
+    monkeypatch: pytest.MonkeyPatch, outcome: dict[str, object]
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=openrouter_review_response([outcome]))
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(TranslationSchemaError, match="schema validation"):
+        reviewer.review(make_review_request())
+
+
+def test_semantic_reviewer_never_dispatches_translation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=openrouter_review_response([review_outcome()]))
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(TranslationConfigurationError, match="only dispatches review"):
+        reviewer.translate(make_request())
+    assert calls == 0
+
+
+def test_review_estimate_matches_the_dispatched_payload_and_never_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["raw"] = request.content
+        return httpx.Response(200, json=openrouter_review_response([review_outcome()]))
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        max_tokens=MAX_OUTPUT_TOKENS,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    request = make_review_request()
+    estimate = reviewer.estimate_review_cost(request)
+    reviewer.review(request)
+
+    policy = PINNED_MODEL_PRICING[MODEL]
+    raw = captured["raw"]
+    assert isinstance(raw, bytes)
+    assert (
+        estimate
+        == (
+            len(raw) * policy.input_usd_per_million_tokens
+            + MAX_OUTPUT_TOKENS * policy.output_usd_per_million_tokens
+        )
+        / 1_000_000
+    )
+    assert estimate > 0.1

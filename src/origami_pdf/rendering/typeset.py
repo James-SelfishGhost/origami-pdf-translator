@@ -74,7 +74,9 @@ class TypesetConfig:
 
     def __post_init__(self) -> None:
         if self.minimum_font_size_pt < 6.0:
-            raise ValueError("minimum_font_size_pt must be at least the hard 6 pt default")
+            raise ValueError(
+                "minimum_font_size_pt must be at least the hard 6 pt default"
+            )
         if self.maximum_font_size_pt < self.minimum_font_size_pt:
             raise ValueError("maximum_font_size_pt must not be below the minimum")
         if self.font_size_step_pt <= 0:
@@ -413,12 +415,9 @@ def _layout_placement(
             min(placement.font_size_pt, source_height_font_cap_pt),
         )
     else:
-        maximum_size = min(
-            config.maximum_font_size_pt, source_height_font_cap_pt
-        )
+        maximum_size = min(config.maximum_font_size_pt, source_height_font_cap_pt)
         count = int(
-            (maximum_size - config.minimum_font_size_pt)
-            / config.font_size_step_pt
+            (maximum_size - config.minimum_font_size_pt) / config.font_size_step_pt
         )
         sizes = tuple(
             maximum_size - index * config.font_size_step_pt
@@ -598,25 +597,13 @@ def _reviewed_replacement_safe(
     lower_background = np.percentile(sample_values, 0.5, axis=0)
     upper_background = np.percentile(sample_values, 99.5, axis=0)
     background_consistent = np.all(
-        (
-            candidate
-            >= lower_background - config.background_color_tolerance
-        )
-        & (
-            candidate
-            <= upper_background + config.background_color_tolerance
-        ),
+        (candidate >= lower_background - config.background_color_tolerance)
+        & (candidate <= upper_background + config.background_color_tolerance),
         axis=2,
     )
     chroma = np.max(candidate, axis=2) - np.min(candidate, axis=2)
-    ruled_background_texture = (
-        (np.min(candidate, axis=2) >= 180) & (chroma <= 8)
-    )
-    unsafe = (
-        ~background_consistent
-        & ~ruled_background_texture
-        & ~own
-    )
+    ruled_background_texture = (np.min(candidate, axis=2) >= 180) & (chroma <= 8)
+    unsafe = ~background_consistent & ~ruled_background_texture & ~own
     return (
         np.count_nonzero(unsafe) / unsafe.size
         <= config.maximum_reviewed_background_outlier_fraction
@@ -630,14 +617,10 @@ def _source_height_font_cap(
     config: TypesetConfig,
 ) -> float:
     left, bottom, right, top = rectangle
-    usable_height = (
-        right - left if orientation == "vertical" else top - bottom
-    )
+    usable_height = right - left if orientation == "vertical" else top - bottom
     ascent, descent = pdfmetrics.getAscentDescent(font_name, 1.0)
     raw_cap = usable_height / (ascent - descent)
-    stepped_cap = (
-        int(raw_cap / config.font_size_step_pt) * config.font_size_step_pt
-    )
+    stepped_cap = int(raw_cap / config.font_size_step_pt) * config.font_size_step_pt
     return max(config.minimum_font_size_pt, stepped_cap)
 
 
@@ -680,9 +663,7 @@ def _fit_layout(
                 source_height_font_cap_pt=source_height_font_cap_pt,
                 rectangle=rectangle,
                 alignment=placement.alignment,
-                rotation_degrees=(
-                    -90 if placement.orientation == "vertical" else 0
-                ),
+                rotation_degrees=(-90 if placement.orientation == "vertical" else 0),
             )
     return None
 
@@ -724,15 +705,9 @@ def _expanded_horizontal_layout(
         return None
     height_px, width_px = own_source_mask.shape
     left, bottom, right, top = rectangle
-    left_px = max(
-        0, _floor_pixel_edge(left / page_width * width_px)
-    )
-    right_px = min(
-        width_px, _ceil_pixel_edge(right / page_width * width_px)
-    )
-    top_px = max(
-        0, _floor_pixel_edge((1.0 - top / page_height) * height_px)
-    )
+    left_px = max(0, _floor_pixel_edge(left / page_width * width_px))
+    right_px = min(width_px, _ceil_pixel_edge(right / page_width * width_px))
+    top_px = max(0, _floor_pixel_edge((1.0 - top / page_height) * height_px))
     bottom_px = min(
         height_px,
         _ceil_pixel_edge((1.0 - bottom / page_height) * height_px),
@@ -809,9 +784,7 @@ def _expanded_horizontal_layout(
     maximum_horizontal_added = min(
         maximum_horizontal_px, left_capacity + right_capacity
     )
-    maximum_vertical_added = min(
-        maximum_vertical_px, top_capacity + bottom_capacity
-    )
+    maximum_vertical_added = min(maximum_vertical_px, top_capacity + bottom_capacity)
     base_height_pt = top - bottom
     for font_size in sizes:
         ascent, descent = pdfmetrics.getAscentDescent(font_name, font_size)
@@ -823,23 +796,15 @@ def _expanded_horizontal_layout(
             candidate_left_px = left_px - left_added
             candidate_right_px = right_px + right_added
             available_width = (
-                candidate_right_px - candidate_left_px
-            ) / width_px * page_width
-            lines = _wrap_text(
-                placement.english, available_width, font_name, font_size
+                (candidate_right_px - candidate_left_px) / width_px * page_width
             )
+            lines = _wrap_text(placement.english, available_width, font_name, font_size)
             if lines is None:
                 continue
             text_height = ascent - descent + leading * (len(lines) - 1)
             required_vertical_px = max(
                 0,
-                int(
-                    np.ceil(
-                        (text_height - base_height_pt)
-                        / page_height
-                        * height_px
-                    )
-                ),
+                int(np.ceil((text_height - base_height_pt) / page_height * height_px)),
             )
             for vertical_added in range(
                 required_vertical_px, maximum_vertical_added + 1
@@ -986,9 +951,7 @@ def _candidate_expansion_safe(
     pixels = source_pixels[top:bottom, left:right][outside_source]
     if not len(pixels):
         return True
-    differences = np.max(
-        np.abs(pixels.astype(np.int16) - local_background), axis=1
-    )
+    differences = np.max(np.abs(pixels.astype(np.int16) - local_background), axis=1)
     foreground_fraction = float(
         np.count_nonzero(differences > config.background_color_tolerance)
     ) / len(differences)
@@ -1085,7 +1048,9 @@ def _load_source_pixels(
             cleaned_opened.load()
             cleaned_size = cleaned_opened.size
     except Exception as error:
-        raise TypesettingError(f"cannot read source or cleaned image: {error}") from error
+        raise TypesettingError(
+            f"cannot read source or cleaned image: {error}"
+        ) from error
     if source.size != cleaned_size:
         raise PlacementGeometryError(
             "source and cleaned images must have identical pixel dimensions"
@@ -1100,9 +1065,7 @@ def _derive_source_colors(
     config: TypesetConfig,
     region_id: str,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    mask_image = Image.fromarray(
-        own_source_mask.astype(np.uint8) * 255, mode="L"
-    )
+    mask_image = Image.fromarray(own_source_mask.astype(np.uint8) * 255, mode="L")
     ring_image = max_filter_l_mask(
         mask_image, config.background_sample_margin_px * 2 + 1
     )
@@ -1115,9 +1078,7 @@ def _derive_source_colors(
         )
     background = np.median(samples.astype(np.int16), axis=0)
     region_pixels = source_pixels[own_source_mask]
-    differences = np.max(
-        np.abs(region_pixels.astype(np.int16) - background), axis=1
-    )
+    differences = np.max(np.abs(region_pixels.astype(np.int16) - background), axis=1)
     cutoff = max(
         config.source_ink_minimum_delta,
         float(np.percentile(differences, config.source_ink_extreme_percentile)),
@@ -1142,6 +1103,7 @@ def _derive_source_colors(
         ),
     )
 
+
 def _adjust_text_contrast(
     text_rgb: tuple[int, int, int],
     background_rgb: tuple[int, int, int],
@@ -1161,13 +1123,8 @@ def _adjust_text_contrast(
         candidate = cast(
             tuple[int, int, int],
             tuple(
-                round(
-                    source_channel
-                    + (target_channel - source_channel) * step / 255
-                )
-                for source_channel, target_channel in zip(
-                    text_rgb, target, strict=True
-                )
+                round(source_channel + (target_channel - source_channel) * step / 255)
+                for source_channel, target_channel in zip(text_rgb, target, strict=True)
             ),
         )
         if _contrast_ratio(candidate, background_rgb) >= minimum_ratio:
@@ -1186,18 +1143,13 @@ def _contrast_ratio(
             else ((channel / 255 + 0.055) / 1.055) ** 2.4
             for channel in color
         ]
-        return (
-            0.2126 * channels[0]
-            + 0.7152 * channels[1]
-            + 0.0722 * channels[2]
-        )
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
 
     lighter, darker = sorted(
         (luminance(first), luminance(second)),
         reverse=True,
     )
     return (lighter + 0.05) / (darker + 0.05)
-
 
 
 def _marker_pixel_mask(

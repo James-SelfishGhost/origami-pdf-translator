@@ -268,6 +268,7 @@ def _fake_hf_snapshot(cache: Path, repo_id: str, content: bytes) -> tuple[str, s
     (snapshot / "model.safetensors").symlink_to(repo_dir / "blobs" / digest)
     return revision, digest
 
+
 def test_huggingface_weight_rejects_cache_escape_and_hashes_actual_bytes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -304,7 +305,6 @@ def test_huggingface_weight_rejects_symlinked_ref(
     monkeypatch.setenv("HF_HUB_CACHE", str(cache))
 
     assert huggingface_weight("acme/linked", name="linked", license=None) is None
-
 
 
 @pytest.mark.parametrize("variable", ["HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME"])
@@ -405,6 +405,7 @@ def test_yomitoku_records_weight_provenance_and_explicit_misses(
     assert backend.metadata.details["config.text_recognizer.dynamic_width"] is True
     assert backend.metadata.details["config.text_recognizer.batch_bucketing"] is False
 
+
 def test_yomitoku_does_not_cache_analyzer_when_provenance_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -439,7 +440,6 @@ def test_yomitoku_does_not_cache_analyzer_when_provenance_fails(
 
     assert constructions == 2
     assert backend._analyzer is None
-
 
 
 def test_yomitoku_table_cells_are_normalized_not_dropped(

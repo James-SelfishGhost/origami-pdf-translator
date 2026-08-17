@@ -115,9 +115,7 @@ def write_empty_raster_ocr(path: Path) -> None:
     )
 
 
-def write_stub_typeset_result(
-    output: Path, placements: object
-) -> TypesetResult:
+def write_stub_typeset_result(output: Path, placements: object) -> TypesetResult:
     placement_tuple = tuple(placements)  # type: ignore[arg-type]
     output.write_bytes(b"final")
     return TypesetResult(
@@ -133,9 +131,7 @@ def write_stub_typeset_result(
                 background_rgb=(255, 255, 255),
                 source_height_font_cap_pt=12.0,
                 orientation=placement.orientation,
-                rotation_degrees=(
-                    -90 if placement.orientation == "vertical" else 0
-                ),
+                rotation_degrees=(-90 if placement.orientation == "vertical" else 0),
                 replacement_box=NormalizedBox(
                     left=placement.polygon.bounds[0],
                     top=placement.polygon.bounds[1],
@@ -217,9 +213,7 @@ def test_clean_typeset_assemble_reopen_and_audit(tmp_path: Path) -> None:
         cleaned_image,
         config=CleanupConfig(feather_margin_px=2, sample_margin_px=10),
     )
-    result = typeset_page(
-        source_image, cleaned_image, [placement], page_pdf, 240, 120
-    )
+    result = typeset_page(source_image, cleaned_image, [placement], page_pdf, 240, 120)
     assemble_pdf([page_pdf], assembled_pdf)
 
     reopened = PdfReader(assembled_pdf, strict=True)
@@ -330,7 +324,6 @@ def test_assembly_preserves_input_order_and_page_boxes(tmp_path: Path) -> None:
     )
 
 
-
 def test_assembly_normalizes_read_only_metadata_without_changing_pages(
     tmp_path: Path,
 ) -> None:
@@ -388,6 +381,7 @@ def test_assembly_rejects_unsafe_metadata(
             tmp_path / "unsafe-metadata.pdf",
             metadata=metadata,  # type: ignore[arg-type]
         )
+
 
 def test_japanese_unicode_residue_is_detected_in_generated_pdf(tmp_path: Path) -> None:
     output = tmp_path / "japanese.pdf"
@@ -654,9 +648,7 @@ def test_mixed_page_preserves_false_positive_pixels_and_excludes_its_mask(
         needs_review=False,
         review=SimpleNamespace(
             status="false_positive",
-            findings=(
-                SimpleNamespace(message="The crop shows a diagram marker."),
-            ),
+            findings=(SimpleNamespace(message="The crop shows a diagram marker."),),
         ),
     )
     translation = SimpleNamespace(
@@ -713,7 +705,8 @@ def test_mixed_page_preserves_false_positive_pixels_and_excludes_its_mask(
             placement.region_id for placement in placement_tuple
         )
         protected_region_ids.extend(
-            region.region_id for region in protected_regions  # type: ignore[union-attr]
+            region.region_id
+            for region in protected_regions  # type: ignore[union-attr]
         )
         return write_stub_typeset_result(Path(output), placement_tuple)
 
@@ -767,13 +760,15 @@ def test_mixed_page_preserves_false_positive_pixels_and_excludes_its_mask(
         Disposition.TRANSLATED,
         Disposition.FALSE_POSITIVE,
     ]
-    with Image.open(source_image) as source, Image.open(
-        artifact.cleaned_image
-    ) as cleaned:
+    with (
+        Image.open(source_image) as source,
+        Image.open(artifact.cleaned_image) as cleaned,
+    ):
         false_positive_box = (65, 65, 91, 91)
-        assert source.crop(false_positive_box).tobytes() == cleaned.crop(
-            false_positive_box
-        ).tobytes()
+        assert (
+            source.crop(false_positive_box).tobytes()
+            == cleaned.crop(false_positive_box).tobytes()
+        )
 
 
 # The detector clips its polygon at pixel 90, leaving the trailing glyph's four
@@ -825,13 +820,21 @@ def build_clipped_glyph_page(
         needs_review=False,
         review=SimpleNamespace(status="accepted"),
     )
-    regions = (clipped_region,) if extra_region is None else (
-        clipped_region,
-        extra_region,
+    regions = (
+        (clipped_region,)
+        if extra_region is None
+        else (
+            clipped_region,
+            extra_region,
+        )
     )
-    results = (clipped_result,) if extra_result is None else (
-        clipped_result,
-        extra_result,
+    results = (
+        (clipped_result,)
+        if extra_result is None
+        else (
+            clipped_result,
+            extra_result,
+        )
     )
     ocr_page = SimpleNamespace(
         document_id=document_id,
@@ -958,9 +961,10 @@ def test_reviewed_cleanup_override_erases_only_the_clipped_source_glyph(
         erased = cleaned.convert("RGB").crop(CLIPPED_GLYPH_BOX)
     assert int(np.asarray(erased)[:, :, 0].min()) >= 150
 
-    with Image.open(source_image) as source, Image.open(
-        with_override.cleaned_image
-    ) as cleaned:
+    with (
+        Image.open(source_image) as source,
+        Image.open(with_override.cleaned_image) as cleaned,
+    ):
         untouched = (100, 0, 200, 100)
         assert source.crop(untouched).tobytes() == cleaned.crop(untouched).tobytes()
 
@@ -1053,7 +1057,9 @@ def test_cleanup_override_rejects_geometry_it_does_not_own() -> None:
             marker=None,
         )
 
-    with pytest.raises(ValueError, match=r"overlaps other OCR regions: \['neighbour'\]"):
+    with pytest.raises(
+        ValueError, match=r"overlaps other OCR regions: \['neighbour'\]"
+    ):
         _validate_cleanup_override(
             region,
             NormalizedBox(left=0.2, top=0.3, right=0.52, bottom=0.7),
@@ -1122,25 +1128,15 @@ def test_cleanup_override_rejects_expansion_past_the_cap_on_every_edge() -> None
         polygon=rectangle(left, top, right, bottom),
     )
     beyond_cap = {
-        "left": NormalizedBox(
-            left=left - 0.03, top=top, right=right, bottom=bottom
-        ),
-        "top": NormalizedBox(
-            left=left, top=top - 0.03, right=right, bottom=bottom
-        ),
-        "right": NormalizedBox(
-            left=left, top=top, right=right + 0.03, bottom=bottom
-        ),
-        "bottom": NormalizedBox(
-            left=left, top=top, right=right, bottom=bottom + 0.03
-        ),
+        "left": NormalizedBox(left=left - 0.03, top=top, right=right, bottom=bottom),
+        "top": NormalizedBox(left=left, top=top - 0.03, right=right, bottom=bottom),
+        "right": NormalizedBox(left=left, top=top, right=right + 0.03, bottom=bottom),
+        "bottom": NormalizedBox(left=left, top=top, right=right, bottom=bottom + 0.03),
     }
 
     for edge, box in beyond_cap.items():
         with pytest.raises(ValueError) as failure:
-            _validate_cleanup_override(
-                region, box, other_bounds={}, marker=None
-            )
+            _validate_cleanup_override(region, box, other_bounds={}, marker=None)
         message = str(failure.value)
         assert "expands the original OCR polygon by more than 0.025 normalized" in (
             message
@@ -1350,9 +1346,10 @@ def test_reviewed_exclusions_preserve_a_fold_symbol_and_a_leader_line(
         },
     )
 
-    with Image.open(source_image) as source, Image.open(
-        preserved.cleaned_image
-    ) as cleaned:
+    with (
+        Image.open(source_image) as source,
+        Image.open(preserved.cleaned_image) as cleaned,
+    ):
         source_rgb = source.convert("RGB")
         cleaned_rgb = cleaned.convert("RGB")
         assert (
@@ -1402,8 +1399,7 @@ def test_reviewed_exclusions_preserve_a_fold_symbol_and_a_leader_line(
     assert placement.replacement_box_override is None
     assert preserved.placements[0].polygon.bounds == DIAGRAM_REGION_BOUNDS
     assert (
-        preserved.placements[0].replacement_box
-        == erased.placements[0].replacement_box
+        preserved.placements[0].replacement_box == erased.placements[0].replacement_box
     )
 
 
@@ -1425,9 +1421,7 @@ def test_replacement_and_cleanup_boxes_never_imply_a_cleanup_exclusion(
             "fold": NormalizedBox(left=0.11, top=0.22, right=0.45, bottom=0.55)
         },
         cleanup_overrides={
-            "fold": NormalizedBox(
-                left=left, top=top, right=right + 0.01, bottom=bottom
-            )
+            "fold": NormalizedBox(left=left, top=top, right=right + 0.01, bottom=bottom)
         },
     )
 
@@ -1560,9 +1554,7 @@ def test_a_reviewed_exclusion_keeps_replacement_text_off_its_pixels(
         page_index=0,
         polygon=normalized_box_polygon(exclusion_box),
     )
-    cleanup_region = CleanupRegion.from_source(
-        region, excluded_boxes=(exclusion_box,)
-    )
+    cleanup_region = CleanupRegion.from_source(region, excluded_boxes=(exclusion_box,))
     clean_page(source, [cleanup_region], cleaned)
 
     unprotected = typeset_page(
@@ -2065,9 +2057,7 @@ def test_reviewed_replacement_box_relocates_text_only_over_verified_background(
     )
 
     assert result.placements[0].replacement_box == reviewed_box
-    assert "mountain" in (
-        PdfReader(result.output_pdf).pages[0].extract_text() or ""
-    )
+    assert "mountain" in (PdfReader(result.output_pdf).pages[0].extract_text() or "")
 
     unsafe = image.copy()
     ImageDraw.Draw(unsafe).line((180, 42, 180, 77), fill="black", width=2)
@@ -2225,29 +2215,17 @@ def test_resolved_layout_audits_minimum_size_and_protected_overlap() -> None:
         text_rgb=(0, 0, 0),
         background_rgb=(255, 255, 255),
         source_height_font_cap_pt=6.0,
-        replacement_box=NormalizedBox(
-            left=0.1, top=0.1, right=0.2, bottom=0.2
-        ),
+        replacement_box=NormalizedBox(left=0.1, top=0.1, right=0.2, bottom=0.2),
     )
-    assert (
-        audit_minimum_font_size([undersized]).status is AuditStatus.FAIL
-    )
+    assert audit_minimum_font_size([undersized]).status is AuditStatus.FAIL
     protected = SourcePolygon(
         region_id="landmark",
         page_index=0,
         polygon=rectangle(0.15, 0.15, 0.25, 0.25),
     )
-    assert (
-        audit_protected_overlap([undersized], [protected]).status
-        is AuditStatus.FAIL
-    )
-    separate = protected.model_copy(
-        update={"polygon": rectangle(0.3, 0.3, 0.4, 0.4)}
-    )
-    assert (
-        audit_protected_overlap([undersized], [separate]).status
-        is AuditStatus.PASS
-    )
+    assert audit_protected_overlap([undersized], [protected]).status is AuditStatus.FAIL
+    separate = protected.model_copy(update={"polygon": rectangle(0.3, 0.3, 0.4, 0.4)})
+    assert audit_protected_overlap([undersized], [separate]).status is AuditStatus.PASS
 
 
 def test_visual_integrity_uses_only_cleanup_and_replacement_mask_classes(
@@ -2279,9 +2257,7 @@ def test_visual_integrity_uses_only_cleanup_and_replacement_mask_classes(
         page_index=0,
         polygon=rectangle(0.15, 0.15, 0.25, 0.25),
     )
-    replacement_box = NormalizedBox(
-        left=0.65, top=0.65, right=0.75, bottom=0.75
-    )
+    replacement_box = NormalizedBox(left=0.65, top=0.65, right=0.75, bottom=0.75)
 
     assert (
         audit_visual_integrity(
@@ -2318,9 +2294,7 @@ def test_typeset_clip_contains_antialiasing_and_two_pixel_leak_still_fails(
         100,
         config=TypesetConfig(padding_pt=0),
     )
-    replacement_boxes = [
-        resolved.replacement_box for resolved in result.placements
-    ]
+    replacement_boxes = [resolved.replacement_box for resolved in result.placements]
     assert (
         audit_visual_integrity(source, output, [], replacement_boxes).status
         is AuditStatus.PASS
@@ -2360,10 +2334,7 @@ def test_horizontal_text_wraps_via_verified_vertical_growth(
     region = SourcePolygon(region_id="wrapped", page_index=0, polygon=polygon)
     mask = Image.new("L", image.size, 0)
     ImageDraw.Draw(mask).polygon(
-        [
-            (round(point.x * 299), round(point.y * 199))
-            for point in polygon.points
-        ],
+        [(round(point.x * 299), round(point.y * 199)) for point in polygon.points],
         fill=255,
     )
     image.paste("black", mask=mask)
@@ -2397,11 +2368,10 @@ def test_horizontal_text_wraps_via_verified_vertical_growth(
     assert resolved.replacement_box.bottom > polygon.bounds[3]
     assert resolved.replacement_box.top > 0.35
     assert resolved.replacement_box.bottom < 0.65
-    assert " ".join(
-        (PdfReader(output).pages[0].extract_text() or "").split()
-    ) == "hidden valley fold line"
-
-
+    assert (
+        " ".join((PdfReader(output).pages[0].extract_text() or "").split())
+        == "hidden valley fold line"
+    )
 
 
 def test_vertical_growth_stops_at_diagram_ink(tmp_path: Path) -> None:
@@ -2415,10 +2385,7 @@ def test_vertical_growth_stops_at_diagram_ink(tmp_path: Path) -> None:
     region = SourcePolygon(region_id="blocked", page_index=0, polygon=polygon)
     mask = Image.new("L", image.size, 0)
     ImageDraw.Draw(mask).polygon(
-        [
-            (round(point.x * 299), round(point.y * 199))
-            for point in polygon.points
-        ],
+        [(round(point.x * 299), round(point.y * 199)) for point in polygon.points],
         fill=255,
     )
     image.paste("black", mask=mask)
@@ -2670,15 +2637,13 @@ def test_marker_component_is_excluded_from_cleanup_and_evidence_persists(
     assert marker.component_bbox_px[0] <= 37
     assert marker.component_bbox_px[2] <= 51
     assert marker.component_pixel_count > marker.saturated_pixel_count
-    cleanup_region = CleanupRegion.from_source(
-        region, excluded_boxes=(marker.box,)
-    )
+    cleanup_region = CleanupRegion.from_source(region, excluded_boxes=(marker.box,))
     clean_page(source, [cleanup_region], cleaned)
     marker_bounds = marker.component_bbox_px
     with Image.open(source) as before, Image.open(cleaned) as after:
-        assert before.crop(marker_bounds).tobytes() == after.crop(
-            marker_bounds
-        ).tobytes()
+        assert (
+            before.crop(marker_bounds).tobytes() == after.crop(marker_bounds).tobytes()
+        )
 
     inferred_image = Image.new("RGB", (200, 100), "white")
     inferred_draw = ImageDraw.Draw(inferred_image)
@@ -2759,9 +2724,7 @@ def test_exact_half_open_marker_edge_allows_adjacency_but_not_one_pixel_overlap(
         component_pixel_count=80,
         evidence="image_inferred",
     )
-    cleanup_region = CleanupRegion.from_source(
-        region, excluded_boxes=(marker.box,)
-    )
+    cleanup_region = CleanupRegion.from_source(region, excluded_boxes=(marker.box,))
     clean_page(source, [cleanup_region], cleaned)
     result = typeset_page(
         source,
@@ -2780,10 +2743,7 @@ def test_exact_half_open_marker_edge_allows_adjacency_but_not_one_pixel_overlap(
     )
     resolved = result.placements[0]
     assert resolved.replacement_box.right <= marker.box.left
-    assert (
-        audit_protected_overlap(result.placements, []).status
-        is AuditStatus.PASS
-    )
+    assert audit_protected_overlap(result.placements, []).status is AuditStatus.PASS
 
     leaking = resolved.model_copy(
         update={
@@ -2856,12 +2816,7 @@ def test_reviewed_relocation_preserves_an_inferred_source_marker(
 
     assert Image.open(cleaned).getpixel((84, 48)) == (105, 35, 45)
     assert result.placements[0].protected_marker == marker
-    assert (
-        audit_protected_overlap(result.placements, []).status
-        is AuditStatus.PASS
-    )
-
-
+    assert audit_protected_overlap(result.placements, []).status is AuditStatus.PASS
 
 
 @pytest.mark.parametrize("marker_right", (24, 33))
@@ -2918,9 +2873,7 @@ def test_marker_edge_round_trip_is_exact_at_non_unit_pdf_scale(
         *page_size,
     )
     resolved = result.placements[0]
-    replacement_bounds = normalized_box_pixel_bounds(
-        size, resolved.replacement_box
-    )
+    replacement_bounds = normalized_box_pixel_bounds(size, resolved.replacement_box)
     assert replacement_bounds[0] == marker_right
     assert audit_protected_overlap([resolved], []).status is AuditStatus.PASS
 
@@ -3239,9 +3192,10 @@ def test_reviewed_marker_cleanup_window_erases_only_the_trapped_glyph_sliver(
     assert captured["placements"][0].alignment == "right"
     assert reopened.dispositions[0].disposition is Disposition.TRANSLATED
 
-    with Image.open(source_image) as source, Image.open(
-        reopened.cleaned_image
-    ) as cleaned:
+    with (
+        Image.open(source_image) as source,
+        Image.open(reopened.cleaned_image) as cleaned,
+    ):
         source_rgb = source.convert("RGB")
         cleaned_rgb = cleaned.convert("RGB")
         component = SLIVER_MARKER.component_bbox_px
@@ -3266,9 +3220,7 @@ def test_reviewed_marker_cleanup_window_erases_only_the_trapped_glyph_sliver(
         SLIVER_BODY_ROWS[0] : SLIVER_BODY_ROWS[1],
         SLIVER_BODY_COLUMNS[0] : SLIVER_BODY_COLUMNS[1],
     ]
-    assert np.array_equal(
-        body, np.full(body.shape, SLIVER_PAGE_WHITE, dtype=np.uint8)
-    )
+    assert np.array_equal(body, np.full(body.shape, SLIVER_PAGE_WHITE, dtype=np.uint8))
     assert int(changed.sum()) == body.shape[0] * body.shape[1] + 21
 
 

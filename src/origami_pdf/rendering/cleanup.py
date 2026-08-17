@@ -156,9 +156,7 @@ def _cleanup_mask(size: tuple[int, int], region: CleanupRegion) -> Image.Image:
     return mask
 
 
-def _normalized_box_mask(
-    size: tuple[int, int], box: NormalizedBox
-) -> Image.Image:
+def _normalized_box_mask(size: tuple[int, int], box: NormalizedBox) -> Image.Image:
     mask = Image.new("L", size, 0)
     left, top, right, bottom = normalized_box_pixel_bounds(size, box)
     ImageDraw.Draw(mask).rectangle(
@@ -168,16 +166,16 @@ def _normalized_box_mask(
     return mask
 
 
-def _excluded_boxes_mask(
-    size: tuple[int, int], region: CleanupRegion
-) -> Image.Image:
+def _excluded_boxes_mask(size: tuple[int, int], region: CleanupRegion) -> Image.Image:
     excluded = Image.new("L", size, 0)
     for box in region.excluded_boxes:
         excluded = ImageChops.lighter(excluded, _normalized_box_mask(size, box))
     return excluded
 
 
-def _coerce_cleanup_region(region: CleanupRegion | SourcePolygon | Any) -> CleanupRegion:
+def _coerce_cleanup_region(
+    region: CleanupRegion | SourcePolygon | Any,
+) -> CleanupRegion:
     if isinstance(region, CleanupRegion):
         return region
     return CleanupRegion.from_source(coerce_source_polygon(region))

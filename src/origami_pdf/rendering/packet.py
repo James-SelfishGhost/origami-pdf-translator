@@ -9,17 +9,12 @@ failure is raised.
 
 from __future__ import annotations
 
-import html
-import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
-from urllib.parse import quote
 
 from pydantic import Field, field_validator, model_validator
-from pypdf import PdfReader
 
 from origami_pdf.manifest import (
     NonEmptyString,
@@ -28,7 +23,6 @@ from origami_pdf.manifest import (
     atomic_write_bytes,
     atomic_write_json,
 )
-from origami_pdf.ocr import OCRPage, read_ocr_page
 from origami_pdf.progress import (
     PROGRESS_ARTIFACT_NAME,
     Clock,
@@ -36,7 +30,6 @@ from origami_pdf.progress import (
     RunProgressState,
     create_progress,
     finalize_progress,
-    relative_artifact_path,
     update_page_progress,
     utc_now,
     write_progress,
@@ -45,23 +38,52 @@ from origami_pdf.run import sha256_file
 from origami_pdf.translation import (
     TranslationArtifact,
     TranslationRevisionFile,
-    TranslationScorecard,
-    audit_translation_scorecard,
-    read_translation_scorecard,
 )
 
 from .assembly import AssemblyError, assemble_pdf
 from .audit import (
-    _JAPANESE_PATTERN,
     AuditCheck,
     AuditReport,
     AuditStatus,
-    _normalize_whitespace,
     audit_japanese_residue,
     audit_page_boxes,
     audit_readability,
 )
 from .models import Disposition, NormalizedBox, RegionDisposition, boxes_overlap
+from .proof_aggregate import (
+    LoadedPage,
+    PageResolution,
+    ResolvedPage,
+    aggregate_page_check,
+    box_text,
+    boxes_text,
+    candidate,
+    check_passed,
+    correction_provenance_check,
+    effective_pages,
+    inputs_check,
+    link,
+    load_page,
+    page_correction_problems,
+    page_input_drift,
+    page_input_paths,
+    page_order_check,
+    page_proof_check,
+    proof_output_drift,
+    proof_status,
+    raster_residue_check,
+    read_bounded,
+    region_coverage_check,
+    reject_output_collisions,
+    relative_progress_artifact,
+    renamed,
+    reproducibility_check,
+    residue_region_ids,
+    residue_waiver_check,
+    resolve_page_inputs,
+    searchability_check,
+    text,
+)
 from .typeset import TypesetConfig
 from .workflow import PageProofArtifact, ProofAuditError, render_page_proof
 
@@ -73,13 +95,6 @@ PACKET_PDF_NAME = "packet.translated.pdf"
 PACKET_SOURCE_PDF_NAME = "packet.source-reference.pdf"
 
 _MAX_PACKET_JSON_BYTES = 4 * 1024 * 1024
-
-_RASTER_RESIDUE_CHECK = "raster_japanese_residue"
-# Only a raster residue *finding* is ever waivable. Every other way that page
-# check can fail -- post-clean OCR that cannot be read, or post-clean OCR that
-# does not belong to the rendered page -- must keep failing, so a waiver is bound
-# to this exact finding message produced by audit_raster_japanese_residue.
-_RASTER_RESIDUE_FINDING = "raster OCR found Japanese residue:"
 
 
 class PacketPageInput(StrictModel):
@@ -381,12 +396,10 @@ class PacketArtifact(StrictModel):
         if self.status is not packet_status(self.checks):
             raise ValueError("packet status must be derived from its blocking checks")
         if self.status is AuditStatus.PASS:
-            effective = _effective_pages(
+            effective = effective_pages(
                 self.pages,
                 self.residue_waivers,
-                waivers_validated=_check_passed(
-                    self.checks, "packet_residue_waivers"
-                ),
+                waivers_validated=check_passed(self.checks, "packet_residue_waivers"),
             )
             unproven = [
                 page.page_index + 1
@@ -436,65 +449,6 @@ class PacketError(RuntimeError):
         )
 
 
-@dataclass(frozen=True, slots=True)
-class _ResolvedPage:
-    """Existing, hashed input paths for one packet page."""
-
-    page_index: int
-    source_image: Path
-    ocr_json: Path
-    translation_json: Path
-    revision_json: Path
-    scorecard_json: Path
-    post_clean_ocr_json: Path | None
-    declared_post_clean_ocr: str | None
-    source_image_sha256: str
-    ocr_sha256: str
-    translation_sha256: str
-    revision_sha256: str
-    scorecard_sha256: str
-    post_clean_ocr_sha256: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class _PageResolution:
-    """One packet page's hashed inputs, or exactly why they are unusable.
-
-    ``declared`` holds every input path the spec named for this page, made
-    absolute without requiring it to exist, so a page that cannot be read still
-    guards its own paths against being written by a packet output.
-    """
-
-    page_index: int
-    source_image: Path
-    declared: tuple[Path, ...]
-    resolved: _ResolvedPage | None
-    error: str | None
-
-    def failure(self) -> str:
-        """The exact reason these inputs are unusable, never blank."""
-
-        return self.error or "page inputs could not be resolved"
-
-
-@dataclass(frozen=True, slots=True)
-class _LoadedPage:
-    """Strictly validated, identity-checked models for one packet page."""
-
-    ocr_page: OCRPage
-    translation: TranslationArtifact
-    revision: TranslationRevisionFile
-    scorecard: TranslationScorecard
-
-
-@dataclass(frozen=True, slots=True)
-class _EffectivePages:
-    """Every page's status once validated exact residue waivers are applied."""
-
-    statuses: Mapping[int, AuditStatus]
-    waived: Mapping[int, tuple[str, ...]]
-
-
 def read_packet_build_spec(path: Path) -> PacketBuildSpec:
     """Read one bounded, strictly validated packet specification."""
 
@@ -516,11 +470,7 @@ def read_packet_artifact(path: Path) -> PacketArtifact:
 def packet_status(checks: Sequence[AuditCheck]) -> AuditStatus:
     """Fail on any blocking failure, block on any unproven blocking check."""
 
-    if any(check.blocking and check.status is AuditStatus.FAIL for check in checks):
-        return AuditStatus.FAIL
-    if any(check.blocking and check.status is not AuditStatus.PASS for check in checks):
-        return AuditStatus.BLOCKED
-    return AuditStatus.PASS
+    return proof_status(checks)
 
 
 def audit_packet_page_order(
@@ -528,53 +478,8 @@ def audit_packet_page_order(
 ) -> AuditCheck:
     """Verify each assembled position carries exactly its own source page English."""
 
-    try:
-        texts = _packet_page_texts(Path(packet_pdf))
-    except Exception as error:  # noqa: BLE001 -- parser failures are audit results
-        return AuditCheck(
-            name="packet_page_order",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message=f"cannot extract assembled packet text: {error}",
-        )
-    if len(texts) != len(expected):
-        return AuditCheck(
-            name="packet_page_order",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message=(
-                f"assembled packet has {len(texts)} pages; "
-                f"the packet declares {len(expected)}"
-            ),
-        )
-    problems: list[str] = []
-    for position, (text, page) in enumerate(zip(texts, expected, strict=True)):
-        normalized = _normalize_whitespace(text)
-        missing = [
-            english
-            for english in page.english
-            if _normalize_whitespace(english) not in normalized
-        ]
-        if missing:
-            problems.append(
-                f"position {position + 1} does not carry source page "
-                f"{page.page_index + 1} English: {sorted(missing)}"
-            )
-    if problems:
-        return AuditCheck(
-            name="packet_page_order",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message="assembled packet order is wrong: " + "; ".join(problems),
-        )
-    return AuditCheck(
-        name="packet_page_order",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=(
-            f"all {len(expected)} assembled positions carry their own source page "
-            "English in packet order"
-        ),
+    return page_order_check(
+        packet_pdf, expected, name="packet_page_order", label="packet"
     )
 
 
@@ -583,42 +488,8 @@ def audit_packet_searchability(
 ) -> AuditCheck:
     """Verify every assembled page that replaced text yields selectable English."""
 
-    try:
-        texts = _packet_page_texts(Path(packet_pdf))
-    except Exception as error:  # noqa: BLE001 -- parser failures are audit results
-        return AuditCheck(
-            name="packet_searchability",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message=f"cannot extract assembled packet text: {error}",
-        )
-    if len(texts) != len(expected):
-        return AuditCheck(
-            name="packet_searchability",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message=(
-                f"assembled packet has {len(texts)} pages; "
-                f"the packet declares {len(expected)}"
-            ),
-        )
-    silent = [
-        page.page_index + 1
-        for text, page in zip(texts, expected, strict=True)
-        if page.english and not _normalize_whitespace(text)
-    ]
-    if silent:
-        return AuditCheck(
-            name="packet_searchability",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message=f"no English is selectable on source pages: {silent}",
-        )
-    return AuditCheck(
-        name="packet_searchability",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=f"English is selectable on all {len(expected)} assembled pages",
+    return searchability_check(
+        packet_pdf, expected, name="packet_searchability", label="packet"
     )
 
 
@@ -629,51 +500,12 @@ def audit_packet_residue_waivers(
 ) -> AuditCheck:
     """Verify every residue waiver names real, exactly hashed, observed residue."""
 
-    if not waivers:
-        return AuditCheck(
-            name="packet_residue_waivers",
-            status=AuditStatus.PASS,
-            blocking=True,
-            message="no residue waivers were declared",
-        )
-    pages = set(packet_page_indexes)
-    by_page = {item.page_index: item for item in evidence}
-    problems: list[str] = []
-    for waiver in waivers:
-        label = f"page {waiver.page_index + 1} region {waiver.region_id!r}"
-        if waiver.page_index not in pages:
-            problems.append(f"{label} is outside the packet")
-            continue
-        proof = by_page.get(waiver.page_index)
-        if proof is None:
-            problems.append(f"{label} has no post-clean OCR evidence")
-            continue
-        if waiver.evidence_path != proof.evidence_path:
-            problems.append(
-                f"{label} names evidence {waiver.evidence_path!r} but the packet "
-                f"supplies {proof.evidence_path!r}"
-            )
-            continue
-        if waiver.evidence_sha256 != proof.evidence_sha256:
-            problems.append(f"{label} carries a stale evidence hash")
-            continue
-        if waiver.region_id not in proof.residue_region_ids:
-            problems.append(f"{label} waives residue that the evidence does not show")
-    if problems:
-        return AuditCheck(
-            name="packet_residue_waivers",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message="residue waivers are not exact: " + "; ".join(problems),
-        )
-    return AuditCheck(
+    return residue_waiver_check(
+        waivers,
+        evidence,
+        packet_page_indexes,
         name="packet_residue_waivers",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=(
-            f"{len(waivers)} residue waivers are bound to an exact page, region, and "
-            "evidence hash and are reported page by page"
-        ),
+        label="packet",
     )
 
 
@@ -694,107 +526,23 @@ def audit_packet_correction_provenance(
     human reopened.
     """
 
-    if not reviewed:
-        return AuditCheck(
-            name="packet_correction_provenance",
-            status=AuditStatus.BLOCKED,
-            blocking=True,
-            message="no page supplied both a reviewed translation and a revision file",
-        )
     problems: list[str] = []
     corrections = 0
     for page_index in sorted(reviewed):
         translation, revision = reviewed[page_index]
-        page_label = f"page {page_index + 1}"
-        if revision.source_request_sha256 != translation.request_sha256:
-            problems.append(
-                f"{page_label} revision provenance is stale for this translation"
-            )
-            continue
-        accepted = set(revision.accepted_region_ids)
-        entries = {entry.region_id: entry for entry in revision.revisions}
-        region_ids = {result.region_id for result in translation.result.results}
-        unknown = sorted((accepted | set(entries)) - region_ids)
-        if unknown:
-            problems.append(
-                f"{page_label} revision references unknown regions: {unknown}"
-            )
-        for result in translation.result.results:
-            label = f"{page_label} region {result.region_id!r}"
-            review = result.review
-            if review is None:
-                problems.append(f"{label} carries no review provenance")
-                continue
-            if review.model != revision.reviewer_model:
-                problems.append(
-                    f"{label} was reviewed by {review.model!r} but the revision file "
-                    f"records {revision.reviewer_model!r}"
-                )
-            entry = entries.get(result.region_id)
-            if review.status == "accepted":
-                if entry is not None or result.region_id not in accepted:
-                    problems.append(
-                        f"{label} is accepted but is not recorded as accepted"
-                    )
-                continue
-            corrections += 1
-            if entry is None:
-                problems.append(f"{label} is {review.status} with no revision entry")
-                continue
-            if entry.disposition != review.status:
-                problems.append(
-                    f"{label} is {review.status} but its revision entry records "
-                    f"{entry.disposition}"
-                )
-                continue
-            if review.status == "revised" and entry.english != result.english:
-                problems.append(f"{label} English does not match its revision entry")
-            if review.status == "needs_review":
-                problems.append(f"{label} is still blocked as needs_review")
-    if problems:
-        return AuditCheck(
-            name="packet_correction_provenance",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message="correction provenance is incomplete: " + "; ".join(problems),
+        page_problems, page_corrections = page_correction_problems(
+            page_index, translation, revision
         )
-    named_cleanup = ", ".join(
-        f"page {revision.page_index + 1} region {revision.region_id}"
-        for revision in sorted(
-            cleanup_overrides, key=lambda item: (item.page_index, item.region_id)
-        )
-    )
-    named_exclusions = ", ".join(
-        f"page {revision.page_index + 1} region {revision.region_id} "
-        + " ".join(
-            f"[{box.left:.6f} {box.top:.6f} {box.right:.6f} {box.bottom:.6f}]"
-            for box in revision.cleanup_excluded_boxes
-        )
-        for revision in sorted(
-            cleanup_exclusions, key=lambda item: (item.page_index, item.region_id)
-        )
-    )
-    named_windows = ", ".join(
-        f"page {revision.page_index + 1} region {revision.region_id} "
-        + " ".join(
-            f"[{box.left:.6f} {box.top:.6f} {box.right:.6f} {box.bottom:.6f}]"
-            for box in revision.marker_cleanup_boxes
-        )
-        for revision in sorted(
-            marker_cleanup_windows, key=lambda item: (item.page_index, item.region_id)
-        )
-    )
-    return AuditCheck(
+        problems.extend(page_problems)
+        corrections += page_corrections
+    return correction_provenance_check(
         name="packet_correction_provenance",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=(
-            f"{corrections} manual corrections across {len(reviewed)} pages are "
-            "covered by matching revision provenance; reviewed cleanup mask "
-            f"overrides: {named_cleanup or 'none'}; reviewed protected cleanup "
-            f"exclusions: {named_exclusions or 'none'}; reviewed marker cleanup "
-            f"windows: {named_windows or 'none'}"
-        ),
+        reviewed_pages=len(reviewed),
+        problems=problems,
+        corrections=corrections,
+        cleanup_overrides=cleanup_overrides,
+        cleanup_exclusions=cleanup_exclusions,
+        marker_cleanup_windows=marker_cleanup_windows,
     )
 
 
@@ -804,41 +552,7 @@ def audit_packet_region_coverage(
 ) -> AuditCheck:
     """Verify every detected source region has exactly one packet disposition."""
 
-    observed: dict[tuple[int, str], int] = {}
-    for disposition in dispositions:
-        key = (disposition.page_index, disposition.region_id)
-        observed[key] = observed.get(key, 0) + 1
-    duplicates = sorted(key for key, count in observed.items() if count > 1)
-    wanted = {
-        (page_index, region_id)
-        for page_index, region_ids in expected.items()
-        for region_id in region_ids
-    }
-    missing = sorted(wanted - set(observed))
-    extra = sorted(set(observed) - wanted)
-    problems: list[str] = []
-    if missing:
-        problems.append(f"missing dispositions for {missing}")
-    if extra:
-        problems.append(f"dispositions for unknown regions {extra}")
-    if duplicates:
-        problems.append(f"duplicate dispositions for {duplicates}")
-    if problems:
-        return AuditCheck(
-            name="packet_region_coverage",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message="region coverage is incomplete: " + "; ".join(problems),
-        )
-    return AuditCheck(
-        name="packet_region_coverage",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=(
-            f"all {len(wanted)} detected regions across {len(expected)} pages have "
-            "exactly one disposition"
-        ),
-    )
+    return region_coverage_check(expected, dispositions, name="packet_region_coverage")
 
 
 def render_packet(
@@ -874,7 +588,9 @@ def render_packet(
             "packet decision page order does not match the packet spec order"
         )
 
-    resolutions = tuple(_resolve_page(spec_root, page) for page in spec.pages)
+    resolutions = tuple(
+        resolve_page_inputs(spec_root, page, hasher=sha256_file) for page in spec.pages
+    )
     resolved = tuple(item.resolved for item in resolutions if item.resolved is not None)
     destination_root = Path(output_dir).expanduser().resolve()
     artifact_path = (
@@ -890,8 +606,8 @@ def render_packet(
     packet_pdf_path = destination_root / PACKET_PDF_NAME
     reference_pdf_path = destination_root / PACKET_SOURCE_PDF_NAME
     progress_path = destination_root / PROGRESS_ARTIFACT_NAME
-    _reject_output_collisions(
-        (spec_path, decision_path, source, *_page_input_paths(resolutions)),
+    reject_output_collisions(
+        (spec_path, decision_path, source, *page_input_paths(resolutions)),
         (
             artifact_path,
             report_path,
@@ -899,6 +615,7 @@ def render_packet(
             reference_pdf_path,
             progress_path,
         ),
+        label="packet",
     )
     destination_root.mkdir(parents=True, exist_ok=True)
     progress = create_progress(
@@ -906,14 +623,14 @@ def render_packet(
     )
     write_progress(progress_path, progress)
 
-    loaded: dict[int, _LoadedPage] = {}
+    loaded: dict[int, LoadedPage] = {}
     input_problems: list[str] = []
     for item in resolutions:
         if item.resolved is None:
             input_problems.append(f"page {item.page_index + 1}: {item.failure()}")
             continue
         try:
-            loaded[item.page_index] = _load_page(item.resolved, document_id)
+            loaded[item.page_index] = load_page(item.resolved, document_id)
         except (OSError, ValueError) as error:
             input_problems.append(f"page {item.page_index + 1}: {error}")
     for revision in decision.layout_revisions:
@@ -971,13 +688,13 @@ def render_packet(
             page_state,
             stage=f"page {item.page_index + 1} {page_state.value}",
             clock=clock,
-            source_artifact=_relative_progress_artifact(
+            source_artifact=relative_progress_artifact(
                 result.source_reference_pdf, destination_root
             ),
-            output_artifact=_relative_progress_artifact(
+            output_artifact=relative_progress_artifact(
                 result.output_pdf, destination_root
             ),
-            audit_artifact=_relative_progress_artifact(
+            audit_artifact=relative_progress_artifact(
                 result.proof_artifact_json, destination_root
             ),
             error=(
@@ -1074,10 +791,8 @@ def render_packet(
     try:
         progress = finalize_progress(
             progress,
-            result_artifact=_relative_progress_artifact(
-                artifact_path, destination_root
-            ),
-            report_artifact=_relative_progress_artifact(report_path, destination_root),
+            result_artifact=relative_progress_artifact(artifact_path, destination_root),
+            report_artifact=relative_progress_artifact(report_path, destination_root),
             stage=final_stage,
             final_status=final_status,
             clock=clock,
@@ -1098,10 +813,10 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
     """Build one static, fully escaped HTML review report with relative links."""
 
     report_dir = Path(report_path).expanduser().resolve().parent
-    effective = _effective_pages(
+    effective = effective_pages(
         artifact.pages,
         artifact.residue_waivers,
-        waivers_validated=_check_passed(artifact.checks, "packet_residue_waivers"),
+        waivers_validated=check_passed(artifact.checks, "packet_residue_waivers"),
     )
     lines: list[str] = [
         "<!DOCTYPE html>",
@@ -1109,7 +824,7 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
         "<head>",
         '<meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        f"<title>Packet review {_text(artifact.document_id[:12])}</title>",
+        f"<title>Packet review {text(artifact.document_id[:12])}</title>",
         "<style>",
         "body{font-family:system-ui,sans-serif;margin:2rem;color:#1a1a1a;}",
         "table{border-collapse:collapse;margin:0.5rem 0 1.5rem;}",
@@ -1128,12 +843,12 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
         "<body>",
         "<h1>Representative packet review</h1>",
         "<dl>",
-        f"<dt>Document</dt><dd><code>{_text(artifact.document_id)}</code></dd>",
-        f"<dt>Reviewer</dt><dd>{_text(artifact.reviewer)}</dd>",
-        f"<dt>Reviewed at</dt><dd>{_text(artifact.reviewed_at.isoformat())}</dd>",
+        f"<dt>Document</dt><dd><code>{text(artifact.document_id)}</code></dd>",
+        f"<dt>Reviewer</dt><dd>{text(artifact.reviewer)}</dd>",
+        f"<dt>Reviewed at</dt><dd>{text(artifact.reviewed_at.isoformat())}</dd>",
         (
-            f'<dt>Packet status</dt><dd class="{_text(artifact.status.value)}">'
-            f"{_text(artifact.status.value)}</dd>"
+            f'<dt>Packet status</dt><dd class="{text(artifact.status.value)}">'
+            f"{text(artifact.status.value)}</dd>"
         ),
         f"<dt>Pages</dt><dd>{len(artifact.pages)}</dd>",
         "</dl>",
@@ -1144,20 +859,19 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
         ("Translated packet PDF", artifact.packet_pdf),
         ("Source-reference packet PDF", artifact.source_reference_pdf),
     ):
-        lines.append(f"<li>{_text(label)}: {_link(target, report_dir)}</li>")
+        lines.append(f"<li>{text(label)}: {link(target, report_dir)}</li>")
     lines.append("</ul>")
 
     lines.append("<h2>Packet checks</h2>")
     lines.append(
-        "<table><tr><th>Check</th><th>Status</th><th>Blocking</th>"
-        "<th>Message</th></tr>"
+        "<table><tr><th>Check</th><th>Status</th><th>Blocking</th><th>Message</th></tr>"
     )
     for check in artifact.checks:
         lines.append(
-            f"<tr><td>{_text(check.name)}</td>"
-            f'<td class="{_text(check.status.value)}">{_text(check.status.value)}</td>'
+            f"<tr><td>{text(check.name)}</td>"
+            f'<td class="{text(check.status.value)}">{text(check.status.value)}</td>'
             f"<td>{'yes' if check.blocking else 'no'}</td>"
-            f"<td>{_text(check.message)}</td></tr>"
+            f"<td>{text(check.message)}</td></tr>"
         )
     lines.append("</table>")
 
@@ -1172,13 +886,13 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
         for revision in artifact.layout_revisions:
             lines.append(
                 f"<tr><td>{revision.page_index + 1}</td>"
-                f"<td>{_text(revision.region_id)}</td>"
-                f"<td>{_box_text(revision.replacement_box)}</td>"
-                f"<td>{_box_text(revision.cleanup_box)}</td>"
-                f"<td>{_boxes_text(revision.cleanup_excluded_boxes)}</td>"
-                f"<td>{_boxes_text(revision.marker_cleanup_boxes)}</td>"
-                f"<td>{_text(revision.orientation or 'unchanged')}</td>"
-                f"<td>{_text(revision.reason)}</td></tr>"
+                f"<td>{text(revision.region_id)}</td>"
+                f"<td>{box_text(revision.replacement_box)}</td>"
+                f"<td>{box_text(revision.cleanup_box)}</td>"
+                f"<td>{boxes_text(revision.cleanup_excluded_boxes)}</td>"
+                f"<td>{boxes_text(revision.marker_cleanup_boxes)}</td>"
+                f"<td>{text(revision.orientation or 'unchanged')}</td>"
+                f"<td>{text(revision.reason)}</td></tr>"
             )
         lines.append("</table>")
     else:
@@ -1193,16 +907,16 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
         for waiver in artifact.residue_waivers:
             lines.append(
                 f"<tr><td>{waiver.page_index + 1}</td>"
-                f"<td>{_text(waiver.region_id)}</td>"
-                f"<td><code>{_text(waiver.evidence_path)}</code></td>"
-                f"<td><code>{_text(waiver.evidence_sha256)}</code></td>"
-                f"<td>{_text(waiver.reason)}</td></tr>"
+                f"<td>{text(waiver.region_id)}</td>"
+                f"<td><code>{text(waiver.evidence_path)}</code></td>"
+                f"<td><code>{text(waiver.evidence_sha256)}</code></td>"
+                f"<td>{text(waiver.reason)}</td></tr>"
             )
         lines.append("</table>")
         if effective.waived:
             lines.append(
                 "<p>Pages that pass only through exact residue waivers: "
-                + _text(
+                + text(
                     "; ".join(
                         f"page {index + 1} regions "
                         + ", ".join(effective.waived[index])
@@ -1221,8 +935,8 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
         lines.append("<section>")
         lines.append(
             f"<h3>Source page {page.page_index + 1} "
-            f'<span class="{_text(page.status.value)}">'
-            f"({_text(page.status.value)})</span></h3>"
+            f'<span class="{text(page.status.value)}">'
+            f"({text(page.status.value)})</span></h3>"
         )
         lines.append("<ul>")
         for label, target in (
@@ -1231,45 +945,45 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
             ("Translated page PDF", page.output_pdf),
             ("Page proof audit", page.proof_artifact_json),
         ):
-            lines.append(f"<li>{_text(label)}: {_link(target, report_dir)}</li>")
+            lines.append(f"<li>{text(label)}: {link(target, report_dir)}</li>")
         lines.append("</ul>")
         if page.error is not None:
-            lines.append(f'<p class="fail">{_text(page.error)}</p>')
+            lines.append(f'<p class="fail">{text(page.error)}</p>')
         if page.layout_revision_region_ids:
             lines.append(
                 "<p>Reviewed placement overrides: "
-                + _text(", ".join(page.layout_revision_region_ids))
+                + text(", ".join(page.layout_revision_region_ids))
                 + "</p>"
             )
         if page.cleanup_override_region_ids:
             lines.append(
                 "<p>Reviewed cleanup mask overrides: "
-                + _text(", ".join(page.cleanup_override_region_ids))
+                + text(", ".join(page.cleanup_override_region_ids))
                 + "</p>"
             )
         if page.cleanup_exclusion_region_ids:
             lines.append(
                 "<p>Reviewed protected cleanup exclusions: "
-                + _text(", ".join(page.cleanup_exclusion_region_ids))
+                + text(", ".join(page.cleanup_exclusion_region_ids))
                 + "</p>"
             )
         if page.marker_cleanup_region_ids:
             lines.append(
                 "<p>Reviewed marker cleanup windows: "
-                + _text(", ".join(page.marker_cleanup_region_ids))
+                + text(", ".join(page.marker_cleanup_region_ids))
                 + "</p>"
             )
         if page.residue_region_ids:
             lines.append(
                 "<p>Observed raster Japanese residue: "
-                + _text(", ".join(page.residue_region_ids))
+                + text(", ".join(page.residue_region_ids))
                 + "</p>"
             )
         if page.page_index in effective.waived:
             lines.append(
                 "<p>This page fails its own raster residue audit and reaches the "
                 "packet only through exact residue waivers for "
-                + _text(", ".join(effective.waived[page.page_index]))
+                + text(", ".join(effective.waived[page.page_index]))
                 + ".</p>"
             )
         if page.audit is not None:
@@ -1278,10 +992,10 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
             )
             for check in page.audit.checks:
                 lines.append(
-                    f"<tr><td>{_text(check.name)}</td>"
-                    f'<td class="{_text(check.status.value)}">'
-                    f"{_text(check.status.value)}</td>"
-                    f"<td>{_text(check.message)}</td></tr>"
+                    f"<tr><td>{text(check.name)}</td>"
+                    f'<td class="{text(check.status.value)}">'
+                    f"{text(check.status.value)}</td>"
+                    f"<td>{text(check.message)}</td></tr>"
                 )
             lines.append("</table>")
         if page.dispositions:
@@ -1291,10 +1005,10 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
             )
             for disposition in page.dispositions:
                 lines.append(
-                    f"<tr><td>{_text(disposition.region_id)}</td>"
-                    f"<td>{_text(disposition.disposition.value)}</td>"
-                    f"<td>{_text(disposition.english or '')}</td>"
-                    f"<td>{_text(disposition.evidence or '')}</td></tr>"
+                    f"<tr><td>{text(disposition.region_id)}</td>"
+                    f"<td>{text(disposition.disposition.value)}</td>"
+                    f"<td>{text(disposition.english or '')}</td>"
+                    f"<td>{text(disposition.evidence or '')}</td></tr>"
                 )
             lines.append("</table>")
         lines.append("</section>")
@@ -1306,8 +1020,8 @@ def render_packet_report(artifact: PacketArtifact, report_path: Path) -> str:
 def _packet_checks(
     *,
     page_indexes: Sequence[int],
-    resolved: Sequence[_ResolvedPage],
-    loaded: Mapping[int, _LoadedPage],
+    resolved: Sequence[ResolvedPage],
+    loaded: Mapping[int, LoadedPage],
     decision: PacketDecisionFile,
     residue_evidence: Sequence[PacketResidueEvidence],
     results: Sequence[PacketPageResult],
@@ -1334,7 +1048,7 @@ def _packet_checks(
     waiver_check = audit_packet_residue_waivers(
         decision.residue_waivers, residue_evidence, page_order
     )
-    effective = _effective_pages(
+    effective = effective_pages(
         results,
         decision.residue_waivers,
         waivers_validated=waiver_check.status is AuditStatus.PASS,
@@ -1350,7 +1064,9 @@ def _packet_checks(
                 "document order"
             ),
         ),
-        _inputs_check(input_problems, len(page_order)),
+        inputs_check(
+            input_problems, len(page_order), name="packet_inputs", label="packet"
+        ),
         audit_packet_correction_provenance(
             {
                 page_index: (page.translation, page.revision)
@@ -1373,7 +1089,7 @@ def _packet_checks(
             ),
         ),
         waiver_check,
-        _page_proof_check(results, effective),
+        page_proof_check(results, effective, name="packet_page_proofs"),
         audit_packet_region_coverage(
             {
                 page_index: [region.region_id for region in page.ocr_page.regions]
@@ -1381,11 +1097,11 @@ def _packet_checks(
             },
             [disposition for result in results for disposition in result.dispositions],
         ),
-        _aggregate_page_check(results, "page_boxes", "packet_page_geometry"),
-        _aggregate_page_check(
+        aggregate_page_check(results, "page_boxes", "packet_page_geometry"),
+        aggregate_page_check(
             results, "visual_integrity_outside_masks", "packet_visual_integrity"
         ),
-        _raster_residue_check(results, effective),
+        raster_residue_check(results, effective, name="packet_raster_residue"),
     ]
     if packet_pdf is None or reference_pdf is None:
         blocked = assembly_error or "the packet PDFs were not assembled"
@@ -1407,317 +1123,31 @@ def _packet_checks(
     else:
         checks.extend(
             (
-                _renamed(audit_readability(packet_pdf), "packet_readability"),
-                _renamed(
+                renamed(audit_readability(packet_pdf), "packet_readability"),
+                renamed(
                     audit_page_boxes(reference_pdf, packet_pdf), "packet_page_boxes"
                 ),
                 audit_packet_page_order(packet_pdf, expected_text),
                 audit_packet_searchability(packet_pdf, expected_text),
-                _renamed(audit_japanese_residue(packet_pdf), "packet_unicode_residue"),
+                renamed(audit_japanese_residue(packet_pdf), "packet_unicode_residue"),
             )
         )
-    checks.append(_reproducibility_check(resolved, results, source, document_id))
+    checks.append(
+        reproducibility_check(
+            name="packet_reproducibility",
+            label="packet",
+            source=source,
+            document_id=document_id,
+            inputs=page_input_drift(resolved),
+            outputs=proof_output_drift(results),
+            hasher=sha256_file,
+        )
+    )
     return tuple(checks)
 
 
-def _inputs_check(problems: Sequence[str], page_count: int) -> AuditCheck:
-    if problems:
-        return AuditCheck(
-            name="packet_inputs",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message="packet inputs are not usable: " + "; ".join(problems),
-        )
-    return AuditCheck(
-        name="packet_inputs",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=(
-            f"all {page_count} pages supply identity-checked OCR, reviewed "
-            "translation, revision, and scorecard artifacts"
-        ),
-    )
-
-
-def _page_proof_check(
-    results: Sequence[PacketPageResult], effective: _EffectivePages
-) -> AuditCheck:
-    failed = [
-        result.page_index + 1
-        for result in results
-        if effective.statuses[result.page_index] is AuditStatus.FAIL
-    ]
-    unproven = [
-        result.page_index + 1
-        for result in results
-        if effective.statuses[result.page_index]
-        not in {AuditStatus.PASS, AuditStatus.FAIL}
-    ]
-    if failed:
-        return AuditCheck(
-            name="packet_page_proofs",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message=f"page proofs failed on source pages {failed}",
-        )
-    if unproven:
-        return AuditCheck(
-            name="packet_page_proofs",
-            status=AuditStatus.BLOCKED,
-            blocking=True,
-            message=f"page proofs are unproven on source pages {unproven}",
-        )
-    if effective.waived:
-        waived = sorted(index + 1 for index in effective.waived)
-        return AuditCheck(
-            name="packet_page_proofs",
-            status=AuditStatus.PASS,
-            blocking=True,
-            message=(
-                f"all {len(results)} page proofs are proven; source pages {waived} "
-                "pass only through exact raster residue waivers"
-            ),
-        )
-    return AuditCheck(
-        name="packet_page_proofs",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=f"all {len(results)} page proofs passed their own audits",
-    )
-
-
-def _aggregate_page_check(
-    results: Sequence[PacketPageResult], check_name: str, packet_name: str
-) -> AuditCheck:
-    failures: list[str] = []
-    unproven: list[str] = []
-    for result in results:
-        label = f"page {result.page_index + 1}"
-        if result.audit is None:
-            unproven.append(f"{label} produced no audit")
-            continue
-        try:
-            check = result.audit.check(check_name)
-        except KeyError:
-            unproven.append(f"{label} has no {check_name} check")
-            continue
-        if check.status is AuditStatus.FAIL:
-            failures.append(f"{label}: {check.message}")
-        elif check.status is not AuditStatus.PASS:
-            unproven.append(f"{label}: {check.message}")
-    if failures:
-        return AuditCheck(
-            name=packet_name,
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message="; ".join(failures),
-        )
-    if unproven:
-        return AuditCheck(
-            name=packet_name,
-            status=AuditStatus.BLOCKED,
-            blocking=True,
-            message="; ".join(unproven),
-        )
-    return AuditCheck(
-        name=packet_name,
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=f"{check_name} passed on all {len(results)} pages",
-    )
-
-
-def _raster_residue_check(
-    results: Sequence[PacketPageResult], effective: _EffectivePages
-) -> AuditCheck:
-    failures: list[str] = []
-    unproven: list[str] = []
-    for result in results:
-        label = f"page {result.page_index + 1}"
-        if result.audit is None:
-            unproven.append(f"{label} produced no audit")
-            continue
-        try:
-            check = result.audit.check(_RASTER_RESIDUE_CHECK)
-        except KeyError:
-            unproven.append(f"{label} has no {_RASTER_RESIDUE_CHECK} check")
-            continue
-        if result.page_index in effective.waived:
-            continue
-        if check.status is AuditStatus.FAIL:
-            failures.append(f"{label}: {check.message}")
-        elif check.status is not AuditStatus.PASS:
-            unproven.append(f"{label}: {check.message}")
-    if failures:
-        return AuditCheck(
-            name="packet_raster_residue",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message="; ".join(failures),
-        )
-    if unproven:
-        return AuditCheck(
-            name="packet_raster_residue",
-            status=AuditStatus.BLOCKED,
-            blocking=True,
-            message="; ".join(unproven),
-        )
-    waived = effective.waived
-    if not waived:
-        return AuditCheck(
-            name="packet_raster_residue",
-            status=AuditStatus.PASS,
-            blocking=True,
-            message=f"{_RASTER_RESIDUE_CHECK} passed on all {len(results)} pages",
-        )
-    detail = "; ".join(
-        f"page {index + 1} regions {list(waived[index])}" for index in sorted(waived)
-    )
-    return AuditCheck(
-        name="packet_raster_residue",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=(
-            f"{_RASTER_RESIDUE_CHECK} passed on {len(results) - len(waived)} of "
-            f"{len(results)} pages; {sum(len(waived[index]) for index in waived)} "
-            "exact residue waivers cover every observed residue region on "
-            f"{len(waived)} waived pages: {detail}"
-        ),
-    )
-
-
-def _effective_pages(
-    pages: Sequence[PacketPageResult],
-    waivers: Sequence[PacketResidueWaiver],
-    *,
-    waivers_validated: bool,
-) -> _EffectivePages:
-    """Apply exact, already validated residue waivers to every page status."""
-
-    covered = _waived_region_ids(pages, waivers) if waivers_validated else {}
-    statuses: dict[int, AuditStatus] = {}
-    waived: dict[int, tuple[str, ...]] = {}
-    for page in pages:
-        regions = covered.get(page.page_index, frozenset())
-        status = _effective_page_status(page, regions)
-        statuses[page.page_index] = status
-        if status is not page.status:
-            waived[page.page_index] = tuple(sorted(regions))
-    return _EffectivePages(statuses=statuses, waived=waived)
-
-
-def _effective_page_status(
-    page: PacketPageResult, waived_region_ids: frozenset[str]
-) -> AuditStatus:
-    """Pass one page whose only blocking failure is fully waived raster residue.
-
-    A page keeps the status its own proof audit recorded unless it failed exactly
-    one blocking check, that check reports a raster Japanese residue finding, its
-    rendered evidence is complete, and every residue region the packet observed
-    in that page's own post-clean OCR carries one validated exact waiver.
-    """
-
-    if page.status is not AuditStatus.FAIL:
-        return page.status
-    if page.audit is None or any(
-        value is None
-        for value in (
-            page.output_pdf,
-            page.output_pdf_sha256,
-            page.source_reference_pdf,
-            page.proof_artifact_json,
-        )
-    ):
-        return page.status
-    residue: AuditCheck | None = None
-    for check in page.audit.checks:
-        if not check.blocking or check.status is AuditStatus.PASS:
-            continue
-        if check.name != _RASTER_RESIDUE_CHECK or residue is not None:
-            return page.status
-        residue = check
-    if (
-        residue is None
-        or residue.status is not AuditStatus.FAIL
-        or not residue.message.startswith(_RASTER_RESIDUE_FINDING)
-    ):
-        return page.status
-    observed = frozenset(str(region_id) for region_id in page.residue_region_ids)
-    if not observed or observed - waived_region_ids:
-        return page.status
-    return AuditStatus.PASS
-
-
-def _waived_region_ids(
-    pages: Sequence[PacketPageResult], waivers: Sequence[PacketResidueWaiver]
-) -> dict[int, frozenset[str]]:
-    """Keep only waivers still bound to their page's own hashed residue evidence."""
-
-    by_page = {page.page_index: page for page in pages}
-    grouped: dict[int, set[str]] = {}
-    for waiver in waivers:
-        page = by_page.get(waiver.page_index)
-        if page is None or waiver.evidence_sha256 != page.post_clean_ocr_sha256:
-            continue
-        if waiver.region_id not in page.residue_region_ids:
-            continue
-        grouped.setdefault(waiver.page_index, set()).add(str(waiver.region_id))
-    return {index: frozenset(regions) for index, regions in grouped.items()}
-
-
-def _check_passed(checks: Sequence[AuditCheck], name: str) -> bool:
-    return any(
-        check.name == name and check.status is AuditStatus.PASS for check in checks
-    )
-
-
-def _reproducibility_check(
-    resolved: Sequence[_ResolvedPage],
-    results: Sequence[PacketPageResult],
-    source: Path,
-    document_id: str,
-) -> AuditCheck:
-    drift: list[str] = []
-    if sha256_file(source) != document_id:
-        drift.append("the source PDF changed during the packet run")
-    for page in resolved:
-        for label, path, expected in (
-            ("source image", page.source_image, page.source_image_sha256),
-            ("OCR", page.ocr_json, page.ocr_sha256),
-            ("translation", page.translation_json, page.translation_sha256),
-            ("revision", page.revision_json, page.revision_sha256),
-            ("scorecard", page.scorecard_json, page.scorecard_sha256),
-            ("post-clean OCR", page.post_clean_ocr_json, page.post_clean_ocr_sha256),
-        ):
-            if path is None or expected is None:
-                continue
-            if sha256_file(path) != expected:
-                drift.append(f"page {page.page_index + 1} {label} changed")
-    for result in results:
-        if result.output_pdf is None or result.output_pdf_sha256 is None:
-            continue
-        if sha256_file(Path(result.output_pdf)) != result.output_pdf_sha256:
-            drift.append(f"page {result.page_index + 1} proof PDF changed")
-    if drift:
-        return AuditCheck(
-            name="packet_reproducibility",
-            status=AuditStatus.FAIL,
-            blocking=True,
-            message="inputs or outputs changed during the run: " + "; ".join(drift),
-        )
-    return AuditCheck(
-        name="packet_reproducibility",
-        status=AuditStatus.PASS,
-        blocking=True,
-        message=(
-            "the source PDF, every page input, and every proof PDF hash exactly as "
-            "they did when the packet started"
-        ),
-    )
-
-
 def _residue_evidence(
-    resolved: Sequence[_ResolvedPage],
+    resolved: Sequence[ResolvedPage],
 ) -> tuple[PacketResidueEvidence, ...]:
     evidence: list[PacketResidueEvidence] = []
     for page in resolved:
@@ -1727,20 +1157,15 @@ def _residue_evidence(
             or page.declared_post_clean_ocr is None
         ):
             continue
-        try:
-            post_clean = read_ocr_page(page.post_clean_ocr_json)
-        except (OSError, ValueError):
+        observed = residue_region_ids(page.post_clean_ocr_json)
+        if observed is None:
             continue
         evidence.append(
             PacketResidueEvidence(
                 page_index=page.page_index,
                 evidence_path=page.declared_post_clean_ocr,
                 evidence_sha256=page.post_clean_ocr_sha256,
-                residue_region_ids=tuple(
-                    region.region_id
-                    for region in post_clean.regions
-                    if _JAPANESE_PATTERN.search(region.text)
-                ),
+                residue_region_ids=observed,
             )
         )
     return tuple(evidence)
@@ -1748,8 +1173,8 @@ def _residue_evidence(
 
 def _render_page(
     source: Path,
-    resolution: _PageResolution,
-    loaded: _LoadedPage | None,
+    resolution: PageResolution,
+    loaded: LoadedPage | None,
     destination_root: Path,
     revisions: Sequence[PacketLayoutRevision],
     typeset_config: TypesetConfig | None,
@@ -1873,248 +1298,9 @@ def _render_page(
     )
 
 
-def _load_page(page: _ResolvedPage, document_id: str) -> _LoadedPage:
-    ocr_page = read_ocr_page(page.ocr_json)
-    translation = TranslationArtifact.model_validate_json(
-        page.translation_json.read_text(encoding="utf-8")
-    )
-    revision = TranslationRevisionFile.model_validate_json(
-        page.revision_json.read_text(encoding="utf-8")
-    )
-    scorecard = read_translation_scorecard(page.scorecard_json)
-
-    mismatches: list[str] = []
-    if ocr_page.document_id != document_id:
-        mismatches.append("OCR document_id does not match the source PDF")
-    if translation.document_id != document_id:
-        mismatches.append("translation document_id does not match the source PDF")
-    if ocr_page.source_image_sha256 != page.source_image_sha256:
-        mismatches.append("OCR source_image_sha256 does not match the source image")
-    if translation.source_image_sha256 != page.source_image_sha256:
-        mismatches.append(
-            "translation source_image_sha256 does not match the source image"
-        )
-    if ocr_page.page_index != page.page_index:
-        mismatches.append("OCR page_index does not match the packet page")
-    if translation.page_index != page.page_index:
-        mismatches.append("translation page_index does not match the packet page")
-    if mismatches:
-        raise ValueError("; ".join(mismatches))
-    audit_translation_scorecard(translation, scorecard)
-    return _LoadedPage(
-        ocr_page=ocr_page,
-        translation=translation,
-        revision=revision,
-        scorecard=scorecard,
-    )
-
-
-def _resolve_page(spec_root: Path, page: PacketPageInput) -> _PageResolution:
-    """Hash every declared page input, or record exactly why one is unusable.
-
-    A stale, missing, unreadable, or non-file input makes the page unusable, and
-    that page still reports its own declared paths so the packet can guard them
-    and still render, audit, and report every other page.
-    """
-
-    problems: list[str] = []
-
-    def hashed(label: str, declared: Path) -> tuple[Path, str] | None:
-        candidate = _candidate(spec_root, declared)
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError as error:
-            problems.append(
-                f"{label} {declared.as_posix()!r} cannot be resolved: {error}"
-            )
-            return None
-        if not resolved.is_file():
-            problems.append(
-                f"{label} {declared.as_posix()!r} is not a regular file: {resolved}"
-            )
-            return None
-        try:
-            return resolved, sha256_file(resolved)
-        except OSError as error:
-            problems.append(
-                f"{label} {declared.as_posix()!r} cannot be hashed: {error}"
-            )
-            return None
-
-    source_image = hashed("source image", page.source_image)
-    ocr = hashed("OCR", page.ocr_json)
-    translation = hashed("translation", page.translation_json)
-    revision = hashed("revision", page.revision_json)
-    scorecard = hashed("scorecard", page.scorecard_json)
-    post_clean = (
-        None
-        if page.post_clean_ocr_json is None
-        else hashed("post-clean OCR", page.post_clean_ocr_json)
-    )
-    declared = _declared_page_paths(spec_root, page)
-    if (
-        problems
-        or source_image is None
-        or ocr is None
-        or translation is None
-        or revision is None
-        or scorecard is None
-    ):
-        return _PageResolution(
-            page_index=page.page_index,
-            source_image=_candidate(spec_root, page.source_image),
-            declared=declared,
-            resolved=None,
-            error="; ".join(problems),
-        )
-    return _PageResolution(
-        page_index=page.page_index,
-        source_image=source_image[0],
-        declared=declared,
-        resolved=_ResolvedPage(
-            page_index=page.page_index,
-            source_image=source_image[0],
-            ocr_json=ocr[0],
-            translation_json=translation[0],
-            revision_json=revision[0],
-            scorecard_json=scorecard[0],
-            post_clean_ocr_json=None if post_clean is None else post_clean[0],
-            declared_post_clean_ocr=(
-                None
-                if page.post_clean_ocr_json is None
-                else page.post_clean_ocr_json.as_posix()
-            ),
-            source_image_sha256=source_image[1],
-            ocr_sha256=ocr[1],
-            translation_sha256=translation[1],
-            revision_sha256=revision[1],
-            scorecard_sha256=scorecard[1],
-            post_clean_ocr_sha256=None if post_clean is None else post_clean[1],
-        ),
-        error=None,
-    )
-
-
-def _declared_page_paths(spec_root: Path, page: PacketPageInput) -> tuple[Path, ...]:
-    declared = [
-        page.source_image,
-        page.ocr_json,
-        page.translation_json,
-        page.revision_json,
-        page.scorecard_json,
-    ]
-    if page.post_clean_ocr_json is not None:
-        declared.append(page.post_clean_ocr_json)
-    return tuple(_candidate(spec_root, path) for path in declared)
-
-
-def _page_input_paths(resolutions: Sequence[_PageResolution]) -> tuple[Path, ...]:
-    """Every page input a packet output must never overwrite.
-
-    Both the declared path and the path it resolved to are guarded: a page whose
-    inputs could not be resolved still owns the paths the spec named.
-    """
-
-    paths: list[Path] = []
-    for item in resolutions:
-        paths.extend(item.declared)
-        page = item.resolved
-        if page is None:
-            continue
-        paths.extend(
-            (
-                page.source_image,
-                page.ocr_json,
-                page.translation_json,
-                page.revision_json,
-                page.scorecard_json,
-            )
-        )
-        if page.post_clean_ocr_json is not None:
-            paths.append(page.post_clean_ocr_json)
-    return tuple(paths)
-
-
-def _reject_output_collisions(inputs: Sequence[Path], outputs: Sequence[Path]) -> None:
-    generated = [path.expanduser().resolve() for path in outputs]
-    if len(set(generated)) != len(generated):
-        raise ValueError("packet output paths must be distinct")
-    collisions = sorted(
-        str(path) for path in {path.resolve() for path in inputs} & set(generated)
-    )
-    if collisions:
-        raise ValueError(f"packet outputs would overwrite inputs: {collisions}")
-
-
-def _relative_progress_artifact(
-    path: str | Path | None, destination_root: Path
-) -> str | None:
-    if path is None:
-        return None
-    try:
-        return relative_artifact_path(path, destination_root)
-    except ValueError:
-        return None
-
-
-def _candidate(spec_root: Path, path: Path) -> Path:
-    candidate = Path(path).expanduser()
-    if not candidate.is_absolute():
-        candidate = spec_root / candidate
-    return candidate
-
-
 def _resolve(spec_root: Path, path: Path) -> Path:
-    return _candidate(spec_root, path).resolve(strict=True)
+    return candidate(spec_root, path).resolve(strict=True)
 
 
 def _read_bounded(path: Path) -> bytes:
-    with Path(path).open("rb") as stream:
-        payload = stream.read(_MAX_PACKET_JSON_BYTES + 1)
-    if len(payload) > _MAX_PACKET_JSON_BYTES:
-        raise ValueError(
-            f"packet artifact exceeds {_MAX_PACKET_JSON_BYTES} byte input limit: {path}"
-        )
-    return payload
-
-
-def _packet_page_texts(packet_pdf: Path) -> tuple[str, ...]:
-    reader = PdfReader(packet_pdf, strict=True)
-    return tuple(page.extract_text() or "" for page in reader.pages)
-
-
-def _renamed(check: AuditCheck, name: str) -> AuditCheck:
-    return AuditCheck(
-        name=name,
-        status=check.status,
-        blocking=check.blocking,
-        message=check.message,
-    )
-
-
-def _text(value: str) -> str:
-    return html.escape(value, quote=True)
-
-
-def _box_text(box: NormalizedBox | None) -> str:
-    if box is None:
-        return "<em>unchanged</em>"
-    return _text(
-        f"{box.left:.4f}, {box.top:.4f}, {box.right:.4f}, {box.bottom:.4f}"
-    )
-
-
-def _boxes_text(boxes: Sequence[NormalizedBox]) -> str:
-    if not boxes:
-        return "<em>none</em>"
-    return "<br>".join(_box_text(box) for box in boxes)
-
-
-def _link(target: str | None, report_dir: Path) -> str:
-    if target is None:
-        return "<em>not produced</em>"
-    relative = Path(os.path.relpath(Path(target), report_dir))
-    if relative.is_absolute():
-        return f"<code>{_text(str(target))}</code>"
-    href = quote(relative.as_posix())
-    return f'<a href="{href}">{_text(relative.as_posix())}</a>'
+    return read_bounded(path, limit=_MAX_PACKET_JSON_BYTES, label="packet")

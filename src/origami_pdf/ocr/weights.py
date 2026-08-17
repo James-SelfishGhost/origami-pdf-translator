@@ -181,6 +181,7 @@ def _hf_hub_cache() -> Path:
     cache_home = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
     return cache_home / "huggingface" / "hub"
 
+
 def local_model_weight(
     path: Path,
     *,
@@ -211,7 +212,6 @@ def local_model_weight(
             ),
         ),
     )
-
 
 
 def paddlex_submodels(config: object) -> dict[str, str | None]:
@@ -253,9 +253,7 @@ def _walk_enabled(
     if isinstance(node, dict):
         yield key, node
         for child_key, child in node.items():
-            if child_key in ("SubModules", "SubPipelines") and isinstance(
-                child, dict
-            ):
+            if child_key in ("SubModules", "SubPipelines") and isinstance(child, dict):
                 for branch_key, branch in child.items():
                     if not _branch_disabled(node, str(branch_key)):
                         yield from _walk_enabled(branch, str(branch_key))
@@ -367,7 +365,9 @@ def _weight_files(
         for part in relative.parts[:-1]:
             parent = parent / part
             if parent.is_symlink():
-                raise RuntimeError(f"model cache contains a directory symlink: {parent}")
+                raise RuntimeError(
+                    f"model cache contains a directory symlink: {parent}"
+                )
         if not path.is_file():
             continue
         resolved = path.resolve(strict=True)
@@ -377,7 +377,9 @@ def _weight_files(
         try:
             resolved.relative_to(allowed_root)
         except ValueError as error:
-            raise RuntimeError(f"model cache file escapes its allowed root: {path}") from error
+            raise RuntimeError(
+                f"model cache file escapes its allowed root: {path}"
+            ) from error
         size_bytes, digest = _stable_sha256(resolved)
         files.append(
             ModelWeightFile(

@@ -131,15 +131,10 @@ def _match_regions(
         matched_first[i] = (j, iou)
         matched_second.add(j)
     pairs = [
-        (first[i], second[j], iou)
-        for i, (j, iou) in sorted(matched_first.items())
+        (first[i], second[j], iou) for i, (j, iou) in sorted(matched_first.items())
     ]
-    first_only = [
-        region for i, region in enumerate(first) if i not in matched_first
-    ]
-    second_only = [
-        region for j, region in enumerate(second) if j not in matched_second
-    ]
+    first_only = [region for i, region in enumerate(first) if i not in matched_first]
+    second_only = [region for j, region in enumerate(second) if j not in matched_second]
     return pairs, first_only, second_only
 
 
@@ -303,8 +298,7 @@ def benchmark_config_id(
             for label, metadata in backends.items()
         ],
         "backend_details": {
-            label: dict(details)
-            for label, details in (backend_details or {}).items()
+            label: dict(details) for label, details in (backend_details or {}).items()
         },
         "truth": (
             [page.model_dump(mode="json") for page in truth]
@@ -407,9 +401,7 @@ def run_ocr_benchmark(
     if backend_details is not None and not set(backend_details) <= set(labels):
         unknown = sorted(set(backend_details) - set(labels))
         raise ValueError(f"backend_details for unknown backend(s): {unknown}")
-    if constructor_seconds is not None and not set(constructor_seconds) <= set(
-        labels
-    ):
+    if constructor_seconds is not None and not set(constructor_seconds) <= set(labels):
         unknown = sorted(set(constructor_seconds) - set(labels))
         raise ValueError(f"constructor_seconds for unknown backend(s): {unknown}")
     ordered = tuple(artifacts)
@@ -486,9 +478,7 @@ def run_ocr_benchmark(
             paths.append(raw_path)
         raw_page_paths[label] = tuple(paths)
 
-    report = evaluate_backend_runs(
-        runs, truth=truth_pages, iou_threshold=iou_threshold
-    )
+    report = evaluate_backend_runs(runs, truth=truth_pages, iou_threshold=iou_threshold)
     report_json_path = benchmark_dir / "report.json"
     report_summary_path = benchmark_dir / "report.txt"
     write_benchmark_results(
@@ -497,7 +487,9 @@ def run_ocr_benchmark(
 
     overlay_paths: list[Path] = []
     for position, artifact in enumerate(ordered):
-        overlay_path = benchmark_dir / "overlays" / f"p{artifact.page_index + 1:04d}.png"
+        overlay_path = (
+            benchmark_dir / "overlays" / f"p{artifact.page_index + 1:04d}.png"
+        )
         render_page_comparison(
             run_directory / artifact.source_image,
             {label: pages_by_backend[label][position] for label in labels},

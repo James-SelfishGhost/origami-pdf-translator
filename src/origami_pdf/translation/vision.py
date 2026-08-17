@@ -49,9 +49,7 @@ _PROVIDER_ID_RE = re.compile(r"[^a-z0-9]+")
 _JSON_VALUE = TypeAdapter(JsonValue)
 
 PixelBox = tuple[int, int, int, int]
-FailureType = Literal[
-    "configuration", "budget", "transport", "http", "provider", "schema"
-]
+FailureType = Literal["configuration", "transport", "http", "provider", "schema"]
 
 
 class VisionCandidate(StrictModel):
@@ -61,21 +59,15 @@ class VisionCandidate(StrictModel):
     provider: NonEmptyString
     endpoint_tag: NonEmptyString
     pricing_snapshot_utc: NonEmptyString
-    input_usd_per_million_tokens: Annotated[
-        float, Field(gt=0.0, allow_inf_nan=False)
-    ]
-    output_usd_per_million_tokens: Annotated[
-        float, Field(gt=0.0, allow_inf_nan=False)
-    ]
+    input_usd_per_million_tokens: Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+    output_usd_per_million_tokens: Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
     internal_reasoning_usd_per_million_tokens: Annotated[
         float, Field(ge=0.0, allow_inf_nan=False)
     ]
-    image_token_model: Literal[
-        "gemini3_fixed", "qwen_32px_grid", "openai56_32px_grid"
-    ]
-    output_token_parameter: Literal[
-        "max_tokens", "max_completion_tokens"
-    ] = "max_tokens"
+    image_token_model: Literal["gemini3_fixed", "qwen_32px_grid", "openai56_32px_grid"]
+    output_token_parameter: Literal["max_tokens", "max_completion_tokens"] = (
+        "max_tokens"
+    )
 
     @model_validator(mode="after")
     def validate_route_identity(self) -> VisionCandidate:
@@ -84,7 +76,6 @@ class VisionCandidate(StrictModel):
             if value != value.strip():
                 raise ValueError(f"{field} must not have surrounding whitespace")
         return self
-
 
     def predicted_image_tokens(self, width: int, height: int) -> int:
         if self.image_token_model == "gemini3_fixed":
@@ -95,9 +86,8 @@ class VisionCandidate(StrictModel):
         return grid_tokens
 
     def image_token_accounting_note(self) -> str:
-        if (
-            self.image_token_model == "gemini3_fixed"
-            and not self.model.startswith("google/gemini-3")
+        if self.image_token_model == "gemini3_fixed" and not self.model.startswith(
+            "google/gemini-3"
         ):
             return (
                 "Conservative 1120 image tokens per crop; the Gemini 3 fixed policy "
@@ -231,9 +221,9 @@ class VisionUsage(StrictModel):
     total_tokens: Annotated[int, Field(ge=0)]
     reasoning_tokens: Annotated[int, Field(ge=0)] | None = None
     cached_tokens: Annotated[int, Field(ge=0)] | None = None
-    upstream_inference_cost: Annotated[
-        float, Field(ge=0.0, allow_inf_nan=False)
-    ] | None = None
+    upstream_inference_cost: (
+        Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None
+    ) = None
 
 
 VisionValidationOutcome = Literal[
@@ -305,9 +295,9 @@ class VisionFailure(StrictModel):
     error_type: FailureType
     message: Annotated[str, Field(min_length=1, max_length=1000)]
     latency_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
-    observed_actual_cost: Annotated[
-        float, Field(ge=0.0, allow_inf_nan=False)
-    ] | None = None
+    observed_actual_cost: (
+        Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None
+    ) = None
     provenance: VisionFailureProvenance | None = None
     structured_output_text: Annotated[str, Field(max_length=65_536)] | None = None
     parsed_candidate_fields: dict[str, JsonValue] | None = None
@@ -346,17 +336,11 @@ class VisionAttempt(StrictModel):
 
 
 class VisionBenchmarkReport(StrictModel):
-    schema_version: Literal[2] = 2
+    schema_version: Literal[3] = 3
     crop_manifest_sha256: Sha256
     prompt_version: NonEmptyString
     zdr: bool
     max_output_tokens: Annotated[int, Field(gt=0, le=MAX_VISION_OUTPUT_TOKENS)]
-    max_estimated_request_dollars: Annotated[
-        float, Field(gt=0.0, allow_inf_nan=False)
-    ]
-    max_estimated_run_dollars: Annotated[
-        float, Field(gt=0.0, allow_inf_nan=False)
-    ]
     image_token_accounting_notes: dict[NonEmptyString, NonEmptyString]
     candidates: Annotated[list[VisionCandidate], Field(min_length=1)]
     requested_region_ids: Annotated[list[RegionId], Field(min_length=1)]
@@ -374,9 +358,7 @@ class VisionBenchmarkReport(StrictModel):
         if set(self.image_token_accounting_notes) != set(models):
             raise ValueError("image token accounting notes must cover every model")
         expected = [
-            (model, region)
-            for model in models
-            for region in self.requested_region_ids
+            (model, region) for model in models for region in self.requested_region_ids
         ]
         observed = [
             (attempt.requested_model, attempt.region_id) for attempt in self.attempts
@@ -389,16 +371,11 @@ class VisionBenchmarkReport(StrictModel):
             attempt
             for attempt in self.attempts
             if (attempt.status == "success" and not attempt.cache_hit)
-            or (
-                attempt.failure is not None
-                and attempt.failure.provenance is not None
-            )
+            or (attempt.failure is not None and attempt.failure.provenance is not None)
         ]
         if self.network_requests != len(network_attempts):
             raise ValueError("network request total is inconsistent")
-        expected_estimate = sum(
-            attempt.estimated_cost for attempt in network_attempts
-        )
+        expected_estimate = sum(attempt.estimated_cost for attempt in network_attempts)
         if not math.isclose(
             self.estimated_network_cost,
             expected_estimate,
@@ -456,7 +433,6 @@ class OpenRouterVisionReviewer:
         candidate: VisionCandidate,
         zdr: bool,
         max_tokens: int,
-        max_estimated_request_dollars: float,
         timeout: float,
         prompt_version: str = VISION_PROMPT_VERSION,
         client: httpx.Client | None = None,
@@ -467,27 +443,24 @@ class OpenRouterVisionReviewer:
             raise TranslationConfigurationError("OPENROUTER_API_KEY is required")
         if not isinstance(zdr, bool):
             raise TranslationConfigurationError("zdr must be a boolean")
-        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or not (
-            1 <= max_tokens <= MAX_VISION_OUTPUT_TOKENS
+        if (
+            not isinstance(max_tokens, int)
+            or isinstance(max_tokens, bool)
+            or not (1 <= max_tokens <= MAX_VISION_OUTPUT_TOKENS)
         ):
             raise TranslationConfigurationError("invalid vision max_tokens")
-        for name, value in (
-            ("timeout", timeout),
-            ("max_estimated_request_dollars", max_estimated_request_dollars),
+        if (
+            not isinstance(timeout, (int, float))
+            or isinstance(timeout, bool)
+            or not math.isfinite(timeout)
+            or timeout <= 0
         ):
-            if (
-                not isinstance(value, (int, float))
-                or isinstance(value, bool)
-                or not math.isfinite(value)
-                or value <= 0
-            ):
-                raise TranslationConfigurationError(f"{name} must be positive")
+            raise TranslationConfigurationError("timeout must be positive")
         if not prompt_version.strip():
             raise TranslationConfigurationError("prompt_version must not be empty")
         self.candidate = candidate
         self.zdr = zdr
         self.max_tokens = max_tokens
-        self.max_estimated_request_dollars = float(max_estimated_request_dollars)
         self.prompt_version = prompt_version
         self._timeout = float(timeout)
         self._key = key
@@ -535,10 +508,6 @@ class OpenRouterVisionReviewer:
         text_tokens: int,
         image_tokens: int,
     ) -> VisionSuccess:
-        if estimate > self.max_estimated_request_dollars:
-            raise TranslationConfigurationError(
-                "estimated crop request cost exceeds request ceiling"
-            )
         started = self._clock()
         try:
             response = self._client.post(
@@ -656,9 +625,8 @@ class OpenRouterVisionReviewer:
             outcome="invalid-response-envelope",
         )
         returned_provider = metadata.provider
-        if (
-            returned_provider is not None
-            and not _providers_equivalent(returned_provider, self.candidate.provider)
+        if returned_provider is not None and not _providers_equivalent(
+            returned_provider, self.candidate.provider
         ):
             mismatch = metadata.model_copy(
                 update={"validation_outcome": "provider-mismatch"}
@@ -727,11 +695,7 @@ class OpenRouterVisionReviewer:
         resolved_model = metadata.resolved_model
         usage = metadata.usage
         actual_cost = metadata.actual_cost
-        if (
-            resolved_model is None
-            or usage is None
-            or actual_cost is None
-        ):
+        if resolved_model is None or usage is None or actual_cost is None:
             raise VisionReviewError(
                 "schema",
                 "response is missing required model, usage, or cost provenance",
@@ -991,8 +955,7 @@ class OpenRouterVisionReviewer:
             self.candidate.internal_reasoning_usd_per_million_tokens,
         )
         estimate = (
-            (text_tokens + image_tokens)
-            * self.candidate.input_usd_per_million_tokens
+            (text_tokens + image_tokens) * self.candidate.input_usd_per_million_tokens
             + self.max_tokens * completion_rate
         ) / 1_000_000
         return text_tokens, image_tokens, estimate
@@ -1003,9 +966,10 @@ class OpenRouterVisionReviewer:
             return response.json()
         except (json.JSONDecodeError, UnicodeDecodeError):
             if 200 <= response.status_code < 300:
-                raise TranslationSchemaError("successful response contained invalid JSON")
+                raise TranslationSchemaError(
+                    "successful response contained invalid JSON"
+                )
             return None
-
 
     @staticmethod
     def _usage(body: Mapping[str, object]) -> VisionUsage:
@@ -1019,7 +983,9 @@ class OpenRouterVisionReviewer:
             prompt_tokens=_nonnegative(raw, "prompt_tokens"),
             completion_tokens=_nonnegative(raw, "completion_tokens"),
             total_tokens=_nonnegative(raw, "total_tokens"),
-            reasoning_tokens=_nested_nonnegative(completion_details, "reasoning_tokens"),
+            reasoning_tokens=_nested_nonnegative(
+                completion_details, "reasoning_tokens"
+            ),
             cached_tokens=_nested_nonnegative(prompt_details, "cached_tokens"),
             upstream_inference_cost=_nested_cost(
                 cost_details, "upstream_inference_cost"
@@ -1040,7 +1006,6 @@ class OpenRouterVisionReviewer:
         ):
             raise TranslationSchemaError("response must include actual cost")
         return float(value)
-
 
     @staticmethod
     def _provider_error(body: object) -> str | None:
@@ -1183,25 +1148,24 @@ def benchmark_vision_crops(
     page_index: int,
     zdr: bool,
     max_output_tokens: int,
-    max_estimated_request_dollars: float,
-    max_estimated_run_dollars: float,
     timeout: float,
     prompt_version: str = VISION_PROMPT_VERSION,
     client_factory: Callable[[VisionCandidate], httpx.Client] | None = None,
     monotonic: Callable[[], float] | None = None,
 ) -> VisionBenchmarkReport:
+    """Benchmark exact crop-vision routes, reporting cost without capping it.
+
+    Every candidate request is estimated for the report, and every billed
+    response cost is recorded, but no dollar ceiling rejects a request or halts
+    a run. Structural crop, manifest, and configuration failures still resolve
+    before any network call.
+    """
+
     candidate_list = list(candidates)
     if not candidate_list or len({item.model for item in candidate_list}) != len(
         candidate_list
     ):
         raise ValueError("explicit candidate model names must be non-empty and unique")
-    if (
-        not isinstance(max_estimated_run_dollars, (int, float))
-        or isinstance(max_estimated_run_dollars, bool)
-        or not math.isfinite(max_estimated_run_dollars)
-        or max_estimated_run_dollars <= 0
-    ):
-        raise ValueError("max estimated run dollars must be positive")
     destination = Path(output_dir)
     manifest = create_vision_crop_manifest(
         ocr_json, source_image, region_ids, destination, page_index=page_index
@@ -1216,7 +1180,6 @@ def benchmark_vision_crops(
                 candidate=candidate,
                 zdr=zdr,
                 max_tokens=max_output_tokens,
-                max_estimated_request_dollars=max_estimated_request_dollars,
                 timeout=timeout,
                 prompt_version=prompt_version,
                 client=client_factory(candidate) if client_factory else None,
@@ -1248,26 +1211,25 @@ def benchmark_vision_crops(
                         ),
                     )
                 )
-        misses = [job for job in jobs if job[-1] is None]
-        run_blocked = sum(job[5] for job in misses) > max_estimated_run_dollars
         attempts = []
         network_requests = 0
         estimated_network_cost = 0.0
         actual_network_cost = 0.0
-        actual_blocked = False
-        for candidate, region, reviewer, key, payload, estimate, text_tokens, image_tokens, cached in jobs:
+        for (
+            candidate,
+            region,
+            reviewer,
+            key,
+            payload,
+            estimate,
+            text_tokens,
+            image_tokens,
+            cached,
+        ) in jobs:
             if cached is not None:
-                attempts.append(_success_attempt(candidate, region, key, estimate, cached, True))
-                continue
-            if estimate > max_estimated_request_dollars or run_blocked or actual_blocked:
-                reason = (
-                    "estimated request cost exceeds request ceiling"
-                    if estimate > max_estimated_request_dollars
-                    else "estimated uncached requests exceed run ceiling"
-                    if run_blocked
-                    else "actual run ceiling was already reached"
+                attempts.append(
+                    _success_attempt(candidate, region, key, estimate, cached, True)
                 )
-                attempts.append(_failure_attempt(candidate, region, key, estimate, "budget", reason))
                 continue
             network_requests += 1
             estimated_network_cost += estimate
@@ -1280,40 +1242,15 @@ def benchmark_vision_crops(
                     text_tokens=text_tokens,
                     image_tokens=image_tokens,
                 )
-                cost = success.provenance.actual_cost
-                actual_network_cost += cost
-                if (
-                    cost > max_estimated_request_dollars
-                    or actual_network_cost > max_estimated_run_dollars
-                ):
-                    actual_blocked = actual_network_cost > max_estimated_run_dollars
-                    attempts.append(
-                        _failure_attempt(
-                            candidate,
-                            region,
-                            key,
-                            estimate,
-                            "budget",
-                            "actual response cost exceeds configured ceiling",
-                            provenance=_failure_provenance_from_success(success),
-                            parsed_candidate_fields=json.loads(
-                                success.finding.model_dump_json()
-                            ),
-                        )
-                    )
-                    continue
+                actual_network_cost += success.provenance.actual_cost
                 _write_cache(destination, key, success)
                 attempts.append(
-                    _success_attempt(
-                        candidate, region, key, estimate, success, False
-                    )
+                    _success_attempt(candidate, region, key, estimate, success, False)
                 )
             except VisionReviewError as error:
                 billed_cost = error.provenance.actual_cost
                 if billed_cost is not None:
                     actual_network_cost += billed_cost
-                    if actual_network_cost > max_estimated_run_dollars:
-                        actual_blocked = True
                 attempts.append(
                     _failure_attempt(
                         candidate,
@@ -1347,8 +1284,6 @@ def benchmark_vision_crops(
                 candidate.model: candidate.image_token_accounting_note()
                 for candidate in candidate_list
             },
-            max_estimated_request_dollars=max_estimated_request_dollars,
-            max_estimated_run_dollars=max_estimated_run_dollars,
             candidates=candidate_list,
             requested_region_ids=manifest.requested_region_ids,
             attempts=attempts,
@@ -1382,22 +1317,28 @@ def _tight_box(region: OCRRegion, page: OCRPage) -> PixelBox:
     left = max(0, min(page.width_px - 1, _pixel_floor(min(xs), page.width_px)))
     top = max(0, min(page.height_px - 1, _pixel_floor(min(ys), page.height_px)))
     right = max(left + 1, min(page.width_px, _pixel_ceil(max(xs), page.width_px)))
-    bottom = max(
-        top + 1, min(page.height_px, _pixel_ceil(max(ys), page.height_px))
-    )
+    bottom = max(top + 1, min(page.height_px, _pixel_ceil(max(ys), page.height_px)))
     return left, top, right, bottom
 
 
 def _pixel_floor(normalized: float, extent: int) -> int:
     scaled = normalized * extent
     nearest = round(scaled)
-    return int(nearest) if math.isclose(scaled, nearest, abs_tol=1e-9) else math.floor(scaled)
+    return (
+        int(nearest)
+        if math.isclose(scaled, nearest, abs_tol=1e-9)
+        else math.floor(scaled)
+    )
 
 
 def _pixel_ceil(normalized: float, extent: int) -> int:
     scaled = normalized * extent
     nearest = round(scaled)
-    return int(nearest) if math.isclose(scaled, nearest, abs_tol=1e-9) else math.ceil(scaled)
+    return (
+        int(nearest)
+        if math.isclose(scaled, nearest, abs_tol=1e-9)
+        else math.ceil(scaled)
+    )
 
 
 def _context_box(tight: PixelBox, page: OCRPage) -> PixelBox:
@@ -1533,14 +1474,6 @@ def _failure_attempt(
             structured_output_text=structured_output_text,
             parsed_candidate_fields=parsed_candidate_fields,
         ),
-    )
-
-
-def _failure_provenance_from_success(
-    success: VisionSuccess,
-) -> VisionFailureProvenance:
-    return VisionFailureProvenance.model_validate(
-        success.provenance.model_dump(mode="python")
     )
 
 

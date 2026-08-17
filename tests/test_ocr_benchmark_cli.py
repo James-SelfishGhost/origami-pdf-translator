@@ -20,9 +20,7 @@ TEXTS = {"yomitoku": "hello", "paddle": "world"}
 
 
 def _benchmark_dir_from_output(output: str) -> Path:
-    line = next(
-        line for line in output.splitlines() if line.startswith("Benchmark: ")
-    )
+    line = next(line for line in output.splitlines() if line.startswith("Benchmark: "))
     return Path(line.removeprefix("Benchmark: "))
 
 
@@ -178,17 +176,13 @@ def test_benchmark_cli_writes_artifacts_into_content_addressed_run(
     assert lite_details["detector_infer_onnx"] is True
     assert lite_details["runtime_scope"] == "lazy-load-plus-selected-pages"
     assert lite_details["constructor_seconds"] >= 0.0
-    assert (
-        by_backend["paddle"]["metadata"]["details"]["constructor_seconds"] >= 0.0
-    )
+    assert by_backend["paddle"]["metadata"]["details"]["constructor_seconds"] >= 0.0
     assert by_backend["yomitoku"]["character_error_rate"] is None
     assert (benchmark_dir / "report.txt").is_file()
 
     for backend in ("yomitoku", "paddle"):
         raw = json.loads(
-            (benchmark_dir / "raw" / backend / "p0002.json").read_text(
-                encoding="utf-8"
-            )
+            (benchmark_dir / "raw" / backend / "p0002.json").read_text(encoding="utf-8")
         )
         assert raw["page_index"] == 1
         assert raw["regions"][0]["text"] == TEXTS[backend]

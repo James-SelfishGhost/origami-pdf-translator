@@ -76,7 +76,7 @@ See `docs/PORTABILITY.md` for the support matrix and evidence boundaries.
 
 ### 5.2 CLI before UI
 
-The hard problems are page understanding and faithful reconstruction. A CLI gives reproducible stage boundaries and makes batch processing easy. The first review surface should be a generated static HTML report with source/output crops and editable decision files. Add a local interactive UI only after those contracts stabilize.
+The hard problems remain page understanding and faithful reconstruction. The CLI owns reproducible stage boundaries and batch execution. The Milestone 6 interactive surface was added only after the full-book review draft, queue, revisions, decisions, and audit contracts stabilized: `serve-run` projects those persisted artifacts into a local editor, and the same strict files remain authoritative. Unsaved browser form state is never accepted work.
 
 ### 5.3 Persist an intermediate document model
 
@@ -125,29 +125,64 @@ failed the latency gate and V4 Pro failed the provider-rate gate. Do not use a
 moving “auto” route because reproducibility matters. Require ZDR routing where
 available and record requested/resolved model and provider.
 
-Disable hidden reasoning tokens for translation. Route by throughput within
-dated maximum endpoint prices, include those prices in cache identity, preflight
-the conservative sum of every cache miss, and enforce measured response cost
-after each page. Persist a valid response before reporting a missing-cost or
-ceiling failure so retry cannot duplicate that billable work.
+Use minimal internal reasoning for translation and exclude reasoning text from
+the response. Prompt version `origami-translation-v6` requires immediate schema
+output, short uncertainty reasons, exactly one result per requested region, and
+an immediate stop after the final ID. The completion cap is 128,000 tokens, the
+maximum currently advertised for `z-ai/glm-5.2`; the cap is a safety boundary,
+not permission for extended deliberation.
 
-#### 5.7.1 Vision is a controlled crop benchmark, not a page route
+Route by throughput within dated maximum endpoint prices, include those prices
+in cache identity, and record the conservative estimate plus measured response
+cost for every call. Costs are reported, never capped: no dollar ceiling rejects
+a request or halts a run.
 
-`benchmark-vision-crops` is the only image-bearing workflow. It accepts an OCR
-artifact, its same-page source image, one-based page number, and explicit region
-IDs. The client generates bounded source/diagram crop pairs locally and rejects
-full-page substitution. Each candidate pins the requested model, provider,
-endpoint tag, UTC pricing snapshot, input/output/reasoning prices, image-token
-accounting policy, and output-token parameter.
+Dense pages are split into source-ordered requests of at most 20 regions. Every
+chunk retains the full page, neighboring-page, glossary, and preserve-token
+context. A valid billed chunk is written atomically before later chunks run, so
+resume never repeats recoverable billable work. The strict page artifact merges
+all chunks in original region order and retains per-chunk provenance.
 
-The command requires per-request and whole-run estimated/actual ceilings, an
-output-token limit, a timeout, and an output directory inside the
-content-addressed run unless external output is explicitly acknowledged. It
-preflights every uncached request, validates strict response and report schemas,
-records crop/request hashes plus requested/resolved model and provider
-provenance, retains structured failure evidence, and caches only successful
-responses under an identity that covers the crop, prompt/schema, route/prices,
-privacy setting, and output policy.
+`run-book` uses `openai/gpt-5.6-terra` as a corrective translation fallback
+only when the primary chunk returns invalid schema or an explicit
+completion-length stop. HTTP, authentication, transport, rate-limit, and other
+provider failures keep their normal retry/failure semantics. A successful
+fallback retains the primary chunk path, request identity, and region boundary
+so existing GLM chunks remain reusable; the chunk evidence records Terra's
+actual provenance, usage, and cost. Terra's pinned 2026-08-16 routing ceiling is
+$1 input and $6 output per million tokens. Low-level packet commands require an
+explicit fallback selection.
+
+`translate-packet` accepts bounded API concurrency from 1 to 128 and defaults
+to one request. The 128-worker ceiling can dispatch every page of the 114-page
+sample concurrently without allowing an unbounded thread count on larger
+inputs. The workflow structurally validates and estimates every cache miss
+before opening concurrent workers, persists successful page and chunk artifacts
+independently, and leaves the final manifest in source-page order. A later
+invocation reuses successful artifacts and dispatches only unresolved work.
+
+#### 5.7.1 Vision uses controlled crops, never full pages
+
+`benchmark-vision-crops` remains the explicit comparison command. It accepts an
+OCR artifact, its same-page source image, one-based page number, and explicit
+region IDs. The client generates bounded source/diagram crop pairs locally and
+rejects full-page substitution. Each candidate pins the requested model,
+provider, endpoint tag, UTC pricing snapshot, input/output/reasoning prices,
+image-token accounting policy, and output-token parameter.
+
+The optional `vision_correct` full-book stage is enabled by
+`run-book --vision-corrective-config CONFIG.json`. The strict config pins its
+candidate route, prices, ZDR setting, timeout, completion limit, and prompt
+version. The stage queues only semantic-review blockers attributed to OCR
+uncertainty, source meaning, or diagram-dependent interpretation. It sends one
+confined region crop plus one adjacent-diagram crop, persists strict provenance
+and alternatives, and caches successful calls independently. Vision output is
+evidence for a second normal semantic review; it cannot directly overwrite a
+revision or scorecard, and blocking visual uncertainty remains `needs_review`.
+
+Both paths estimate every uncached request and record measured response cost,
+but no dollar ceiling rejects a request or halts a run. Their identities cover
+the crop, prompt/schema, route/prices, privacy setting, and output policy.
 
 ZDR remains the default. `--no-zdr` is required to acknowledge a retained route;
 it is not inferred from a provider choice. The 2026-08-16 rights-cleared sample
@@ -170,6 +205,12 @@ measurements/labels, terminology consistency, concise English, and safe region
 length. Critical fold, reference, count, or measurement failures cannot be
 accepted or revised; they remain `needs_review`. Corrections stay in a separate
 request-hash-bound revision artifact with reviewer rationale.
+Review prompt `origami-review-v2` uses the same minimal, excluded reasoning
+policy and immediate-output stop rule. Dense review pages use source-ordered
+chunks of at most eight regions because every region returns all eight
+criteria. Valid billed chunks are persisted before aggregation, then merged
+into one exact page revision, reviewed translation, and scorecard.
+
 
 The completed seven-page review partitions all 167 source regions exactly once:
 130 accepted, 33 revised, 4 graphical `false_positive`, and 0 `needs_review`.
@@ -231,6 +272,63 @@ Typesetting policy:
 ### 5.11 Quality gates are deliverables
 
 Every completed run emits machine-readable and HTML audit reports. A PDF without its manifest and audit is not a completed run.
+
+### 5.12 The local editor is a persisted-artifact boundary
+
+`dashboard.py` serves the editor and routes, `review_editor.py` builds the live
+read/write projection, `review_decisions.py` owns exact finding decisions, and
+`review_rerun.py` owns one-page reruns. The UI shows the persisted queue,
+source/review-draft/proof panes, source fallback, region and crop evidence,
+neighbor text, decision sheets, rerun plans, and refreshed queue counts. The
+review draft is always labelled not accepted; when its page is absent, the pane
+explicitly shows the canonical source image rather than implying translated
+output.
+
+Writes replace complete strict artifacts at fixed run-relative destinations:
+`full-book/review/pXXXX.revisions.json`,
+`full-book/book.decision.json`, `glossary/accepted.json`, and
+`full-book/review-decisions.json`. Each request carries the SHA-256 digest the
+editor read (or `null` for an absent destination). A changed digest returns a
+conflict instead of overwriting newer work. Successful writes are atomic,
+strictly re-read, and remain authoritative after the browser closes; exact
+finding decisions also trigger a deterministic queue rebuild.
+
+A finding decision is bound both to its canonical identity
+(page/category/region/stage) and to the paths and SHA-256 digests of the evidence
+that produced it. `confirmed` and unresolved OCR adjudications stay open.
+`rejected`, `waived`, and an OCR adjudication that selects a reading suppress
+only the exact matching finding. Changed or unhashed evidence reopens or keeps
+the finding open. P0 integrity, identity, coverage, missing-artifact, and stage
+failures can only be confirmed and must be fixed at their producer; editor
+decisions never rewrite OCR, proof, audit, ledger, progress, source, or final PDF
+artifacts.
+
+The supported one-page plans are `apply_revision`, network `review`, `proof`,
+`apply_revision+proof`, and `review+proof`. Applying a revision and network
+review are mutually exclusive because both settle the reviewed translation.
+Every request pins the queue, ledger, and all action inputs before mutation.
+Network review is unavailable unless
+`full-book/review/text-review.config.json` strictly names the document, review
+model/routing identity, prompt, ZDR choice, output/request/concurrency bounds,
+and pricing policy; no model, provider, or price policy is inferred. Each
+attempt persists
+`full-book/rerun/pXXXX.rerun.json` before work starts and records ordered action
+transitions, input/output digests, resulting queue digest or rebuild error, and
+`complete`, `needs_review`, or `failed` state. A proof-audit failure remains
+`needs_review`, and a page rerun never finalizes the book.
+
+The production finalizer remains separate and strict. `run-book` derives the
+queue before assembly, refuses any P0/P1 finding or non-complete full-book run,
+requires every source page, then applies the document audit gates. Final audit
+and report artifacts are persisted before a failing exit. Editor mechanics do
+not establish human acceptance, resolve a blocker by themselves, or make a
+review-draft/final PDF accepted.
+
+The editor is also a diagnostic surface. A reviewer may pause per-finding
+adjudication, inspect a recurring pattern, and choose an upstream OCR,
+translation, vision, or layout fix instead. That fix must regenerate its
+affected persisted artifacts and queue entries normally; an observation in the
+browser is not itself a decision or acceptance record.
 
 ## 6. Intermediate data contract
 
@@ -313,6 +411,10 @@ There is no implicit “skipped” state.
 runs/<document-id>/
   manifest.json
   config.snapshot.toml
+  source.pdf
+  full_book.ledger.json
+  full_book.report.json
+  progress.json
   glossary/
     accepted.json
   benchmarks/
@@ -354,6 +456,29 @@ runs/<document-id>/
         proof.source.pdf
         proof.cleaned.png
         audit.json
+  full-book/
+    review-queue.json
+    review-decisions.json
+    book.decision.json
+    review/
+      text-review.config.json
+      pXXXX.revisions.json
+      pXXXX.reviewed.json
+      pXXXX.scorecard.json
+    review-draft/
+      book.REVIEW-DRAFT.NOT-ACCEPTED.pdf
+      book.REVIEW-DRAFT.NOT-ACCEPTED.manifest.json
+    rerun/
+      pXXXX.rerun.json
+      pXXXX/semantic-review/
+    pages/page-XXXX/
+      proof.pdf
+      audit.json
+      page.evidence.json
+    book.translated.pdf
+    book.source-reference.pdf
+    book.audit.json
+    book.report.html
   output/
     translated.pdf
     audit.json
@@ -513,6 +638,34 @@ timezone-aware timestamps, and only normalized relative artifact paths. It is
 operational evidence for monitoring and interrupted-run diagnosis, not an
 alternate success gate; `packet.audit.json` remains authoritative.
 
+Milestone 5 adds a separate full-book boundary without weakening
+`PacketBuildSpec`. `FullBookRunSpec` covers every zero-based source page, binds
+each configured stage to an adapter ID and configuration SHA-256, and may select
+a smaller execution subset for smoke runs while the durable ledger retains full
+document coverage. Selected terminology/reference pages run as a prerequisite
+batch before other selected pages.
+
+`full_book.ledger.json` records each page-stage state, attempts, source/input
+identity, configuration identity, output path, and output SHA-256.
+`full_book.report.json` provides deterministic failure and review summaries;
+root `progress.json` remains the dashboard projection. Resume reuses a completed
+stage only when its identities and output bytes still match. Interrupted work is
+retry-eligible, while failed work retries only when its worker explicitly marks
+the failure transient. Ledger and progress writes are serialized and atomic even
+when page workers run concurrently. Production adapters bind render, OCR,
+translation, semantic review, bounded crop correction, proof, and the separate
+document-finalization boundary. A deterministic persisted review queue blocks
+accepted assembly on P0/P1 findings.
+
+`build-review-draft` is a separate non-acceptance boundary. It assembles one
+page for every source page, choosing a hash-verified accepted proof only when
+the queue has no blocker for that page and otherwise using the immutable
+source-render page. Its strict manifest records the selected path/hash,
+geometry, blocked region IDs/categories, and `accepted=false`; PDF metadata and
+the filename both say `REVIEW DRAFT / NOT ACCEPTED`. This artifact supports
+human review without weakening the finalizer or pretending Japanese fallback
+pages are translated.
+
 The M5 Pro packet runtime is dominated by deterministic mask dilation, not OCR,
 PDF rasterization, assembly, or model inference. A 575.323-second profile
 attributed 522.253 seconds to 216 full-frame Pillow maximum filters. The same
@@ -536,6 +689,9 @@ origami-pdf apply-revisions TRANSLATION.json REVISIONS.json ...
 origami-pdf render-page-proof SOURCE.pdf SOURCE.png OCR.json REVIEWED.json ...
 origami-pdf render-packet SOURCE.pdf SPEC.json --output-dir ...
 origami-pdf serve-run RUN_DIR --port ...
+origami-pdf run-book RUN_DIR ...
+origami-pdf review-book RUN_DIR
+origami-pdf build-review-draft RUN_DIR
 ```
 
 `render-packet` is the packet boundary. Its strict spec names 6–10 unique source
@@ -554,17 +710,20 @@ page proof, the assembly, or a blocking check fails — and only then does the
 command exit non-zero with the failing checks on stdout. A blocked or failed
 packet is therefore as inspectable as a passing one.
 
-`serve-run` is a separate, loopback-only read surface over one selected run. It
-serves a defensive JSON projection and bounded in-memory PNG previews of
-confined single-page PDFs; it never executes artifact HTML or writes review
-state. The command supports live progress and historical packet fallback. The
-Milestone 6 editor remains deferred until the full-book contracts survive and
-will write the same revision files consumed by the CLI.
+`serve-run` is a separate, loopback-only editor over one selected run. It binds
+only `127.0.0.1`, serves the dashboard plus defensive live JSON projections,
+and exposes confined allow-listed artifacts or bounded in-memory PNG previews;
+artifact HTML is never executed. `GET /api/review` and
+`GET /api/review/pages/{zero-based-index}` project review state. Strict `PUT`
+routes persist a page revision, book decision, glossary, or exact finding
+decision; `POST /api/review/pages/{zero-based-index}/rerun` executes one
+digest-pinned page plan. Malformed input is rejected, stale writes/reruns return
+conflicts, and no decision authority lives in browser storage.
 
-Future orchestration may expose `translate`, `resume`, `review`, `audit`, and
-`assemble`, but it must not hide these persisted stage boundaries. Resume reads
-content-hash state and performs only actionable incomplete work. Assembly
-refuses unresolved review items unless passed an explicit waiver file.
+The dashboard refreshes persisted queue state after writes and reruns, but it is
+not a second scheduler or finalizer. CLI orchestration retains the same stage
+boundaries, content-hash resume behavior, P0/P1 queue gate, complete-page
+requirement, and final document audits.
 
 ## 10. Configuration
 
@@ -580,7 +739,7 @@ Configuration should separate:
 - cleanup strategy thresholds;
 - font/readability constraints;
 - audit thresholds; and
-- concurrency/cost ceilings.
+- concurrency bounds.
 
 Secrets come only from environment variables or an OS key store. A config snapshot records secret names, never values.
 
@@ -592,17 +751,21 @@ Secrets come only from environment variables or an OS key store. A config snapsh
 - Preserve failed API payload metadata without storing page image bodies.
 - A page may be retried independently.
 - Changing an upstream artifact invalidates dependent stages by content hash.
-- Manual edits create a new accepted revision; they do not mutate model output history.
+- Manual edits create a new persisted revision; they do not mutate model output history or imply page/book acceptance.
 
 ## 12. Security
 
-PDF parsing and image decoders process untrusted content. Keep dependencies patched, avoid shell interpolation, enforce file-size/page-count limits, and use local temporary directories with restrictive permissions. Do not expose a future review server beyond localhost by default.
+PDF parsing and image decoders process untrusted content. Keep dependencies patched, avoid shell interpolation, enforce file-size/page-count limits, and use local temporary directories with restrictive permissions. The editor is intentionally fixed to `127.0.0.1`; run-relative path confinement, an artifact-type allow list, no-store state responses, a restrictive content-security policy, and no-referrer/same-origin headers reduce accidental scan disclosure. This is a private single-user local tool, not an authenticated multi-user service, and it must not be rebound or proxied to a network.
 
 OpenRouter calls should:
 
-- enforce ZDR by default; permit non-ZDR image calls only in the controlled
-  benchmark after explicit `--no-zdr` acknowledgement;
-- send only named source/diagram crop pairs, never a full page;
+- enforce ZDR by default and require an explicit, recorded per-run
+  acknowledgement before using a non-ZDR image route;
+- treat the current 114-page sample as explicitly authorized for relevant
+  vision evidence, including non-ZDR routing, because the user has stated that
+  the material is not private;
+- send the smallest image that supplies the required context; the implemented
+  adapters send named source/diagram crop pairs and never a full page or PDF;
 - exclude source filenames and local paths;
 - avoid plugins/tools;
 - use bounded timeouts/retries; and

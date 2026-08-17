@@ -44,9 +44,7 @@ def _backend_panel(
     panel = original.copy()
     draw = ImageDraw.Draw(panel)
     for region in page.regions:
-        points = [
-            (x * panel.width, y * panel.height) for x, y in region.polygon
-        ]
+        points = [(x * panel.width, y * panel.height) for x, y in region.polygon]
         draw.polygon(points, outline=color, width=_POLYGON_WIDTH)
         left = min(x for x, _ in points)
         top = min(y for _, y in points)

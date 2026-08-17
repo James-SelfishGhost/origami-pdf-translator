@@ -32,7 +32,6 @@ class TranslationCriterion(StrictModel):
     notes: NonEmptyString | None = None
 
 
-
 class CriticalSemanticError(StrictModel):
     category: CriticalSemanticErrorCategory
     description: NonEmptyString
@@ -205,9 +204,7 @@ def read_translation_scorecard(path: Path) -> TranslationScorecard:
     return TranslationScorecard.model_validate_json(payload)
 
 
-def write_translation_scorecard(
-    path: Path, scorecard: TranslationScorecard
-) -> None:
+def write_translation_scorecard(path: Path, scorecard: TranslationScorecard) -> None:
     """Atomically persist one deterministic semantic scorecard."""
 
     atomic_write_json(Path(path), scorecard)

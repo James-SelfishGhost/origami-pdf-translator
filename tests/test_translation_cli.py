@@ -5,11 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from origami_pdf import cli
 from origami_pdf.ocr import BackendMetadata, OCRPage, write_ocr_page
 from origami_pdf.translation import (
+    DEFAULT_CORRECTIVE_FALLBACK_MODEL,
     DEFAULT_OPENROUTER_MODEL,
     ModelPricePolicy,
     TranslationSchemaError,
@@ -90,7 +92,7 @@ def test_translate_cli_allows_external_output_only_with_acknowledgement(
     assert called is True
 
 
-def test_translate_cli_passes_explicit_unpriced_policy_and_budget(
+def test_translate_cli_passes_explicit_unpriced_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ocr_path = _ocr_artifact(tmp_path)
@@ -126,8 +128,6 @@ def test_translate_cli_passes_explicit_unpriced_policy_and_budget(
             "1.25",
             "--max-output-tokens",
             "256",
-            "--max-estimated-request-dollars",
-            "0.002",
         ],
     )
 
@@ -135,7 +135,11 @@ def test_translate_cli_passes_explicit_unpriced_policy_and_budget(
     assert captured["model"] == "example/unpriced"
     assert captured["allow_unpriced_model"] is True
     assert captured["max_output_tokens"] == 256
-    assert captured["max_estimated_request_dollars"] == 0.002
+    assert "max_estimated_request_dollars" not in captured
+    assert (
+        "--max-estimated-request-dollars"
+        not in RUNNER.invoke(cli.app, ["translate-page", "--help"]).output
+    )
     policy = captured["price_policy"]
     assert isinstance(policy, ModelPricePolicy)
     assert policy.input_usd_per_million_tokens == 0.5
@@ -173,6 +177,8 @@ def test_translate_cli_default_model_has_pinned_budget_policy(
     assert captured["model"] == DEFAULT_OPENROUTER_MODEL
     assert captured["allow_unpriced_model"] is False
     assert captured["price_policy"] is None
+    assert captured["fallback_model"] is None
+    assert captured["fallback_price_policy"] is None
 
 
 def test_translate_cli_rejects_unpriced_model_before_workflow(
@@ -204,6 +210,17 @@ def test_translate_cli_rejects_unpriced_model_before_workflow(
     assert "no pinned price metadata" in result.output
     assert called is False
 
+
+def test_translate_packet_fallback_is_explicit() -> None:
+    command = get_command(cli.app)
+    translate_packet = command.get_command(None, "translate-packet")
+    assert translate_packet is not None
+    fallback = next(
+        parameter
+        for parameter in translate_packet.params
+        if "--fallback-model" in getattr(parameter, "opts", ())
+    )
+    assert fallback.default is None
 
 
 def test_translate_packet_cli_rejects_external_output_without_acknowledgement(
@@ -264,8 +281,15 @@ def test_translate_packet_cli_reports_cost_cache_and_review_counts(
             "--output-dir",
             str(output_dir),
             "--allow-external-output",
-            "--max-estimated-run-dollars",
-            "0.02",
+            "--max-api-concurrency",
+            "3",
+            "--fallback-model",
+            "example/fallback",
+            "--allow-unpriced-model",
+            "--fallback-input-price-per-million-tokens",
+            "1",
+            "--fallback-output-price-per-million-tokens",
+            "6",
         ],
     )
 
@@ -275,7 +299,18 @@ def test_translate_packet_cli_reports_cost_cache_and_review_counts(
     assert payload["cache_hits"] == 1
     assert payload["needs_review"] == 2
     assert payload["actual_cost"] == 0.001
-    assert captured["max_estimated_run_dollars"] == 0.02
+    assert "max_estimated_run_dollars" not in captured
+    help_output = RUNNER.invoke(cli.app, ["translate-packet", "--help"]).output
+    assert "--max-estimated-request-dollars" not in help_output
+    assert "--max-estimated-run-dollars" not in help_output
+    assert captured["max_api_concurrency"] == 3
+    assert captured["fallback_model"] == "example/fallback"
+    fallback_policy = captured["fallback_price_policy"]
+    assert isinstance(fallback_policy, ModelPricePolicy)
+    assert fallback_policy.input_usd_per_million_tokens == 1.0
+    assert fallback_policy.output_usd_per_million_tokens == 6.0
+    assert DEFAULT_CORRECTIVE_FALLBACK_MODEL == "openai/gpt-5.6-terra"
+
 
 def test_translate_packet_cli_reports_provider_failures_as_runtime_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

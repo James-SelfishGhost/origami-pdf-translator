@@ -65,6 +65,7 @@ class NormalizedPolygon(RenderingModel):
                 points.append(NormalizedPoint(x=float(x), y=float(y)))
         return cls(points=tuple(points))
 
+
 class NormalizedBox(RenderingModel):
     left: float
     top: float
@@ -81,7 +82,6 @@ class NormalizedBox(RenderingModel):
         if self.left >= self.right or self.top >= self.bottom:
             raise ValueError("replacement box must have positive width and height")
         return self
-
 
 
 class SourcePolygon(RenderingModel):
@@ -146,8 +146,7 @@ class CleanupRegion(RenderingModel):
                 "a cleanup reinclude box requires an excluded box to reopen"
             )
         distinct = {
-            (box.left, box.top, box.right, box.bottom)
-            for box in self.reinclude_boxes
+            (box.left, box.top, box.right, box.bottom) for box in self.reinclude_boxes
         }
         if len(distinct) != len(self.reinclude_boxes):
             raise ValueError("cleanup reinclude boxes must be distinct")
@@ -319,9 +318,7 @@ def coerce_text_placement(placement: TextPlacement | Any) -> TextPlacement:
         alignment=getattr(placement, "alignment", "left"),
         orientation=getattr(placement, "orientation", "horizontal"),
         protected_marker=getattr(placement, "protected_marker", None),
-        replacement_box_override=getattr(
-            placement, "replacement_box_override", None
-        ),
+        replacement_box_override=getattr(placement, "replacement_box_override", None),
     )
 
 

@@ -4,17 +4,21 @@ import base64
 import hashlib
 import math
 import re
+import threading
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, overload
 
 from dotenv import load_dotenv
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from origami_pdf.manifest import Sha256, atomic_write_json
 from origami_pdf.ocr import OCRPage, read_ocr_page
 
 from .cache import translation_cache_key
-from .glossary import GlossaryArtifact
+from .glossary import GlossaryApplicabilityOverride, GlossaryArtifact
 from .models import (
     GlossaryEntry,
     StrictModel,
@@ -22,14 +26,18 @@ from .models import (
     TranslationContext,
     TranslationItem,
     TranslationRequest,
+    TranslatorProvenance,
+    UsageMetadata,
 )
 from .openrouter import (
-    DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_PROMPT_VERSION,
+    MAX_REQUEST_ITEMS,
     ModelPricePolicy,
     OpenRouterTranslator,
     TranslationConfigurationError,
+    TranslationError,
+    TranslationLengthError,
     TranslationSchemaError,
     resolve_model_price_policy,
 )
@@ -56,8 +64,92 @@ _MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_NEIGHBOR_TEXT_ITEMS = 64
 _MAX_NEIGHBOR_TEXT_UTF8_BYTES = 16 * 1024
 _MAX_PACKET_MANIFEST_BYTES = 8 * 1024 * 1024
-DEFAULT_MAX_ESTIMATED_RUN_DOLLARS = 0.50
+_MISSING_RESPONSE_COST_MESSAGE = (
+    "OpenRouter response cost is required for every new packet page"
+)
+DEFAULT_MAX_API_CONCURRENCY = 1
+MAX_API_CONCURRENCY = 128
+DEFAULT_MAX_REGIONS_PER_REQUEST = 20
+_MAX_TRANSLATION_ARTIFACT_BYTES = 32 * 1024 * 1024
+_MAX_TRANSLATION_CHUNK_ARTIFACT_BYTES = 16 * 1024 * 1024
 TRANSLATION_PACKET_MANIFEST_NAME = "packet.translation-manifest.json"
+
+
+class TranslationPacketError(TranslationError):
+    """Deterministic aggregate error for a packet run with several failed pages."""
+
+    def __init__(self, page_failures: Sequence[tuple[int, Exception]]) -> None:
+        self.page_failures = tuple(page_failures)
+        summary = "; ".join(
+            f"page {page_index + 1}: {type(error).__name__}: {error}"
+            for page_index, error in self.page_failures
+        )
+        super().__init__(f"{len(self.page_failures)} packet pages failed: {summary}")
+
+
+class TranslationChunkEvidence(StrictModel):
+    schema_version: Literal[1] = 1
+    chunk_index: Annotated[int, Field(ge=0)]
+    chunk_count: Annotated[int, Field(ge=1)]
+    request_sha256: Sha256
+    source_region_ids: Annotated[
+        list[Annotated[str, Field(min_length=1)]], Field(min_length=1)
+    ]
+    provenance: TranslatorProvenance
+    response_id: str | None = None
+    created: int | None = None
+    usage: UsageMetadata | None = None
+    cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    latency_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+
+
+class TranslationChunkArtifact(StrictModel):
+    schema_version: Literal[1] = 1
+    document_id: Sha256
+    source_image_sha256: Sha256
+    page_request_sha256: Sha256
+    request_sha256: Sha256
+    zdr: bool
+    model: Annotated[str, Field(min_length=1)]
+    prompt_version: Annotated[str, Field(min_length=1)]
+    page_index: Annotated[int, Field(ge=0)]
+    chunk_index: Annotated[int, Field(ge=0)]
+    chunk_count: Annotated[int, Field(ge=1)]
+    max_regions_per_request: (
+        Annotated[int, Field(ge=1, le=MAX_REQUEST_ITEMS)] | None
+    ) = None
+    source_region_ids: Annotated[
+        list[Annotated[str, Field(min_length=1)]], Field(min_length=1)
+    ]
+    result: TranslationBatchResult
+
+    @model_validator(mode="after")
+    def validate_chunk(self) -> TranslationChunkArtifact:
+        if self.chunk_index >= self.chunk_count:
+            raise ValueError("translation chunk index must be less than chunk count")
+        if (self.chunk_count > 1) != (self.max_regions_per_request is not None):
+            raise ValueError(
+                "only split translation chunks record max_regions_per_request"
+            )
+        if self.source_region_ids != self.result.requested_region_ids:
+            raise ValueError(
+                "translation chunk source region IDs must match the batch request"
+            )
+        return self
+
+    def evidence(self) -> TranslationChunkEvidence:
+        return TranslationChunkEvidence(
+            chunk_index=self.chunk_index,
+            chunk_count=self.chunk_count,
+            request_sha256=self.request_sha256,
+            source_region_ids=self.source_region_ids,
+            provenance=self.result.provenance,
+            response_id=self.result.response_id,
+            created=self.result.created,
+            usage=self.result.usage,
+            cost=self.result.cost,
+            latency_seconds=self.result.latency_seconds,
+        )
 
 
 class TranslationArtifact(StrictModel):
@@ -70,6 +162,10 @@ class TranslationArtifact(StrictModel):
     prompt_version: Annotated[str, Field(min_length=1)]
     page_index: Annotated[int, Field(ge=0)]
     source_region_ids: list[Annotated[str, Field(min_length=1)]]
+    max_regions_per_request: (
+        Annotated[int, Field(ge=1, le=MAX_REQUEST_ITEMS)] | None
+    ) = None
+    chunk_evidence: list[TranslationChunkEvidence] = Field(default_factory=list)
     result: TranslationBatchResult
 
     @model_validator(mode="after")
@@ -77,6 +173,41 @@ class TranslationArtifact(StrictModel):
         if self.source_region_ids != self.result.requested_region_ids:
             raise ValueError(
                 "translation artifact source region IDs must match the batch request"
+            )
+        if self.chunk_evidence:
+            chunk_indexes = [chunk.chunk_index for chunk in self.chunk_evidence]
+            chunk_counts = {chunk.chunk_count for chunk in self.chunk_evidence}
+            if chunk_indexes != list(
+                range(len(self.chunk_evidence))
+            ) or chunk_counts != {len(self.chunk_evidence)}:
+                raise ValueError(
+                    "translation chunk evidence must be complete and in chunk order"
+                )
+            if (len(self.chunk_evidence) > 1) != (
+                self.max_regions_per_request is not None
+            ):
+                raise ValueError(
+                    "only split translation artifacts record max_regions_per_request"
+                )
+            evidenced_regions = [
+                region_id
+                for chunk in self.chunk_evidence
+                for region_id in chunk.source_region_ids
+            ]
+            if evidenced_regions != self.source_region_ids:
+                raise ValueError(
+                    "translation chunk evidence must cover source regions exactly once "
+                    "in source order"
+                )
+            if [
+                result.region_id for result in self.result.results
+            ] != self.source_region_ids:
+                raise ValueError(
+                    "chunked translation results must remain in source region order"
+                )
+        if self.max_regions_per_request is not None and not self.chunk_evidence:
+            raise ValueError(
+                "split translation artifacts require complete chunk evidence"
             )
         return self
 
@@ -97,8 +228,14 @@ class PacketTranslationPage(StrictModel):
     def validate_page_record(self) -> PacketTranslationPage:
         relative = PurePosixPath(self.translation_path)
         expected = f"p{self.page_index + 1:04d}.translation.json"
-        if relative.is_absolute() or ".." in relative.parts or self.translation_path != expected:
-            raise ValueError(f"translation_path must be the deterministic relative path {expected}")
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or self.translation_path != expected
+        ):
+            raise ValueError(
+                f"translation_path must be the deterministic relative path {expected}"
+            )
         if self.cache_hit and self.actual_cost is not None:
             raise ValueError("cached packet pages must not record a new actual cost")
         if not self.cache_hit and self.actual_cost is None:
@@ -110,23 +247,7 @@ class _PacketPageFailure(StrictModel):
     schema_version: Literal[1] = 1
     request_sha256: Sha256
     translation_sha256: Sha256
-    reason: Literal["missing_response_cost", "actual_run_ceiling_exceeded"]
-    observed_actual_cost: Annotated[
-        float, Field(ge=0.0, allow_inf_nan=False)
-    ] | None = None
-    run_ceiling: Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
-
-    @model_validator(mode="after")
-    def validate_failure_cost(self) -> _PacketPageFailure:
-        if self.reason == "missing_response_cost" and self.observed_actual_cost is not None:
-            raise ValueError("missing-cost failures must not record an observed cost")
-        if (
-            self.reason == "actual_run_ceiling_exceeded"
-            and self.observed_actual_cost is None
-        ):
-            raise ValueError("actual-cost failures must record the observed run cost")
-        return self
-
+    reason: Literal["missing_response_cost"]
 
 
 class TranslationPacketManifest(StrictModel):
@@ -150,7 +271,9 @@ class TranslationPacketManifest(StrictModel):
         if self.cache_hits != expected_hits:
             raise ValueError("packet cache_hits must equal the cached page count")
         estimated = sum(page.estimated_cost for page in self.pages)
-        if not math.isclose(self.estimated_cost, estimated, rel_tol=1e-12, abs_tol=1e-12):
+        if not math.isclose(
+            self.estimated_cost, estimated, rel_tol=1e-12, abs_tol=1e-12
+        ):
             raise ValueError("packet estimated_cost must equal the page estimate sum")
         if self.cache_hits == len(self.pages):
             if self.actual_cost is not None:
@@ -228,6 +351,38 @@ def build_translation_request(
     )
 
 
+def _validate_fallback_config(
+    *,
+    fallback_model: str | None,
+    allow_unpriced_model: bool,
+    fallback_price_policy: ModelPricePolicy | None,
+) -> None:
+    if fallback_model is None:
+        if fallback_price_policy is not None:
+            raise TranslationConfigurationError(
+                "fallback_price_policy requires fallback_model"
+            )
+        return
+    resolve_model_price_policy(
+        fallback_model,
+        allow_unpriced_model=allow_unpriced_model,
+        price_policy=fallback_price_policy,
+    )
+
+
+def _translate_with_fallback(
+    primary: OpenRouterTranslator,
+    fallback: OpenRouterTranslator | None,
+    request: TranslationRequest,
+) -> TranslationBatchResult:
+    try:
+        return primary.translate(request)
+    except (TranslationSchemaError, TranslationLengthError):
+        if fallback is None:
+            raise
+    return fallback.translate(request)
+
+
 def translate_ocr_page(
     ocr_path: Path,
     *,
@@ -239,16 +394,24 @@ def translate_ocr_page(
     prompt_version: str = DEFAULT_PROMPT_VERSION,
     zdr: bool = True,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-    max_estimated_request_dollars: float = DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
+    max_regions_per_request: int = DEFAULT_MAX_REGIONS_PER_REQUEST,
     allow_unpriced_model: bool = False,
     price_policy: ModelPricePolicy | None = None,
+    fallback_model: str | None = None,
+    fallback_price_policy: ModelPricePolicy | None = None,
 ) -> tuple[TranslationArtifact, bool]:
     """Translate one OCR page, returning ``(artifact, cache_hit)``."""
 
+    _validate_max_regions_per_request(max_regions_per_request)
     effective_price_policy = resolve_model_price_policy(
         model,
         allow_unpriced_model=allow_unpriced_model,
         price_policy=price_policy,
+    )
+    _validate_fallback_config(
+        fallback_model=fallback_model,
+        allow_unpriced_model=allow_unpriced_model,
+        fallback_price_policy=fallback_price_policy,
     )
     page = read_ocr_page(Path(ocr_path))
     request = build_translation_request(
@@ -257,6 +420,7 @@ def translate_ocr_page(
         glossary=glossary,
         page_title=page_title,
     )
+    chunk_requests = _chunk_requests(request, max_regions_per_request)
     request_sha256 = _request_sha256(
         request,
         page=page,
@@ -265,34 +429,106 @@ def translate_ocr_page(
         zdr=zdr,
         max_output_tokens=max_output_tokens,
         price_policy=effective_price_policy,
+        max_regions_per_request=(
+            max_regions_per_request if len(chunk_requests) > 1 else None
+        ),
     )
     destination = Path(output_path)
     existing = _cached_artifact(destination, page, request_sha256)
     if existing is not None:
         return existing, True
 
-    load_dotenv(override=False)
-    with OpenRouterTranslator(
+    chunk_hashes = _chunk_request_hashes(
+        chunk_requests,
+        page=page,
+        page_request_sha256=request_sha256,
         model=model,
         prompt_version=prompt_version,
         zdr=zdr,
-        max_tokens=max_output_tokens,
-        max_estimated_request_dollars=max_estimated_request_dollars,
-        allow_unpriced_model=allow_unpriced_model,
-        price_policy=price_policy,
-    ) as translator:
-        result = translator.translate(request)
-    artifact = _translation_artifact(
+        max_output_tokens=max_output_tokens,
+        max_regions_per_request=max_regions_per_request,
+        price_policy=effective_price_policy,
+    )
+    chunks = [
+        _cached_chunk_artifact(
+            _chunk_artifact_path(destination, page, chunk_index),
+            page=page,
+            page_request_sha256=request_sha256,
+            chunk_request_sha256=chunk_hash,
+            chunk_index=chunk_index,
+            chunk_count=len(chunk_requests),
+            max_regions_per_request=(
+                max_regions_per_request if len(chunk_requests) > 1 else None
+            ),
+        )
+        for chunk_index, chunk_hash in enumerate(chunk_hashes)
+    ]
+    missing = [index for index, chunk in enumerate(chunks) if chunk is None]
+    if missing:
+        load_dotenv(override=False)
+        with ExitStack() as stack:
+            translator = stack.enter_context(
+                OpenRouterTranslator(
+                    model=model,
+                    prompt_version=prompt_version,
+                    zdr=zdr,
+                    max_tokens=max_output_tokens,
+                    allow_unpriced_model=allow_unpriced_model,
+                    price_policy=price_policy,
+                )
+            )
+            fallback = (
+                stack.enter_context(
+                    OpenRouterTranslator(
+                        model=fallback_model,
+                        prompt_version=prompt_version,
+                        zdr=zdr,
+                        max_tokens=max_output_tokens,
+                        allow_unpriced_model=allow_unpriced_model,
+                        price_policy=fallback_price_policy,
+                    )
+                )
+                if fallback_model is not None
+                else None
+            )
+            for chunk_index in missing:
+                result = _translate_with_fallback(
+                    translator, fallback, chunk_requests[chunk_index]
+                )
+                chunk = _translation_chunk_artifact(
+                    page,
+                    chunk_requests[chunk_index],
+                    page_request_sha256=request_sha256,
+                    request_sha256=chunk_hashes[chunk_index],
+                    model=model,
+                    prompt_version=prompt_version,
+                    zdr=zdr,
+                    chunk_index=chunk_index,
+                    chunk_count=len(chunk_requests),
+                    max_regions_per_request=(
+                        max_regions_per_request if len(chunk_requests) > 1 else None
+                    ),
+                    result=result,
+                )
+                atomic_write_json(
+                    _chunk_artifact_path(destination, page, chunk_index), chunk
+                )
+                chunks[chunk_index] = chunk
+
+    artifact = _merge_translation_chunks(
         page,
         request,
         request_sha256=request_sha256,
         model=model,
         prompt_version=prompt_version,
         zdr=zdr,
-        result=result,
+        max_regions_per_request=(
+            max_regions_per_request if len(chunk_requests) > 1 else None
+        ),
+        chunks=_complete_chunks(chunks),
     )
     atomic_write_json(destination, artifact)
-    return artifact, False
+    return artifact, not missing
 
 
 def translate_ocr_packet(
@@ -304,22 +540,28 @@ def translate_ocr_packet(
     prompt_version: str = DEFAULT_PROMPT_VERSION,
     zdr: bool = True,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-    max_estimated_request_dollars: float = DEFAULT_MAX_ESTIMATED_REQUEST_DOLLARS,
-    max_estimated_run_dollars: float = DEFAULT_MAX_ESTIMATED_RUN_DOLLARS,
+    max_api_concurrency: int = DEFAULT_MAX_API_CONCURRENCY,
+    max_regions_per_request: int = DEFAULT_MAX_REGIONS_PER_REQUEST,
     allow_unpriced_model: bool = False,
     price_policy: ModelPricePolicy | None = None,
+    fallback_model: str | None = None,
+    fallback_price_policy: ModelPricePolicy | None = None,
 ) -> TranslationPacketManifest:
-    """Translate an ordered OCR packet with contextual caching and a run ceiling."""
+    """Translate an ordered OCR packet with resumable region chunks."""
 
     if not ocr_paths:
         raise ValueError("at least one OCR page is required")
     if (
-        not isinstance(max_estimated_run_dollars, (int, float))
-        or isinstance(max_estimated_run_dollars, bool)
-        or not math.isfinite(max_estimated_run_dollars)
-        or max_estimated_run_dollars <= 0
+        not isinstance(max_api_concurrency, int)
+        or isinstance(max_api_concurrency, bool)
+        or max_api_concurrency < 1
+        or max_api_concurrency > MAX_API_CONCURRENCY
     ):
-        raise ValueError("max_estimated_run_dollars must be a finite positive number")
+        raise ValueError(
+            "max_api_concurrency must be an integer between 1 and "
+            f"{MAX_API_CONCURRENCY}"
+        )
+    _validate_max_regions_per_request(max_regions_per_request)
 
     paths = [Path(path) for path in ocr_paths]
     pages = [read_ocr_page(path) for path in paths]
@@ -339,6 +581,11 @@ def translate_ocr_packet(
         allow_unpriced_model=allow_unpriced_model,
         price_policy=price_policy,
     )
+    _validate_fallback_config(
+        fallback_model=fallback_model,
+        allow_unpriced_model=allow_unpriced_model,
+        fallback_price_policy=fallback_price_policy,
+    )
 
     requests = [
         build_translation_request(
@@ -346,8 +593,7 @@ def translate_ocr_packet(
             glossary=glossary.accepted_entries,
             preceding_text=(
                 _neighbor_text(pages[index - 1])
-                if index > 0
-                and pages[index - 1].page_index == page.page_index - 1
+                if index > 0 and pages[index - 1].page_index == page.page_index - 1
                 else []
             ),
             following_text=(
@@ -359,6 +605,14 @@ def translate_ocr_packet(
         )
         for index, page in enumerate(pages)
     ]
+    chunk_requests = [
+        _chunk_requests_with_glossary(
+            request,
+            glossary=glossary,
+            max_regions_per_request=max_regions_per_request,
+        )
+        for request in requests
+    ]
     request_hashes = [
         _request_sha256(
             request,
@@ -368,8 +622,30 @@ def translate_ocr_packet(
             zdr=zdr,
             max_output_tokens=max_output_tokens,
             price_policy=effective_price_policy,
+            max_regions_per_request=(
+                max_regions_per_request if len(page_chunks) > 1 else None
+            ),
+            glossary_applicability=glossary.overrides_for_page(page.page_index),
         )
-        for page, request in zip(pages, requests, strict=True)
+        for page, request, page_chunks in zip(
+            pages, requests, chunk_requests, strict=True
+        )
+    ]
+    chunk_hashes = [
+        _chunk_request_hashes(
+            page_chunks,
+            page=page,
+            page_request_sha256=request_sha256,
+            model=model,
+            prompt_version=prompt_version,
+            zdr=zdr,
+            max_output_tokens=max_output_tokens,
+            max_regions_per_request=max_regions_per_request,
+            price_policy=effective_price_policy,
+        )
+        for page, page_chunks, request_sha256 in zip(
+            pages, chunk_requests, request_hashes, strict=True
+        )
     ]
     destination = Path(output_dir)
     output_paths = [
@@ -381,98 +657,273 @@ def translate_ocr_packet(
             output_paths, pages, request_hashes, strict=True
         )
     ]
-    misses = [index for index, artifact in enumerate(artifacts) if artifact is None]
+    page_cache_hits = [artifact is not None for artifact in artifacts]
     estimates = [0.0] * len(pages)
-    for index, artifact in enumerate(artifacts):
-        if artifact is None:
-            continue
-        if artifact.result.cost is None:
-            raise TranslationSchemaError(
-                "cached packet translation has no response cost and requires explicit "
-                f"resolution: {output_paths[index]}"
-            )
-        failure = _matching_page_failure(
-            output_paths[index],
-            artifact,
-            request_sha256=request_hashes[index],
-        )
-        if failure is not None:
-            raise TranslationConfigurationError(
-                "cached packet translation is marked as a failed billed response and "
-                f"requires explicit resolution: {output_paths[index]} ({failure.reason})"
-            )
     actual_costs: list[float | None] = [None] * len(pages)
+    cached_chunks: list[list[TranslationChunkArtifact | None]] = []
+    missing_chunks: list[list[int]] = []
 
-    if misses:
-        load_dotenv(override=False)
-        with OpenRouterTranslator(
+    # Structural preflight is deliberately complete before constructing a client.
+    for index, artifact in enumerate(artifacts):
+        if artifact is not None:
+            if artifact.result.cost is None:
+                raise TranslationSchemaError(
+                    "cached packet translation has no response cost and requires "
+                    f"explicit resolution: {output_paths[index]}",
+                    model_response=False,
+                )
+            failure = _matching_page_failure(
+                output_paths[index],
+                artifact,
+                request_sha256=request_hashes[index],
+            )
+            if failure is not None:
+                raise TranslationConfigurationError(
+                    "cached packet translation is marked as a failed billed response "
+                    "and requires explicit resolution: "
+                    f"{output_paths[index]} ({failure.reason})"
+                )
+            cached_chunks.append([])
+            missing_chunks.append([])
+            continue
+
+        page_chunks = [
+            _cached_chunk_artifact(
+                _chunk_artifact_path(output_paths[index], pages[index], chunk_index),
+                page=pages[index],
+                page_request_sha256=request_hashes[index],
+                chunk_request_sha256=chunk_hash,
+                chunk_index=chunk_index,
+                chunk_count=len(chunk_requests[index]),
+                max_regions_per_request=(
+                    max_regions_per_request if len(chunk_requests[index]) > 1 else None
+                ),
+            )
+            for chunk_index, chunk_hash in enumerate(chunk_hashes[index])
+        ]
+        missing = [
+            chunk_index
+            for chunk_index, chunk in enumerate(page_chunks)
+            if chunk is None
+        ]
+        invalid_cost_chunks = [
+            chunk.chunk_index
+            for chunk in page_chunks
+            if chunk is not None and chunk.result.cost is None
+        ]
+        if invalid_cost_chunks:
+            raise TranslationConfigurationError(
+                "cached packet translation chunks have no response cost and require "
+                f"explicit resolution: {output_paths[index]} chunks "
+                f"{invalid_cost_chunks}"
+            )
+        cached_chunks.append(page_chunks)
+        missing_chunks.append(missing)
+
+    for index, missing in enumerate(missing_chunks):
+        if artifacts[index] is not None or missing:
+            continue
+        artifact = _merge_translation_chunks(
+            pages[index],
+            requests[index],
+            request_sha256=request_hashes[index],
             model=model,
             prompt_version=prompt_version,
             zdr=zdr,
-            max_tokens=max_output_tokens,
-            max_estimated_request_dollars=max_estimated_request_dollars,
-            allow_unpriced_model=allow_unpriced_model,
-            price_policy=price_policy,
-        ) as translator:
-            for index in misses:
-                estimates[index] = translator.estimate_request_cost(requests[index])
-            total_estimated_cost = sum(estimates)
-            if total_estimated_cost > max_estimated_run_dollars:
-                raise TranslationConfigurationError(
-                    "estimated OpenRouter packet cost "
-                    f"${total_estimated_cost:.6f} exceeds the configured "
-                    f"${max_estimated_run_dollars:.6f} run ceiling"
+            max_regions_per_request=(
+                max_regions_per_request if len(chunk_requests[index]) > 1 else None
+            ),
+            chunks=_complete_chunks(cached_chunks[index]),
+        )
+        atomic_write_json(output_paths[index], artifact)
+        artifacts[index] = artifact
+        page_cache_hits[index] = True
+
+    pages_to_call = [index for index, missing in enumerate(missing_chunks) if missing]
+    page_errors: dict[int, Exception] = {}
+    if pages_to_call:
+        load_dotenv(override=False)
+        with ExitStack() as stack:
+
+            def _open_translator(
+                requested_model: str,
+                requested_price_policy: ModelPricePolicy | None,
+            ) -> OpenRouterTranslator:
+                return stack.enter_context(
+                    OpenRouterTranslator(
+                        model=requested_model,
+                        prompt_version=prompt_version,
+                        zdr=zdr,
+                        max_tokens=max_output_tokens,
+                        allow_unpriced_model=allow_unpriced_model,
+                        price_policy=requested_price_policy,
+                    )
                 )
 
-            total_actual_cost = 0.0
-            for index in misses:
-                result = translator.translate(requests[index])
-                artifact = _translation_artifact(
-                    pages[index],
-                    requests[index],
-                    request_sha256=request_hashes[index],
-                    model=model,
-                    prompt_version=prompt_version,
-                    zdr=zdr,
-                    result=result,
+            worker_count = min(max_api_concurrency, len(pages_to_call))
+            estimator = _open_translator(model, price_policy)
+            fallback_estimator = (
+                _open_translator(fallback_model, fallback_price_policy)
+                if fallback_model is not None
+                else None
+            )
+            for index in pages_to_call:
+                estimates[index] = sum(
+                    estimator.estimate_request_cost(chunk_requests[index][chunk_index])
+                    + (
+                        fallback_estimator.estimate_request_cost(
+                            chunk_requests[index][chunk_index]
+                        )
+                        if fallback_estimator is not None
+                        else 0.0
+                    )
+                    for chunk_index in missing_chunks[index]
                 )
-                atomic_write_json(output_paths[index], artifact)
-                artifacts[index] = artifact
-                if result.cost is None:
-                    _write_page_failure(
-                        output_paths[index],
-                        artifact,
-                        reason="missing_response_cost",
-                        observed_actual_cost=None,
-                        run_ceiling=max_estimated_run_dollars,
+            translators = [estimator]
+            translators.extend(
+                _open_translator(model, price_policy) for _ in range(worker_count - 1)
+            )
+            fallback_translators = [fallback_estimator]
+            fallback_translators.extend(
+                (
+                    _open_translator(fallback_model, fallback_price_policy)
+                    if fallback_model is not None
+                    else None
+                )
+                for _ in range(worker_count - 1)
+            )
+
+            pending = iter(pages_to_call)
+            lock = threading.Lock()
+            blocked = False
+
+            def _drain_pending(
+                worker: OpenRouterTranslator,
+                fallback_worker: OpenRouterTranslator | None,
+            ) -> None:
+                nonlocal blocked
+                while True:
+                    with lock:
+                        if blocked:
+                            return
+                        index = next(pending, None)
+                    if index is None:
+                        return
+                    try:
+                        page_actual_cost = 0.0
+                        for chunk_index in missing_chunks[index]:
+                            result = _translate_with_fallback(
+                                worker,
+                                fallback_worker,
+                                chunk_requests[index][chunk_index],
+                            )
+                            chunk = _translation_chunk_artifact(
+                                pages[index],
+                                chunk_requests[index][chunk_index],
+                                page_request_sha256=request_hashes[index],
+                                request_sha256=chunk_hashes[index][chunk_index],
+                                model=model,
+                                prompt_version=prompt_version,
+                                zdr=zdr,
+                                chunk_index=chunk_index,
+                                chunk_count=len(chunk_requests[index]),
+                                max_regions_per_request=(
+                                    max_regions_per_request
+                                    if len(chunk_requests[index]) > 1
+                                    else None
+                                ),
+                                result=result,
+                            )
+                            atomic_write_json(
+                                _chunk_artifact_path(
+                                    output_paths[index], pages[index], chunk_index
+                                ),
+                                chunk,
+                            )
+                            cached_chunks[index][chunk_index] = chunk
+                            if result.cost is None:
+                                if all(
+                                    cached is not None
+                                    for cached in cached_chunks[index]
+                                ):
+                                    failed_artifact = _merge_translation_chunks(
+                                        pages[index],
+                                        requests[index],
+                                        request_sha256=request_hashes[index],
+                                        model=model,
+                                        prompt_version=prompt_version,
+                                        zdr=zdr,
+                                        max_regions_per_request=(
+                                            max_regions_per_request
+                                            if len(chunk_requests[index]) > 1
+                                            else None
+                                        ),
+                                        chunks=_complete_chunks(cached_chunks[index]),
+                                    )
+                                    atomic_write_json(
+                                        output_paths[index], failed_artifact
+                                    )
+                                    _write_page_failure(
+                                        output_paths[index],
+                                        failed_artifact,
+                                        reason="missing_response_cost",
+                                    )
+                                raise TranslationSchemaError(
+                                    _MISSING_RESPONSE_COST_MESSAGE
+                                )
+                            page_actual_cost += result.cost
+                        artifact = _merge_translation_chunks(
+                            pages[index],
+                            requests[index],
+                            request_sha256=request_hashes[index],
+                            model=model,
+                            prompt_version=prompt_version,
+                            zdr=zdr,
+                            max_regions_per_request=(
+                                max_regions_per_request
+                                if len(chunk_requests[index]) > 1
+                                else None
+                            ),
+                            chunks=_complete_chunks(cached_chunks[index]),
+                        )
+                        atomic_write_json(output_paths[index], artifact)
+                    except Exception as error:  # noqa: BLE001 - isolate page failure
+                        with lock:
+                            page_errors[index] = error
+                            blocked = True
+                        return
+                    with lock:
+                        artifacts[index] = artifact
+                        actual_costs[index] = page_actual_cost
+                        page_cache_hits[index] = False
+
+            with ThreadPoolExecutor(
+                max_workers=worker_count,
+                thread_name_prefix="origami-translation",
+            ) as executor:
+                worker_futures = [
+                    executor.submit(_drain_pending, worker, fallback_worker)
+                    for worker, fallback_worker in zip(
+                        translators, fallback_translators, strict=True
                     )
-                    raise TranslationSchemaError(
-                        "OpenRouter response cost is required for every new packet page"
-                    )
-                actual_costs[index] = result.cost
-                total_actual_cost += result.cost
-                if total_actual_cost > max_estimated_run_dollars:
-                    _write_page_failure(
-                        output_paths[index],
-                        artifact,
-                        reason="actual_run_ceiling_exceeded",
-                        observed_actual_cost=total_actual_cost,
-                        run_ceiling=max_estimated_run_dollars,
-                    )
-                    raise TranslationConfigurationError(
-                        "actual OpenRouter packet cost "
-                        f"${total_actual_cost:.6f} exceeds the configured "
-                        f"${max_estimated_run_dollars:.6f} run ceiling"
-                    )
-    else:
-        total_estimated_cost = 0.0
-        total_actual_cost = None
+                ]
+            for worker_future in worker_futures:
+                worker_future.result()
+
+    if page_errors:
+        ordered_failures = [
+            (pages[index].page_index, page_errors[index])
+            for index in sorted(page_errors)
+        ]
+        if len(ordered_failures) == 1:
+            raise ordered_failures[0][1]
+        raise TranslationPacketError(ordered_failures)
 
     page_records: list[PacketTranslationPage] = []
     for index, (path, page, artifact) in enumerate(
         zip(paths, pages, artifacts, strict=True)
     ):
-        if artifact is None:  # pragma: no cover - guarded by the miss loop
+        if artifact is None:  # pragma: no cover - guarded by orchestration
             raise RuntimeError("packet translation did not produce every page artifact")
         translation_path = output_paths[index]
         page_records.append(
@@ -485,11 +936,14 @@ def translate_ocr_packet(
                 translation_sha256=_sha256_path(translation_path),
                 estimated_cost=estimates[index],
                 actual_cost=actual_costs[index],
-                cache_hit=index not in misses,
-                needs_review=sum(result.needs_review for result in artifact.result.results),
+                cache_hit=page_cache_hits[index],
+                needs_review=sum(
+                    result.needs_review for result in artifact.result.results
+                ),
             )
         )
 
+    new_actual_costs = [cost for cost in actual_costs if cost is not None]
     manifest = TranslationPacketManifest(
         document_id=document_id,
         glossary_version=glossary.glossary_version,
@@ -497,9 +951,9 @@ def translate_ocr_packet(
         prompt_version=prompt_version,
         zdr=zdr,
         pages=page_records,
-        cache_hits=len(pages) - len(misses),
-        estimated_cost=total_estimated_cost,
-        actual_cost=total_actual_cost,
+        cache_hits=sum(page_cache_hits),
+        estimated_cost=sum(estimates),
+        actual_cost=sum(new_actual_costs) if new_actual_costs else None,
     )
     atomic_write_json(destination / TRANSLATION_PACKET_MANIFEST_NAME, manifest)
     return manifest
@@ -514,38 +968,431 @@ def _request_sha256(
     zdr: bool,
     max_output_tokens: int,
     price_policy: ModelPricePolicy,
+    max_regions_per_request: int | None = None,
+    glossary_applicability: Sequence[GlossaryApplicabilityOverride] = (),
 ) -> str:
+    privacy_settings = _request_privacy_settings(
+        zdr=zdr,
+        max_output_tokens=max_output_tokens,
+        price_policy=price_policy,
+    )
+    if max_regions_per_request is not None:
+        privacy_settings["max_regions_per_request"] = max_regions_per_request
+    if glossary_applicability:
+        applicability_settings: list[JsonValue] = []
+        for override in glossary_applicability:
+            applicability_setting: dict[str, JsonValue] = {
+                "decision": override.decision,
+                "page_index": override.page_index,
+                "proposed_english": override.proposed_english,
+                "region_id": override.region_id,
+                "source_term": override.source_term,
+            }
+            applicability_settings.append(applicability_setting)
+        privacy_settings["glossary_applicability"] = applicability_settings
     return translation_cache_key(
         request,
         model=model,
         prompt_version=prompt_version,
         document_id=page.document_id,
         source_image_sha256=page.source_image_sha256,
-        privacy_settings={
-            "max_input_price_per_million_tokens": (
-                price_policy.input_usd_per_million_tokens
-            ),
-            "max_output_price_per_million_tokens": (
-                price_policy.output_usd_per_million_tokens
-            ),
-            "max_output_tokens": max_output_tokens,
-            "plugins": False,
-            "provider_sort": "throughput",
-            "tools": False,
-            "zdr": zdr,
-        },
+        privacy_settings=privacy_settings,
     )
+
+
+def _request_privacy_settings(
+    *,
+    zdr: bool,
+    max_output_tokens: int,
+    price_policy: ModelPricePolicy,
+) -> dict[str, JsonValue]:
+    return {
+        "max_input_price_per_million_tokens": (
+            price_policy.input_usd_per_million_tokens
+        ),
+        "max_output_price_per_million_tokens": (
+            price_policy.output_usd_per_million_tokens
+        ),
+        "max_output_tokens": max_output_tokens,
+        "plugins": False,
+        "provider_sort": "throughput",
+        "tools": False,
+        "zdr": zdr,
+    }
+
+
+def _validate_max_regions_per_request(value: int) -> None:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value < 1
+        or value > MAX_REQUEST_ITEMS
+    ):
+        raise ValueError(
+            "max_regions_per_request must be an integer between 1 and "
+            f"{MAX_REQUEST_ITEMS}"
+        )
+
+
+def _chunk_requests(
+    request: TranslationRequest, max_regions_per_request: int
+) -> list[TranslationRequest]:
+    return [
+        request.model_copy(
+            update={"items": request.items[start : start + max_regions_per_request]}
+        )
+        for start in range(0, len(request.items), max_regions_per_request)
+    ]
+
+
+def _chunk_requests_with_glossary(
+    request: TranslationRequest,
+    *,
+    glossary: GlossaryArtifact,
+    max_regions_per_request: int,
+) -> list[TranslationRequest]:
+    page_overrides = glossary.overrides_for_page(request.context.page_index)
+    if not page_overrides:
+        return _chunk_requests(request, max_regions_per_request)
+
+    items_by_region = {item.region_id: item for item in request.items}
+    for override in page_overrides:
+        item = items_by_region.get(override.region_id)
+        if item is None:
+            raise ValueError(
+                "glossary applicability override targets a missing OCR region on "
+                f"page {request.context.page_index}: {override.region_id!r}"
+            )
+        glossary.applicable_entries(
+            page_index=request.context.page_index,
+            region_id=item.region_id,
+            source_text=item.source_text,
+        )
+
+    chunks: list[TranslationRequest] = []
+    for base_chunk in _chunk_requests(request, max_regions_per_request):
+        group_items: list[TranslationItem] = []
+        group_glossary: list[GlossaryEntry] | None = None
+        for item in base_chunk.items:
+            item_glossary = glossary.applicable_entries(
+                page_index=request.context.page_index,
+                region_id=item.region_id,
+                source_text=item.source_text,
+            )
+            if group_items and item_glossary != group_glossary:
+                chunks.append(
+                    base_chunk.model_copy(
+                        update={"items": group_items, "glossary": group_glossary}
+                    )
+                )
+                group_items = []
+            group_items.append(item)
+            group_glossary = item_glossary
+        chunks.append(
+            base_chunk.model_copy(
+                update={"items": group_items, "glossary": group_glossary or []}
+            )
+        )
+    return chunks
+
+
+def _chunk_request_hashes(
+    requests: Sequence[TranslationRequest],
+    *,
+    page: OCRPage,
+    page_request_sha256: str,
+    model: str,
+    prompt_version: str,
+    zdr: bool,
+    max_output_tokens: int,
+    max_regions_per_request: int,
+    price_policy: ModelPricePolicy,
+) -> list[str]:
+    chunk_count = len(requests)
+    hashes: list[str] = []
+    for chunk_index, request in enumerate(requests):
+        privacy_settings = _request_privacy_settings(
+            zdr=zdr,
+            max_output_tokens=max_output_tokens,
+            price_policy=price_policy,
+        )
+        privacy_settings.update(
+            {
+                "chunk_count": chunk_count,
+                "chunk_index": chunk_index,
+                "full_request_sha256": page_request_sha256,
+            }
+        )
+        if chunk_count > 1:
+            privacy_settings["max_regions_per_request"] = max_regions_per_request
+        hashes.append(
+            translation_cache_key(
+                request,
+                model=model,
+                prompt_version=prompt_version,
+                document_id=page.document_id,
+                source_image_sha256=page.source_image_sha256,
+                privacy_settings=privacy_settings,
+            )
+        )
+    return hashes
+
+
+def _chunk_artifact_path(
+    translation_path: Path, page: OCRPage, chunk_index: int
+) -> Path:
+    output_root = Path(translation_path).parent.resolve()
+    chunk_root = Path(translation_path).parent / ".chunks"
+    resolved_chunk_root = chunk_root.resolve()
+    if not resolved_chunk_root.is_relative_to(output_root):
+        raise ValueError("translation chunk directory escapes the output directory")
+    candidate = (
+        resolved_chunk_root
+        / f"p{page.page_index + 1:04d}"
+        / f"c{chunk_index + 1:04d}.translation-chunk.json"
+    ).resolve()
+    if not candidate.is_relative_to(resolved_chunk_root):
+        raise ValueError("translation chunk path escapes its cache directory")
+    return candidate
+
+
+def _cached_chunk_artifact(
+    path: Path,
+    *,
+    page: OCRPage,
+    page_request_sha256: str,
+    chunk_request_sha256: str,
+    chunk_index: int,
+    chunk_count: int,
+    max_regions_per_request: int | None,
+) -> TranslationChunkArtifact | None:
+    payload = _read_bounded(path, _MAX_TRANSLATION_CHUNK_ARTIFACT_BYTES)
+    if payload is None:
+        return None
+    try:
+        existing = TranslationChunkArtifact.model_validate_json(payload)
+    except (UnicodeDecodeError, ValidationError):
+        return None
+    if (
+        existing.document_id == page.document_id
+        and existing.source_image_sha256 == page.source_image_sha256
+        and existing.page_index == page.page_index
+        and existing.page_request_sha256 == page_request_sha256
+        and existing.request_sha256 == chunk_request_sha256
+        and existing.chunk_index == chunk_index
+        and existing.chunk_count == chunk_count
+        and existing.max_regions_per_request == max_regions_per_request
+    ):
+        return existing
+    return None
+
+
+def _translation_chunk_artifact(
+    page: OCRPage,
+    request: TranslationRequest,
+    *,
+    page_request_sha256: str,
+    request_sha256: str,
+    model: str,
+    prompt_version: str,
+    zdr: bool,
+    chunk_index: int,
+    chunk_count: int,
+    max_regions_per_request: int | None,
+    result: TranslationBatchResult,
+) -> TranslationChunkArtifact:
+    return TranslationChunkArtifact(
+        document_id=page.document_id,
+        source_image_sha256=page.source_image_sha256,
+        page_request_sha256=page_request_sha256,
+        request_sha256=request_sha256,
+        model=model,
+        prompt_version=prompt_version,
+        zdr=zdr,
+        page_index=page.page_index,
+        chunk_index=chunk_index,
+        chunk_count=chunk_count,
+        max_regions_per_request=max_regions_per_request,
+        source_region_ids=[item.region_id for item in request.items],
+        result=result,
+    )
+
+
+def _complete_chunks(
+    chunks: Sequence[TranslationChunkArtifact | None],
+) -> list[TranslationChunkArtifact]:
+    if any(chunk is None for chunk in chunks):
+        raise TranslationSchemaError(
+            "translation chunks are incomplete", model_response=False
+        )
+    return [chunk for chunk in chunks if chunk is not None]
+
+
+def _merge_translation_chunks(
+    page: OCRPage,
+    request: TranslationRequest,
+    *,
+    request_sha256: str,
+    model: str,
+    prompt_version: str,
+    zdr: bool,
+    max_regions_per_request: int | None,
+    chunks: Sequence[TranslationChunkArtifact],
+) -> TranslationArtifact:
+    if not chunks:
+        raise TranslationSchemaError(
+            "translation chunk merge requires at least one chunk",
+            model_response=False,
+        )
+    expected_indexes = list(range(len(chunks)))
+    if [chunk.chunk_index for chunk in chunks] != expected_indexes or any(
+        chunk.chunk_count != len(chunks) for chunk in chunks
+    ):
+        raise TranslationSchemaError(
+            "translation chunks must be complete and in deterministic order",
+            model_response=False,
+        )
+    expected_region_ids = [item.region_id for item in request.items]
+    chunk_region_ids = [
+        region_id for chunk in chunks for region_id in chunk.source_region_ids
+    ]
+    if chunk_region_ids != expected_region_ids:
+        raise TranslationSchemaError(
+            "translation chunks have duplicate, missing, or out-of-order target regions",
+            model_response=False,
+        )
+
+    results_by_id = {}
+    for chunk in chunks:
+        for result in chunk.result.results:
+            if result.region_id in results_by_id:
+                raise TranslationSchemaError(
+                    f"duplicate translation result for region {result.region_id}",
+                    model_response=False,
+                )
+            results_by_id[result.region_id] = result
+    missing = [
+        region_id for region_id in expected_region_ids if region_id not in results_by_id
+    ]
+    expected_region_set = set(expected_region_ids)
+    extra = [
+        region_id for region_id in results_by_id if region_id not in expected_region_set
+    ]
+    if missing or extra:
+        raise TranslationSchemaError(
+            f"translation chunk merge mismatch: missing={missing}, extra={extra}",
+            model_response=False,
+        )
+
+    if len(chunks) == 1:
+        merged_result = chunks[0].result.model_copy(
+            update={
+                "results": [
+                    results_by_id[region_id] for region_id in expected_region_ids
+                ]
+            }
+        )
+    else:
+        provenances = [chunk.result.provenance for chunk in chunks]
+        aggregate_provenance = provenances[0]
+        if any(provenance != aggregate_provenance for provenance in provenances[1:]):
+            aggregate_provenance = TranslatorProvenance(
+                requested_model=model,
+                resolved_model="mixed",
+                provider=None,
+                prompt_version=prompt_version,
+            )
+        ordered_results = [
+            results_by_id[region_id].model_copy(
+                update={"translator": aggregate_provenance}
+            )
+            for region_id in expected_region_ids
+        ]
+        usages = [chunk.result.usage for chunk in chunks]
+        merged_usage = None
+        if any(usage is not None for usage in usages):
+            merged_usage = UsageMetadata(
+                prompt_tokens=_sum_optional(
+                    [
+                        usage.prompt_tokens if usage is not None else None
+                        for usage in usages
+                    ]
+                ),
+                completion_tokens=_sum_optional(
+                    [
+                        usage.completion_tokens if usage is not None else None
+                        for usage in usages
+                    ]
+                ),
+                total_tokens=_sum_optional(
+                    [
+                        usage.total_tokens if usage is not None else None
+                        for usage in usages
+                    ]
+                ),
+                cost=_sum_optional(
+                    [usage.cost if usage is not None else None for usage in usages]
+                ),
+            )
+        merged_result = TranslationBatchResult(
+            requested_region_ids=expected_region_ids,
+            results=ordered_results,
+            provenance=aggregate_provenance,
+            usage=merged_usage,
+            cost=_sum_optional([chunk.result.cost for chunk in chunks]),
+            latency_seconds=_sum_optional(
+                [chunk.result.latency_seconds for chunk in chunks]
+            ),
+        )
+    return _translation_artifact(
+        page,
+        request,
+        request_sha256=request_sha256,
+        model=model,
+        prompt_version=prompt_version,
+        zdr=zdr,
+        result=merged_result,
+        max_regions_per_request=max_regions_per_request,
+        chunk_evidence=[chunk.evidence() for chunk in chunks],
+    )
+
+
+@overload
+def _sum_optional(values: Sequence[int | None]) -> int | None: ...
+
+
+@overload
+def _sum_optional(values: Sequence[float | None]) -> float | None: ...
+
+
+def _sum_optional(values: Sequence[int | float | None]) -> int | float | None:
+    if any(value is None for value in values):
+        return None
+    return sum(value for value in values if value is not None)
+
+
+def _read_bounded(path: Path, max_bytes: int) -> bytes | None:
+    artifact_path = Path(path)
+    if not artifact_path.is_file():
+        return None
+    try:
+        with artifact_path.open("rb") as stream:
+            payload = stream.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(payload) > max_bytes:
+        return None
+    return payload
 
 
 def _cached_artifact(
     destination: Path, page: OCRPage, request_sha256: str
 ) -> TranslationArtifact | None:
-    if not destination.is_file():
+    payload = _read_bounded(destination, _MAX_TRANSLATION_ARTIFACT_BYTES)
+    if payload is None:
         return None
     try:
-        existing = TranslationArtifact.model_validate_json(
-            destination.read_text(encoding="utf-8")
-        )
+        existing = TranslationArtifact.model_validate_json(payload)
     except (UnicodeDecodeError, ValidationError):
         return None
     if (
@@ -558,7 +1405,6 @@ def _cached_artifact(
     return None
 
 
-
 def _page_failure_path(translation_path: Path) -> Path:
     return translation_path.with_suffix(".failure.json")
 
@@ -567,9 +1413,7 @@ def _write_page_failure(
     translation_path: Path,
     artifact: TranslationArtifact,
     *,
-    reason: Literal["missing_response_cost", "actual_run_ceiling_exceeded"],
-    observed_actual_cost: float | None,
-    run_ceiling: float,
+    reason: Literal["missing_response_cost"],
 ) -> None:
     atomic_write_json(
         _page_failure_path(translation_path),
@@ -577,8 +1421,6 @@ def _write_page_failure(
             request_sha256=artifact.request_sha256,
             translation_sha256=_sha256_path(translation_path),
             reason=reason,
-            observed_actual_cost=observed_actual_cost,
-            run_ceiling=run_ceiling,
         ),
     )
 
@@ -612,6 +1454,8 @@ def _translation_artifact(
     prompt_version: str,
     zdr: bool,
     result: TranslationBatchResult,
+    max_regions_per_request: int | None = None,
+    chunk_evidence: list[TranslationChunkEvidence] | None = None,
 ) -> TranslationArtifact:
     return TranslationArtifact(
         document_id=page.document_id,
@@ -622,6 +1466,8 @@ def _translation_artifact(
         zdr=zdr,
         page_index=page.page_index,
         source_region_ids=[item.region_id for item in request.items],
+        max_regions_per_request=max_regions_per_request,
+        chunk_evidence=list(chunk_evidence or []),
         result=result,
     )
 
@@ -656,12 +1502,13 @@ def _preserve_tokens(text: str) -> list[str]:
         (match.start(), match.group(0))
         for match in _LATIN_TOKEN.finditer(text)
         if not any(
-            match.start() < measurement.end()
-            and measurement.start() < match.end()
+            match.start() < measurement.end() and measurement.start() < match.end()
             for measurement in measurements
         )
     )
-    tokens.extend((match.start(), match.group(0)) for match in measurements)
+    tokens.extend(
+        (match.start(), re.sub(r"\s+", " ", match.group(0))) for match in measurements
+    )
     for context in _STRUCTURAL_NUMBER_CONTEXT.finditer(text):
         tokens.extend(
             (context.start() + match.start(), match.group(0))

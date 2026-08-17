@@ -6,7 +6,7 @@ Origami PDF Translator targets **Python 3.12 managed by `uv`** on two platform f
 
 | Profile | Architecture | Hardware | Current verification state |
 |---|---|---|---|
-| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR packet and the seven-page cleanup/typesetting/assembly/audit packet verified; full-book, broader-book, and production gates remain open |
+| Development | macOS on Apple Silicon | Apple M5 Pro, 64 GB unified memory | CPU OCR packet, seven-page cleanup/typesetting/assembly/audit packet, and local review-editor mechanics verified; human full-book review, accepted output, broader-book, and production gates remain open |
 | Deployment | Linux on x86_64 | Ryzen CPU and an AMD GPU expected to have 12+ GB VRAM | Exact CPU, GPU, distribution, driver, runtime, and every project workflow remain unverified on the target host |
 
 The portable core is CPU-first. PDF inspection, page rendering, manifests, deterministic cleanup, vector typesetting, assembly, and audits must work without CUDA, Metal/MPS, ROCm, or an accelerator-specific Python wheel. CUDA is never a project requirement.
@@ -32,7 +32,7 @@ Both OCR candidates install as pinned optional extras (`uv sync --extra ocr-yomi
 
 The controlled `benchmark-vision-crops` path adds no local vision-model
 accelerator claim. On the M5 Pro, local CPU work generated bounded crop pairs,
-validated strict schemas and provenance, enforced request/run budgets, and
+validated strict schemas and provenance, estimated every candidate request, and
 maintained the content-hash cache; inference ran remotely through OpenRouter.
 All retained sample reports explicitly record non-ZDR routing. The aggregate
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`
@@ -53,6 +53,37 @@ At run start, record enough information to explain backend selection and reprodu
 - model or weight identifier, source, license, version, and checksum.
 
 Detection is observational. It must not modify drivers, install system runtimes, download weights, or convert an unavailable accelerator into an implicit dependency-resolution attempt. Logs and manifests must distinguish “not requested,” “not detected,” “unsupported,” and “probe failed.”
+
+## Local review editor portability
+
+The Milestone 6 editor is browser- and operating-system-neutral by design. Its
+server uses Python's standard-library HTTP stack; its client uses ordinary
+HTML, CSS, DOM, and `fetch` APIs. Review authority remains in strict JSON and PDF
+artifacts under the selected run, not IndexedDB, local storage, a browser
+profile, an OS keychain, or a platform-specific desktop integration. The
+browser can therefore reconnect or change without becoming a migration
+boundary.
+
+That design is not a cross-platform verification claim. The editor and its
+write/conflict/rerun mechanisms have been exercised only on the current macOS
+M5 Pro profile. Linux x86_64, Windows, and additional browser profiles remain
+unverified until the same loopback routes, artifact previews, optimistic
+conflicts, atomic persistence, queue refresh, and one-page proof path are run
+there.
+
+The server is fixed to `127.0.0.1`, confines artifact paths to one run, serves
+only allow-listed data types, never executes artifact HTML, and applies
+same-origin/no-referrer/content-security headers. Those privacy constraints are
+part of the local design, not evidence that the editor is safe as a hosted or
+multi-user service.
+
+Local `apply_revision` and `proof` reruns do not choose a remote model.
+Semantic `review` reruns remain separately gated by the persisted
+`full-book/review/text-review.config.json`, accepted glossary, provider
+credentials/routing, configured model availability, privacy mode, and price
+policy. Missing or invalid configuration is an explicit unavailable result,
+not an inferred provider fallback. These model, provider, network, and target
+platform gates remain open, as do human review and accepted-PDF gates.
 
 ## Deployment profiles
 
@@ -156,17 +187,21 @@ The same core contract tests and smoke scenarios must cover both profiles:
 2. immutable source bytes and stable manifests/artifact hashes;
 3. explicit unavailable-backend and configured CPU-fallback behavior;
 4. representative-page OCR through a backend actually verified for the profile;
-5. deterministic cleanup, searchable vector typesetting, assembly, and audit; and
-6. restart/resume without repeating completed work.
+5. deterministic cleanup, searchable vector typesetting, assembly, and audit;
+6. restart/resume without repeating completed work; and
+7. fixed-loopback editor reads, confined previews, strict optimistic writes,
+   exact decision/queue refresh, and digest-pinned one-page reruns.
 
 Only the macOS M5 Pro profile can be executed in the current development
 environment. Its recorded evidence is limited to the cited OCR packet, the
-crop-benchmark control path, and the seven-page cleanup/typesetting/assembly/
-audit packet. Linux x86_64 CPU behavior and any AMD/ROCm acceleration remain
-acceptance gates to run on the eventual target hardware; neither has been
-executed, and nothing in the packet evidence bears on them. Until those runs are
-recorded, documentation and release notes must label Linux/ROCm support as
-unverified rather than inferred.
+crop-benchmark control path, the seven-page cleanup/typesetting/assembly/audit
+packet, and the local editor foundation. No human review or accepted PDF is
+included in that editor evidence. Linux x86_64 CPU behavior, the editor on the
+deployment host, provider-backed model reruns there, and any AMD/ROCm
+acceleration remain acceptance gates to run on the eventual target hardware;
+none has been executed, and nothing in the macOS evidence bears on them. Until
+those runs are recorded, documentation and release notes must label
+Linux/ROCm/editor support as unverified rather than inferred.
 
 ## Evidence boundary
 

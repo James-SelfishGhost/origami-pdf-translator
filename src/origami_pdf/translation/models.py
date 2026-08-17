@@ -111,6 +111,94 @@ class TranslationRequest(StrictModel):
         return self
 
 
+class TranslationReviewItem(StrictModel):
+    region_id: RegionId
+    source_text: NonEmptyString
+    draft_english: NonEmptyString
+    preserve_tokens: list[NonEmptyString] = Field(default_factory=list)
+    reading_order: Annotated[int, Field(ge=0)] | None = None
+    draft_confidence: Literal["high", "medium", "low"]
+    draft_needs_review: bool
+    draft_review_reason: NonEmptyString | None = None
+
+    @field_validator("preserve_tokens")
+    @classmethod
+    def preserve_tokens_are_unique(cls, tokens: list[str]) -> list[str]:
+        if len(tokens) != len(set(tokens)):
+            raise ValueError("preserve tokens must be unique")
+        return tokens
+
+    @model_validator(mode="after")
+    def draft_is_reviewable(self) -> TranslationReviewItem:
+        if self.draft_needs_review and self.draft_review_reason is None:
+            raise ValueError(
+                "draft_review_reason is required when draft_needs_review is true"
+            )
+        if not self.draft_needs_review and self.draft_review_reason is not None:
+            raise ValueError(
+                "draft_review_reason must be null when draft_needs_review is false"
+            )
+        absent = [
+            token for token in self.preserve_tokens if token not in self.draft_english
+        ]
+        if absent:
+            raise ValueError(f"draft English omits preserve tokens: {absent}")
+        return self
+
+
+class TranslationVisionEvidence(StrictModel):
+    """Bounded crop finding supplied to the semantic reviewer as evidence."""
+
+    region_id: RegionId
+    evidence_path: NonEmptyString
+    evidence_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    observed_source: str
+    is_textual: bool
+    english_instruction: NonEmptyString | None
+    uncertainty: Literal["none", "low", "moderate", "blocking"]
+    alternatives: list[NonEmptyString] = Field(default_factory=list)
+    rationale: NonEmptyString
+
+    @model_validator(mode="after")
+    def uncertainty_controls_proposal(self) -> TranslationVisionEvidence:
+        if self.uncertainty == "blocking" and self.english_instruction is not None:
+            raise ValueError("blocking vision evidence cannot propose English")
+        if self.is_textual and self.uncertainty != "blocking":
+            if self.english_instruction is None:
+                raise ValueError(
+                    "non-blocking textual vision evidence requires English"
+                )
+        elif self.english_instruction is not None:
+            raise ValueError(
+                "English is only allowed for non-blocking textual vision evidence"
+            )
+        return self
+
+
+class TranslationReviewRequest(StrictModel):
+    items: Annotated[list[TranslationReviewItem], Field(min_length=1)]
+    context: TranslationContext
+    glossary: list[GlossaryEntry] = Field(default_factory=list)
+    vision_evidence: list[TranslationVisionEvidence] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def request_is_consistent(self) -> TranslationReviewRequest:
+        region_ids = [item.region_id for item in self.items]
+        if len(region_ids) != len(set(region_ids)):
+            raise ValueError("review request region IDs must be unique")
+        if any(entry.status != "accepted" for entry in self.glossary):
+            raise ValueError("review request glossary entries must be accepted")
+        evidence_ids = [evidence.region_id for evidence in self.vision_evidence]
+        if len(evidence_ids) != len(set(evidence_ids)):
+            raise ValueError("vision evidence region IDs must be unique")
+        unknown = sorted(set(evidence_ids) - set(region_ids))
+        if unknown:
+            raise ValueError(
+                f"vision evidence contains unrequested region IDs: {unknown}"
+            )
+        return self
+
+
 class TranslationAmbiguity(StrictModel):
     description: NonEmptyString
     options: list[NonEmptyString] = Field(default_factory=list)
@@ -189,10 +277,7 @@ class TranslationResult(StrictModel):
                 raise ValueError("false-positive results cannot carry English")
             if self.needs_review:
                 raise ValueError("false-positive results must be review-resolved")
-            if any(
-                finding.region_id != self.region_id
-                for finding in review.findings
-            ):
+            if any(finding.region_id != self.region_id for finding in review.findings):
                 raise ValueError(
                     "false-positive review evidence must reference the result region"
                 )

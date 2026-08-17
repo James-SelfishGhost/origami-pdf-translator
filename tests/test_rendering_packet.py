@@ -301,9 +301,7 @@ def build_packet_inputs(
                 page_index=page_index,
                 document_id=document_id,
                 image_sha256=image_sha256,
-                review_status="accepted"
-                if page_index in accepted
-                else "revised",
+                review_status="accepted" if page_index in accepted else "revised",
             ).model_dump_json(indent=2),
             encoding="utf-8",
         )
@@ -666,7 +664,6 @@ def test_page_failure_persists_inspectable_packet_evidence(
     assert Path(artifact.report_html or "").is_file()
 
 
-
 def test_render_packet_persists_page_progress_before_and_after_each_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -685,19 +682,16 @@ def test_render_packet_persists_page_progress_before_and_after_each_page(
     artifact = render_packet(source_pdf, spec_path, tmp_path / "packet")
 
     assert artifact.status is AuditStatus.PASS
-    assert [page["state"] for page in snapshots[0]["pages"]] == [
-        "pending"
-    ] * len(PACKET_PAGES)
+    assert [page["state"] for page in snapshots[0]["pages"]] == ["pending"] * len(
+        PACKET_PAGES
+    )
     assert [snapshot["pages"][0]["state"] for snapshot in snapshots[:3]] == [
         "pending",
         "running",
         "complete",
     ]
     for page_index in PACKET_PAGES:
-        observed = [
-            snapshot["pages"][page_index]["state"]
-            for snapshot in snapshots
-        ]
+        observed = [snapshot["pages"][page_index]["state"] for snapshot in snapshots]
         assert "running" in observed
         assert observed[-1] == "complete"
     assert snapshots[-1]["status"] == RunProgressState.COMPLETE.value
@@ -728,6 +722,7 @@ def test_failed_packet_retains_audit_when_final_progress_write_fails(
     assert "final progress update failed" in str(raised.value)
     assert raised.value.artifact_path.is_file()
     assert Path(raised.value.artifact.report_html or "").is_file()
+
 
 def test_missing_page_source_image_still_persists_ordered_packet_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -869,9 +864,7 @@ def test_passing_packet_assembles_ordered_boxes_and_applies_overrides(
         orientation="horizontal",
         reason="Vertical title must be relocated horizontally.",
     )
-    source_pdf, spec_path = build_packet_inputs(
-        tmp_path, layout_revisions=(override,)
-    )
+    source_pdf, spec_path = build_packet_inputs(tmp_path, layout_revisions=(override,))
     seen = stub_render_page_proof(monkeypatch)
     output_dir = tmp_path / "packet"
 
@@ -934,9 +927,7 @@ def test_reviewed_cleanup_box_is_passed_as_cleanup_geometry_only(
         cleanup_box=cleanup_box,
         reason="OCR clipped the trailing glyph out of its own polygon.",
     )
-    source_pdf, spec_path = build_packet_inputs(
-        tmp_path, layout_revisions=(override,)
-    )
+    source_pdf, spec_path = build_packet_inputs(tmp_path, layout_revisions=(override,))
     seen = stub_render_page_proof(monkeypatch)
 
     artifact = render_packet(source_pdf, spec_path, tmp_path / "packet")
@@ -971,9 +962,7 @@ def test_reviewed_cleanup_exclusion_is_passed_as_protected_geometry_only(
         cleanup_excluded_boxes=(symbol_box, leader_box),
         reason="The fold symbol and its leader line are source diagram ink.",
     )
-    source_pdf, spec_path = build_packet_inputs(
-        tmp_path, layout_revisions=(exclusion,)
-    )
+    source_pdf, spec_path = build_packet_inputs(tmp_path, layout_revisions=(exclusion,))
     seen = stub_render_page_proof(monkeypatch)
 
     artifact = render_packet(source_pdf, spec_path, tmp_path / "packet")
@@ -997,9 +986,10 @@ def test_reviewed_cleanup_exclusion_is_passed_as_protected_geometry_only(
     assert "[0.490000 0.260000 0.715000 0.710000]" in provenance.message
     assert "[0.140000 0.580000 0.365000 0.630000]" in provenance.message
     decision_path = Path(spec_path).parent / "packet.decision.json"
-    assert artifact.decision_sha256 == hashlib.sha256(
-        decision_path.read_bytes()
-    ).hexdigest()
+    assert (
+        artifact.decision_sha256
+        == hashlib.sha256(decision_path.read_bytes()).hexdigest()
+    )
     report = Path(artifact.report_html or "").read_text(encoding="utf-8")
     assert "Protected exclusions" in report
     assert "Reviewed protected cleanup exclusions: r1" in report
@@ -1073,9 +1063,7 @@ def test_reviewed_marker_cleanup_window_is_passed_as_reinclude_geometry_only(
         marker_cleanup_boxes=(window,),
         reason="A 21-pixel tip of the final す is trapped by the marker padding.",
     )
-    source_pdf, spec_path = build_packet_inputs(
-        tmp_path, layout_revisions=(revision,)
-    )
+    source_pdf, spec_path = build_packet_inputs(tmp_path, layout_revisions=(revision,))
     seen = stub_render_page_proof(monkeypatch)
 
     artifact = render_packet(source_pdf, spec_path, tmp_path / "packet")
@@ -1099,9 +1087,10 @@ def test_reviewed_marker_cleanup_window_is_passed_as_reinclude_geometry_only(
     assert "reviewed marker cleanup windows: page 4 region r1" in provenance.message
     assert "[0.157453 0.889706 0.162883 0.890374]" in provenance.message
     decision_path = Path(spec_path).parent / "packet.decision.json"
-    assert artifact.decision_sha256 == hashlib.sha256(
-        decision_path.read_bytes()
-    ).hexdigest()
+    assert (
+        artifact.decision_sha256
+        == hashlib.sha256(decision_path.read_bytes()).hexdigest()
+    )
     report = Path(artifact.report_html or "").read_text(encoding="utf-8")
     assert "Marker cleanup windows" in report
     assert "Reviewed marker cleanup windows: r1" in report
@@ -1120,9 +1109,7 @@ def test_replacement_cleanup_and_exclusion_boxes_never_imply_a_marker_window(
         orientation="horizontal",
         reason="Move the English, widen the mask, and keep the leader line.",
     )
-    source_pdf, spec_path = build_packet_inputs(
-        tmp_path, layout_revisions=(revision,)
-    )
+    source_pdf, spec_path = build_packet_inputs(tmp_path, layout_revisions=(revision,))
     seen = stub_render_page_proof(monkeypatch)
 
     artifact = render_packet(source_pdf, spec_path, tmp_path / "packet")
@@ -1236,7 +1223,9 @@ def test_assembled_packet_order_and_boxes_are_audited(tmp_path: Path) -> None:
     document.drawString(12, 60, english_for(0))
     document.showPage()
     document.save()
-    mismatched = assemble_pdf([tall, page_pdfs[1], page_pdfs[2]], tmp_path / "boxes.pdf")
+    mismatched = assemble_pdf(
+        [tall, page_pdfs[1], page_pdfs[2]], tmp_path / "boxes.pdf"
+    )
     box_check = audit_page_boxes(ordered, mismatched)
     assert box_check.status is AuditStatus.FAIL
     assert "mediabox differs" in box_check.message
@@ -1315,7 +1304,10 @@ def test_correction_provenance_rejects_stale_and_uncovered_revisions() -> None:
     )
 
     stale = make_revision_file(
-        page_index=0, accepted=False, english="Reviewer wording", source_request="d" * 64
+        page_index=0,
+        accepted=False,
+        english="Reviewer wording",
+        source_request="d" * 64,
     )
     stale_check = audit_packet_correction_provenance({0: (revised, stale)})
     assert stale_check.status is AuditStatus.FAIL
@@ -1340,9 +1332,7 @@ def test_correction_provenance_rejects_stale_and_uncovered_revisions() -> None:
     assert mislabelled.status is AuditStatus.FAIL
     assert "not recorded as accepted" in mislabelled.message
 
-    assert (
-        audit_packet_correction_provenance({}).status is AuditStatus.BLOCKED
-    )
+    assert audit_packet_correction_provenance({}).status is AuditStatus.BLOCKED
 
 
 def test_region_coverage_requires_exactly_one_disposition() -> None:
@@ -1436,9 +1426,7 @@ def test_packet_report_escapes_reviewer_and_model_text(tmp_path: Path) -> None:
             PacketLayoutRevision(
                 page_index=0,
                 region_id="r1",
-                replacement_box=NormalizedBox(
-                    left=0.1, top=0.1, right=0.5, bottom=0.2
-                ),
+                replacement_box=NormalizedBox(left=0.1, top=0.1, right=0.5, bottom=0.2),
                 reason=f"relocate {injected}",
             ),
         ),

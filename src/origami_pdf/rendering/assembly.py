@@ -11,6 +11,7 @@ from pypdf import PdfReader, PdfWriter
 class AssemblyError(ValueError):
     pass
 
+
 def _looks_like_path(value: str) -> bool:
     candidate = value.strip()
     if candidate.startswith(("/", "\\", "./", "../", "~/", "file:")):
@@ -22,9 +23,8 @@ def _looks_like_path(value: str) -> bool:
         and candidate[2] in "/\\"
     ):
         return True
-    return (
-        ("/" in candidate or "\\" in candidate)
-        and candidate.casefold().endswith(".pdf")
+    return ("/" in candidate or "\\" in candidate) and candidate.casefold().endswith(
+        ".pdf"
     )
 
 

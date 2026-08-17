@@ -53,7 +53,7 @@ class PageProgress(StrictModel):
     @field_validator("updated_at")
     @classmethod
     def timestamp_is_aware(cls, value: datetime) -> datetime:
-        return _aware_timestamp(value)
+        return aware_timestamp(value)
 
     @field_validator("source_artifact", "output_artifact", "audit_artifact")
     @classmethod
@@ -85,7 +85,7 @@ class RunProgress(StrictModel):
     @field_validator("started_at", "updated_at")
     @classmethod
     def timestamp_is_aware(cls, value: datetime) -> datetime:
-        return _aware_timestamp(value)
+        return aware_timestamp(value)
 
     @field_validator("result_artifact", "report_artifact")
     @classmethod
@@ -104,12 +104,12 @@ class RunProgress(StrictModel):
             for page in self.pages
         ):
             raise ValueError("page timestamps must fall within the run timestamps")
-        if (
-            self.status is not RunProgressState.RUNNING
-            and {page.state for page in self.pages}
-            & {PageProgressState.PENDING, PageProgressState.RUNNING}
-        ):
-            raise ValueError("a finalized progress artifact cannot contain unfinished pages")
+        if self.status is not RunProgressState.RUNNING and {
+            page.state for page in self.pages
+        } & {PageProgressState.PENDING, PageProgressState.RUNNING}:
+            raise ValueError(
+                "a finalized progress artifact cannot contain unfinished pages"
+            )
         if self.status is RunProgressState.COMPLETE and any(
             page.state is not PageProgressState.COMPLETE for page in self.pages
         ):
@@ -210,10 +210,12 @@ def update_page_progress(
     allowed = {
         PageProgressState.PENDING: {PageProgressState.RUNNING},
         PageProgressState.RUNNING: {
+            PageProgressState.RUNNING,
             PageProgressState.COMPLETE,
             PageProgressState.NEEDS_REVIEW,
             PageProgressState.FAILED,
         },
+        PageProgressState.NEEDS_REVIEW: {PageProgressState.RUNNING},
     }
     if state not in allowed.get(current.state, set()):
         raise ValueError(f"invalid page progress transition {current.state} -> {state}")
@@ -323,10 +325,12 @@ def read_progress(path: str | Path) -> RunProgress:
 
 
 def _clock_value(clock: Clock) -> datetime:
-    return _aware_timestamp(clock())
+    return aware_timestamp(clock())
 
 
-def _aware_timestamp(value: datetime) -> datetime:
+def aware_timestamp(value: datetime) -> datetime:
+    """Return one timezone-aware persisted timestamp, rejecting naive values."""
+
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("progress timestamps must be timezone-aware")
     return value

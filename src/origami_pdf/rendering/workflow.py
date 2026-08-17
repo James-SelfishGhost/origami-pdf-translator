@@ -228,10 +228,7 @@ def render_page_proof(
         result = result_by_region[region.region_id]
         review = getattr(result, "review", None)
         review_status = getattr(review, "status", None)
-        if (
-            getattr(result, "needs_review", False)
-            or review_status == "needs_review"
-        ):
+        if getattr(result, "needs_review", False) or review_status == "needs_review":
             raise ValueError(
                 f"translation for region {region.region_id!r} needs review"
             )
@@ -418,14 +415,11 @@ def render_page_proof(
     dispositions = tuple(dispositions_list)
     cleanup_regions = tuple(cleanup_regions_list)
     translated_region_ids = {region.region_id for region in translated_source_regions}
-    protected_source_regions = (
-        tuple(
-            region
-            for region in source_regions
-            if region.region_id not in translated_region_ids
-        )
-        + tuple(excluded_source_regions_list)
-    )
+    protected_source_regions = tuple(
+        region
+        for region in source_regions
+        if region.region_id not in translated_region_ids
+    ) + tuple(excluded_source_regions_list)
 
     destination = Path(output_pdf)
     if destination.suffix.lower() != ".pdf":
@@ -520,9 +514,7 @@ def render_page_proof(
         raster_page_index=0,
         raster_width_px=ocr_page.width_px,
         raster_height_px=ocr_page.height_px,
-        minimum_font_size_pt=max(
-            6.0, resolved_typeset_config.minimum_font_size_pt
-        ),
+        minimum_font_size_pt=max(6.0, resolved_typeset_config.minimum_font_size_pt),
     )
     if (
         sha256_file(Path(source_pdf)) != source_document_id
@@ -783,9 +775,7 @@ def _detect_protected_marker(
     matched_token: Literal["◀", "▶"] | None = None
     matched_edge: Literal["leading", "trailing"] | None = None
     for edge in ("leading", "trailing"):
-        source_token = (
-            source_stripped[0] if edge == "leading" else source_stripped[-1]
-        )
+        source_token = source_stripped[0] if edge == "leading" else source_stripped[-1]
         english_token = (
             english_stripped[0] if edge == "leading" else english_stripped[-1]
         )
@@ -810,9 +800,7 @@ def _detect_protected_marker(
     right = min(width, region_right + search_padding)
     bottom = min(height, region_bottom + search_padding)
     crop = source_pixels[top:bottom, left:right]
-    saturation = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(
-        np.int16
-    )
+    saturation = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(np.int16)
     saturated = saturation >= 40
     components = _connected_components(saturated)
     candidates: list[
@@ -848,20 +836,16 @@ def _detect_protected_marker(
 
     evidence: Literal["matched_token", "image_inferred"]
     if matched_edge is not None:
-        candidates = [candidate for candidate in candidates if candidate[0] == matched_edge]
+        candidates = [
+            candidate for candidate in candidates if candidate[0] == matched_edge
+        ]
         evidence = "matched_token"
     else:
         candidates = [
             candidate
             for candidate in candidates
-            if (
-                candidate[0] == "leading"
-                and candidate[1][0] <= region_left
-            )
-            or (
-                candidate[0] == "trailing"
-                and candidate[1][2] >= region_right
-            )
+            if (candidate[0] == "leading" and candidate[1][0] <= region_left)
+            or (candidate[0] == "trailing" and candidate[1][2] >= region_right)
         ]
         evidence = "image_inferred"
 
@@ -877,7 +861,9 @@ def _detect_protected_marker(
     expected_shape = (
         "left_triangle"
         if matched_token == "◀"
-        else "right_triangle" if matched_token == "▶" else None
+        else "right_triangle"
+        if matched_token == "▶"
+        else None
     )
     for edge, _, saturated_core in candidates:
         try:
@@ -919,12 +905,9 @@ def _detect_protected_marker(
         return None
 
     edge, saturated_core, component, shape, component_box = classified_candidates[0]
-    core_pixels = np.asarray(
-        [crop[y, x] for x, y in saturated_core], dtype=np.uint8
-    )
+    core_pixels = np.asarray([crop[y, x] for x, y in saturated_core], dtype=np.uint8)
     component_rgb = tuple(
-        round(value)
-        for value in np.median(core_pixels.astype(np.int16), axis=0)
+        round(value) for value in np.median(core_pixels.astype(np.int16), axis=0)
     )
     safe_padding = 2
     box = NormalizedBox(
@@ -949,9 +932,7 @@ def _detect_protected_marker(
 def _grow_marker_component(
     crop: np.ndarray, saturated_core: list[tuple[int, int]]
 ) -> list[tuple[int, int]]:
-    core_pixels = np.asarray(
-        [crop[y, x] for x, y in saturated_core], dtype=np.int16
-    )
+    core_pixels = np.asarray([crop[y, x] for x, y in saturated_core], dtype=np.int16)
     seed_color = np.median(core_pixels, axis=0)
     core_xs = [point[0] for point in saturated_core]
     core_ys = [point[1] for point in saturated_core]
@@ -971,19 +952,14 @@ def _grow_marker_component(
         if np.max(np.abs(pixel - background)) < 12:
             return False
         chroma = int(pixel[pair[0]]) - int(pixel[pair[1]])
-        background_chroma = (
-            round(background[pair[0]])
-            - round(background[pair[1]])
-        )
+        background_chroma = round(background[pair[0]]) - round(background[pair[1]])
         return (chroma - background_chroma) * chroma_sign >= 2
 
     grown = set(saturated_core)
     stack = list(saturated_core)
     while stack:
         current_x, current_y = stack.pop()
-        for neighbor_y in range(
-            max(top, current_y - 1), min(bottom, current_y + 2)
-        ):
+        for neighbor_y in range(max(top, current_y - 1), min(bottom, current_y + 2)):
             for neighbor_x in range(
                 max(left, current_x - 1), min(right, current_x + 2)
             ):
@@ -992,10 +968,7 @@ def _grow_marker_component(
                     continue
                 grown.add(point)
                 stack.append(point)
-    if any(
-        x in {left, right - 1} or y in {top, bottom - 1}
-        for x, y in grown
-    ):
+    if any(x in {left, right - 1} or y in {top, bottom - 1} for x, y in grown):
         raise ValueError("marker growth reached its bounded scan margin")
     return sorted(grown)
 
@@ -1014,8 +987,12 @@ def _connected_components(mask: np.ndarray) -> list[list[tuple[int, int]]]:
             while stack:
                 current_x, current_y = stack.pop()
                 component.append((current_x, current_y))
-                for neighbor_y in range(max(0, current_y - 1), min(height, current_y + 2)):
-                    for neighbor_x in range(max(0, current_x - 1), min(width, current_x + 2)):
+                for neighbor_y in range(
+                    max(0, current_y - 1), min(height, current_y + 2)
+                ):
+                    for neighbor_x in range(
+                        max(0, current_x - 1), min(width, current_x + 2)
+                    ):
                         if (
                             mask[neighbor_y, neighbor_x]
                             and not visited[neighbor_y, neighbor_x]
@@ -1042,10 +1019,6 @@ def _classify_marker_shape(
     if right_count * 4 <= left_count * 3:
         return "right_triangle"
     return "unclassified"
-
-
-
-
 
 
 def _write_single_page_reference(

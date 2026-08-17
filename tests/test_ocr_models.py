@@ -194,7 +194,9 @@ def test_model_weight_provenance_is_strict_and_backward_compatible() -> None:
         cache_path="~/.cache/huggingface/hub/models--acme--det",
         files=(weight_file,),
     )
-    metadata = BackendMetadata(name="test", version="1", device="cpu", weights=(weight,))
+    metadata = BackendMetadata(
+        name="test", version="1", device="cpu", weights=(weight,)
+    )
     assert metadata.weights[0].files[0].size_bytes == 7
 
     # Artifacts written before weight provenance existed still validate.

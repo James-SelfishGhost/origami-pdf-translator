@@ -161,7 +161,8 @@ maximum listed input/output prices per million tokens were $0.28/$0.56 for Flash
 $1.32/$3.96 for V4 Pro, and $2.31/$7.26 for GLM 5.2. The adapter now estimates
 against those maxima, asks OpenRouter to sort eligible providers by throughput,
 and sends the same maxima as `provider.max_price`. This favors usable latency
-without silently removing the configured request and packet ceilings.
+without silently routing to a more expensive endpoint. Those pinned prices also
+drive the reported per-request estimate; no dollar ceiling rejects a request.
 
 ### Controlled crop-vision benchmark — 2026-08-16
 
@@ -171,8 +172,9 @@ a bounded source/diagram crop pair locally; no full page was uploaded. Every
 candidate pinned an exact model, provider, endpoint tag, UTC pricing snapshot,
 input/output/reasoning prices, image-token accounting rule, and output-token
 parameter. The workflow required a timeout, strict response schema, local report
-validation, per-request and whole-run estimated/actual ceilings, and
-content-hash caching. Cache identity includes crop/request content, prompt/schema,
+validation, and content-hash caching. Every candidate request is estimated and
+every billed cost recorded, but no dollar ceiling rejects a request.
+Cache identity includes crop/request content, prompt/schema,
 route/prices, privacy mode, and output policy; an identical successful request
 does not make another network call.
 
@@ -182,6 +184,13 @@ decision. The canonical aggregate is
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`.
 It deduplicates one repeated request SHA-256 and records 65 unique attempts, 26
 successes, 39 failures, and $0.04309195 actual network cost.
+
+For the current 114-page sample, the user subsequently stated that the source
+is not private and authorized relevant image evidence on vision routes,
+including non-ZDR routes. This removes privacy as a blocker for additional
+sample experiments, but it does not establish model quality or change the
+implemented crop-only request boundary. Route, privacy, input, and cost
+provenance remain required.
 
 | Route | Crop result | Actual cost | Interpretation |
 |---|---:|---:|---|

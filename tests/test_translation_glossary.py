@@ -7,7 +7,9 @@ from typing import Literal
 import pytest
 from pydantic import ValidationError
 
+from origami_pdf.book_workflow import glossary_identity
 from origami_pdf.translation import (
+    GlossaryApplicabilityOverride,
     GlossaryArtifact,
     GlossaryEntry,
     GlossarySource,
@@ -44,13 +46,39 @@ def entry(
     )
 
 
-def artifact(*entries: GlossaryEntry) -> GlossaryArtifact:
+def artifact(
+    *entries: GlossaryEntry,
+    overrides: list[GlossaryApplicabilityOverride] | None = None,
+) -> GlossaryArtifact:
     return GlossaryArtifact(
         document_id=DOCUMENT_ID,
         glossary_version="fold-terms-v1",
         reviewer="reviewer@example.test",
         reviewed_at=datetime(2026, 8, 15, 12, 30, tzinfo=UTC),
         entries=list(entries),
+        applicability_overrides=list(overrides or []),
+    )
+
+
+def override(
+    *,
+    source_term: str = "谷折り",
+    decision: Literal["include", "exclude"] = "include",
+    reviewer: str = "region-reviewer@example.test",
+    reviewed_at: datetime | None = None,
+    reason: str = "Checked against the source region.",
+    proposed_english: str | None = None,
+    region_id: str = "p0001-r0001",
+) -> GlossaryApplicabilityOverride:
+    return GlossaryApplicabilityOverride(
+        page_index=0,
+        region_id=region_id,
+        source_term=source_term,
+        decision=decision,
+        reviewer=reviewer,
+        reviewed_at=reviewed_at or datetime(2026, 8, 16, 9, 0, tzinfo=UTC),
+        reason=reason,
+        proposed_english=proposed_english,
     )
 
 
@@ -70,12 +98,97 @@ def test_reviewed_glossary_round_trips_atomically(tmp_path) -> None:
     assert [item.source_term for item in restored.accepted_entries] == ["谷折り"]
 
 
+def test_legacy_glossary_without_applicability_overrides_is_compatible() -> None:
+    payload = artifact(entry()).model_dump(mode="json")
+    payload.pop("applicability_overrides")
+
+    restored = GlossaryArtifact.model_validate_json(json.dumps(payload))
+
+    assert restored.applicability_overrides == []
+    assert restored.accepted_entries == [entry()]
+
+
 def test_glossary_rejects_duplicate_canonical_terms_and_variants() -> None:
     with pytest.raises(ValidationError, match="duplicate glossary canonical term"):
         artifact(
             entry(variants=["谷折"]),
             entry(source_term="谷折", status="candidate"),
         )
+
+
+def test_exact_region_applicability_includes_and_excludes_only_the_bound_term() -> None:
+    valley = entry(variants=["谷折"])
+    mountain = entry(source_term="山折り")
+    excluded = artifact(
+        valley,
+        mountain,
+        overrides=[override(source_term="谷折", decision="exclude")],
+    )
+    included = artifact(
+        valley,
+        mountain,
+        overrides=[
+            override(
+                decision="include",
+                proposed_english="valley crease",
+            )
+        ],
+    )
+
+    assert excluded.applicable_entries(
+        page_index=0,
+        region_id="p0001-r0001",
+        source_text="点線で谷折して戻す",
+    ) == [mountain]
+    assert included.applicable_entries(
+        page_index=0,
+        region_id="p0001-r0001",
+        source_text="点線で谷折りする",
+    ) == [valley, mountain]
+    assert excluded.applicable_entries(
+        page_index=0,
+        region_id="p0001-r9999",
+        source_text="谷折り",
+    ) == [valley, mountain]
+
+
+def test_applicability_override_requires_a_source_occurrence() -> None:
+    glossary = artifact(
+        entry(variants=["谷折"]),
+        overrides=[override(decision="exclude")],
+    )
+
+    with pytest.raises(ValueError, match="no matching Japanese source occurrence"):
+        glossary.applicable_entries(
+            page_index=0,
+            region_id="p0001-r0001",
+            source_text="山折りする",
+        )
+
+
+def test_applicability_identity_uses_only_authoritative_content() -> None:
+    binding = override(proposed_english="valley crease")
+    glossary = artifact(entry(), overrides=[binding])
+    evidence_edit = artifact(
+        entry(),
+        overrides=[
+            binding.model_copy(
+                update={
+                    "reviewer": "second-reviewer@example.test",
+                    "reviewed_at": datetime(2026, 8, 16, 10, 0, tzinfo=UTC),
+                    "reason": "More detailed review evidence.",
+                }
+            )
+        ],
+    )
+    binding_edit = artifact(
+        entry(),
+        overrides=[binding.model_copy(update={"proposed_english": "valley fold"})],
+    )
+    assert evidence_edit.authoritative_content == glossary.authoritative_content
+    assert glossary_identity(evidence_edit) == glossary_identity(glossary)
+    assert binding_edit.authoritative_content != glossary.authoritative_content
+    assert glossary_identity(binding_edit) != glossary_identity(glossary)
 
 
 def test_glossary_reader_rejects_unknown_fields(tmp_path) -> None:
@@ -94,10 +207,44 @@ def test_glossary_rejects_naive_review_timestamp() -> None:
             document_id=DOCUMENT_ID,
             glossary_version="fold-terms-v1",
             reviewer="reviewer@example.test",
-            reviewed_at=datetime(2026, 8, 15, 12, 30, tzinfo=UTC).replace(
-                tzinfo=None
-            ),
+            reviewed_at=datetime(2026, 8, 15, 12, 30, tzinfo=UTC).replace(tzinfo=None),
             entries=[],
+        )
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"reviewer": "   "}, "must not be blank"),
+        (
+            {
+                "reviewed_at": datetime(2026, 8, 16, 9, 0, tzinfo=UTC).replace(
+                    tzinfo=None
+                )
+            },
+            "timezone-aware",
+        ),
+        (
+            {"decision": "exclude", "proposed_english": "valley crease"},
+            "cannot propose English",
+        ),
+    ],
+)
+def test_applicability_override_strict_human_validation(
+    changes: dict[str, object], message: str
+) -> None:
+    payload = override().model_dump()
+    payload.update(changes)
+
+    with pytest.raises(ValidationError, match=message):
+        GlossaryApplicabilityOverride.model_validate(payload)
+
+
+def test_applicability_override_requires_an_accepted_known_term() -> None:
+    with pytest.raises(ValidationError, match="globally accepted"):
+        artifact(
+            entry(status="candidate"),
+            overrides=[override()],
         )
 
 

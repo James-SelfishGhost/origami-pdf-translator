@@ -151,9 +151,7 @@ def test_scorecard_rejects_unknown_fields_and_naive_review_time() -> None:
 
     with pytest.raises(ValidationError, match="timezone-aware"):
         scorecard(
-            reviewed_at=datetime(2026, 8, 15, 12, 0, tzinfo=UTC).replace(
-                tzinfo=None
-            )
+            reviewed_at=datetime(2026, 8, 15, 12, 0, tzinfo=UTC).replace(tzinfo=None)
         )
 
 
@@ -191,7 +189,9 @@ def test_accepted_or_revised_region_cannot_have_critical_error(
 
 def test_accepted_or_revised_region_cannot_fail_critical_criterion() -> None:
     for disposition in ("accepted", "revised"):
-        with pytest.raises(ValidationError, match="failed criteria must be needs_review"):
+        with pytest.raises(
+            ValidationError, match="failed criteria must be needs_review"
+        ):
             region_score(
                 "r1",
                 disposition=disposition,
@@ -242,9 +242,7 @@ def test_false_positive_score_requires_matching_resolved_review() -> None:
         disposition="false_positive",
         fold_type_and_direction=criterion("fail"),
     )
-    false_positive_scorecard = scorecard(
-        regions=[failed_inapplicable_criterion]
-    )
+    false_positive_scorecard = scorecard(regions=[failed_inapplicable_criterion])
     false_positive_artifact = translation_artifact(
         english=None,
         false_positive=True,

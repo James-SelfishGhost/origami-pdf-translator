@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,76 @@ from origami_pdf.translation.revisions import (
     TranslationRevisionEntry,
     TranslationRevisionFile,
 )
+
+
+def test_legacy_model_revision_file_validates_without_human_provenance() -> None:
+    legacy = {
+        "schema_version": 1,
+        "source_request_sha256": "a" * 64,
+        "reviewer_model": "reviewer/model",
+        "reviewer_provider": "provider",
+        "accepted_region_ids": ["r1"],
+        "revisions": [],
+    }
+
+    revision = TranslationRevisionFile.model_validate(legacy)
+
+    assert revision.model_dump(mode="json", exclude_none=True) == legacy
+
+
+def test_human_revision_provenance_round_trips_with_model_provenance() -> None:
+    revision = TranslationRevisionFile(
+        source_request_sha256="a" * 64,
+        reviewer_model="reviewer/model",
+        reviewer_provider="provider",
+        accepted_region_ids=["r1"],
+        revisions=[],
+        reviewer="Ada Lovelace",
+        reviewed_at=datetime(2026, 8, 16, 12, 30, tzinfo=UTC),
+    )
+
+    round_tripped = TranslationRevisionFile.model_validate_json(
+        revision.model_dump_json()
+    )
+
+    assert round_tripped == revision
+    assert round_tripped.reviewer_model == "reviewer/model"
+    assert round_tripped.reviewer_provider == "provider"
+    assert round_tripped.reviewer == "Ada Lovelace"
+    assert round_tripped.reviewed_at == datetime(2026, 8, 16, 12, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("reviewer", "reviewed_at"),
+    [
+        pytest.param("Ada Lovelace", None, id="missing-reviewed-at"),
+        pytest.param(
+            None,
+            datetime(2026, 8, 16, tzinfo=UTC),
+            id="missing-reviewer",
+        ),
+        pytest.param("", datetime(2026, 8, 16, tzinfo=UTC), id="empty"),
+        pytest.param("   ", datetime(2026, 8, 16, tzinfo=UTC), id="blank"),
+        pytest.param(
+            "Ada Lovelace",
+            datetime(2026, 8, 16, tzinfo=UTC).replace(tzinfo=None),
+            id="naive-timestamp",
+        ),
+    ],
+)
+def test_human_revision_provenance_requires_complete_valid_identity(
+    reviewer: str | None,
+    reviewed_at: datetime | None,
+) -> None:
+    with pytest.raises(ValueError):
+        TranslationRevisionFile(
+            source_request_sha256="a" * 64,
+            reviewer_model="reviewer/model",
+            accepted_region_ids=["r1"],
+            revisions=[],
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+        )
 
 
 def test_revision_application_rejects_translation_artifact_output_collision_before_read(
@@ -110,6 +181,7 @@ def test_needs_review_revision_remains_blocked_without_replacing_english(
     revision = TranslationRevisionFile(
         source_request_sha256=artifact.request_sha256,
         reviewer_model="reviewer/model",
+        reviewer_provider="provider",
         accepted_region_ids=[],
         revisions=[
             TranslationRevisionEntry(
@@ -120,12 +192,15 @@ def test_needs_review_revision_remains_blocked_without_replacing_english(
                 rationale="The OCR does not identify which point is A.",
             )
         ],
+        reviewer="Ada Lovelace",
+        reviewed_at=datetime(2026, 8, 16, 12, 30, tzinfo=UTC),
     )
     artifact_path = tmp_path / "translation.json"
     revision_path = tmp_path / "revision.json"
     output_path = tmp_path / "reviewed.json"
     artifact_path.write_text(artifact.model_dump_json(), encoding="utf-8")
     revision_path.write_text(revision.model_dump_json(), encoding="utf-8")
+    revision_bytes = revision_path.read_bytes()
 
     reviewed = apply_translation_revisions(
         artifact_path,
@@ -140,6 +215,9 @@ def test_needs_review_revision_remains_blocked_without_replacing_english(
     assert reviewed_result.review is not None
     assert reviewed_result.review.status == "needs_review"
     assert reviewed_result.review.findings[0].requires_human_review is True
+    assert reviewed_result.review.model == revision.reviewer_model
+    assert reviewed_result.review.provider == revision.reviewer_provider
+    assert revision_path.read_bytes() == revision_bytes
 
 
 def test_critical_revision_cannot_be_auto_accepted() -> None:
@@ -302,3 +380,98 @@ def test_false_positive_revision_preserves_exact_batch_coverage_without_english(
     assert marker.review is not None
     assert marker.review.status == "false_positive"
     assert marker.review.findings[0].message == revision.revisions[0].rationale
+
+
+@pytest.mark.parametrize(
+    ("source_request_sha256", "accepted_region_ids", "english", "message"),
+    [
+        pytest.param(
+            "d" * 64,
+            [],
+            "Fold to A.",
+            "source hash",
+            id="source-hash",
+        ),
+        pytest.param(
+            "c" * 64,
+            ["extra"],
+            "Fold to A.",
+            "review region mismatch",
+            id="exact-coverage",
+        ),
+        pytest.param(
+            "c" * 64,
+            [],
+            "Fold.",
+            "omitted preserve tokens",
+            id="preserve-token",
+        ),
+    ],
+)
+def test_human_revision_application_remains_strict(
+    tmp_path: Path,
+    source_request_sha256: str,
+    accepted_region_ids: list[str],
+    english: str,
+    message: str,
+) -> None:
+    provenance = TranslatorProvenance(
+        requested_model="provider/model",
+        resolved_model="provider/model-version",
+        provider="provider",
+        prompt_version="v1",
+    )
+    artifact = TranslationArtifact(
+        document_id="a" * 64,
+        source_image_sha256="b" * 64,
+        request_sha256="c" * 64,
+        zdr=True,
+        model="provider/model",
+        prompt_version="v1",
+        page_index=0,
+        source_region_ids=["r1"],
+        result=TranslationBatchResult(
+            requested_region_ids=["r1"],
+            results=[
+                TranslationResult(
+                    region_id="r1",
+                    source_text="Aまで折る",
+                    english="Fold to A.",
+                    glossary_terms=[],
+                    preserve_tokens=["A"],
+                    confidence="high",
+                    ambiguities=[],
+                    needs_review=False,
+                    review_reason=None,
+                    translator=provenance,
+                )
+            ],
+            provenance=provenance,
+        ),
+    )
+    revision = TranslationRevisionFile(
+        source_request_sha256=source_request_sha256,
+        reviewer_model="reviewer/model",
+        reviewer_provider="provider",
+        accepted_region_ids=accepted_region_ids,
+        revisions=[
+            TranslationRevisionEntry(
+                region_id="r1",
+                english=english,
+                severity="warning",
+                rationale="Human-corrected translation.",
+            )
+        ],
+        reviewer="Ada Lovelace",
+        reviewed_at=datetime(2026, 8, 16, 12, 30, tzinfo=UTC),
+    )
+    artifact_path = tmp_path / "translation.json"
+    revision_path = tmp_path / "revision.json"
+    output_path = tmp_path / "reviewed.json"
+    artifact_path.write_text(artifact.model_dump_json(), encoding="utf-8")
+    revision_path.write_text(revision.model_dump_json(), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        apply_translation_revisions(artifact_path, revision_path, output_path)
+
+    assert not output_path.exists()

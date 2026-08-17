@@ -55,9 +55,7 @@ class BenchmarkReport(BaseModel):
             "--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---:",
         ]
         for result in self.results:
-            rss = (
-                "n/a" if result.peak_rss_mib is None else f"{result.peak_rss_mib:.1f}"
-            )
+            rss = "n/a" if result.peak_rss_mib is None else f"{result.peak_rss_mib:.1f}"
             lines.append(
                 f"{result.backend} | {result.runtime_seconds:.4f} | {rss} | "
                 f"{result.region_count} | "
