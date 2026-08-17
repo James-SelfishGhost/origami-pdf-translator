@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from origami_pdf import book_workflow
 from origami_pdf.book_workflow import (
     REFERENCE_PAGES,
     BookStageWorker,
@@ -714,6 +715,8 @@ def test_only_transient_model_and_transport_failures_are_retryable(
 @dataclass(frozen=True, slots=True)
 class FakeReviewPage:
     page_index: int
+    review_path: str
+    revision_path: str
     reviewed_translation_path: str
     reviewed_translation_sha256: str
     scorecard_path: str
@@ -752,10 +755,15 @@ def write_review_outputs(
         )
         scorecard = output_dir / f"{label}.scorecard.json"
         scorecard.write_text("{}", encoding="utf-8")
-        (output_dir / f"{label}.revisions.json").write_text("{}", encoding="utf-8")
+        review = output_dir / f"{label}.review.json"
+        review.write_text("{}", encoding="utf-8")
+        revision = output_dir / f"{label}.revisions.json"
+        revision.write_text("{}", encoding="utf-8")
         pages.append(
             FakeReviewPage(
                 page_index=page_index,
+                review_path=review.name,
+                revision_path=revision.name,
                 reviewed_translation_path=reviewed.name,
                 reviewed_translation_sha256=hashlib.sha256(
                     reviewed.read_bytes()
@@ -1057,28 +1065,41 @@ def test_clear_empty_corrective_queue_completes_as_exact_passthrough(
     assert proof.status is StageOutcomeStatus.COMPLETE
 
 
-def test_unresolved_nonvisual_empty_queue_remains_needs_review(
+def test_unresolved_nonvisual_empty_queue_gets_corrective_semantic_review(
     tmp_path: Path,
 ) -> None:
     prepared = corrective_run(tmp_path)
-    prepare_corrective_inputs(prepared, needs_review=True)
+    image_sha256 = prepare_corrective_inputs(prepared, needs_review=True)
+    calls: list[dict[str, object]] = []
+
+    def review_correction(ocr_paths, translation_paths, **kwargs):
+        calls.append({"translation_paths": list(translation_paths), **kwargs})
+        manifest = write_review_outputs(
+            kwargs["output_dir"], [0], {0: image_sha256}, set()
+        )
+        (kwargs["output_dir"] / "p0001.review.json").write_text(
+            '{"review":"correction"}\n', encoding="utf-8"
+        )
+        return manifest
+
     outcome = worker(
         prepared,
         correct_vision=fake_corrective_report([]),
-        review_with_vision=_forbidden("vision-informed semantic review"),
+        review_with_vision=review_correction,
     )(prepared.task(BookStage.VISION_CORRECT, 0))
 
-    assert outcome.status is StageOutcomeStatus.NEEDS_REVIEW
-    assert outcome.output_artifact == "full-book/vision-corrective/page-0001/stage.json"
-    assert "none has eligible bounded vision evidence" in (outcome.detail or "")
+    assert outcome.status is StageOutcomeStatus.COMPLETE
+    assert calls[0]["translation_paths"] == [
+        prepared.paths(0).reviewed_translation_json
+    ]
+    assert calls[0]["vision_evidence_paths"] == {}
     stage = json.loads(
         prepared.paths(0).vision_corrective_stage_json.read_text(encoding="utf-8")
     )
-    assert stage["needs_review"] == 1
-    report = VisionCorrectiveReport.model_validate_json(
-        prepared.paths(0).vision_corrective_report_json.read_text(encoding="utf-8")
+    assert stage["needs_review"] == 0
+    assert stage["reviewed_translation"].endswith(
+        "/semantic-review/p0001.reviewed.json"
     )
-    assert report.needs_review == 0
 
 
 def test_nonempty_corrective_queue_retains_vision_semantic_review(
@@ -1106,7 +1127,9 @@ def test_nonempty_corrective_queue_retains_vision_semantic_review(
 
     assert outcome.status is StageOutcomeStatus.COMPLETE
     assert len(calls) == 1
-    assert calls[0]["translation_paths"] == [prepared.paths(0).translation_json]
+    assert calls[0]["translation_paths"] == [
+        prepared.paths(0).reviewed_translation_json
+    ]
     assert calls[0]["vision_evidence_paths"] == {
         0: prepared.paths(0).vision_corrective_report_json
     }
@@ -1117,6 +1140,43 @@ def test_nonempty_corrective_queue_retains_vision_semantic_review(
         "/semantic-review/p0001.reviewed.json"
     )
     assert stage["needs_review"] == 0
+
+
+def test_corrective_review_retries_once_to_verify_applied_correction(
+    tmp_path: Path,
+) -> None:
+    prepared = corrective_run(tmp_path)
+    image_sha256 = prepare_corrective_inputs(prepared, needs_review=True)
+    calls: list[dict[str, object]] = []
+
+    def review_correction(ocr_paths, translation_paths, **kwargs):
+        calls.append({"translation_paths": list(translation_paths), **kwargs})
+        blocked_pages = {0} if len(calls) == 1 else set()
+        manifest = write_review_outputs(
+            kwargs["output_dir"], [0], {0: image_sha256}, blocked_pages
+        )
+        (kwargs["output_dir"] / "p0001.review.json").write_text(
+            '{"review":"correction"}\n', encoding="utf-8"
+        )
+        return manifest
+
+    outcome = worker(
+        prepared,
+        correct_vision=fake_corrective_report(["p0001-r0001"]),
+        review_with_vision=review_correction,
+    )(prepared.task(BookStage.VISION_CORRECT, 0))
+
+    assert outcome.status is StageOutcomeStatus.COMPLETE
+    assert len(calls) == 2
+    assert calls[1]["translation_paths"] == [
+        prepared.paths(0).vision_reviewed_translation_json
+    ]
+    stage = json.loads(
+        prepared.paths(0).vision_corrective_stage_json.read_text(encoding="utf-8")
+    )
+    assert stage["reviewed_translation"].endswith(
+        "/semantic-review/verification-1/p0001.reviewed.json"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1353,6 +1413,60 @@ def test_proof_decision_hash_invalidates_only_the_proof_stage() -> None:
         if stage_config_identity(first, stage) != stage_config_identity(second, stage)
     }
     assert changed == {BookStage.PROOF}
+
+
+def test_corrective_review_policy_version_invalidates_only_vision_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = corrective_run(tmp_path)
+    before = prepared.spec
+    monkeypatch.setattr(
+        book_workflow,
+        "VISION_CORRECTIVE_STAGE_POLICY_VERSION",
+        "corrective-semantic-rereview-next",
+    )
+    after = build_full_book_spec(
+        prepared.config,
+        document_id=DOCUMENT_ID,
+        page_count=1,
+        glossary=prepared.glossary,
+        proof_config_sha256="b" * 64,
+    )
+
+    changed = {
+        stage
+        for stage in before.stages
+        if stage_config_identity(before, stage) != stage_config_identity(after, stage)
+    }
+    assert changed == {BookStage.VISION_CORRECT}
+
+
+def test_revision_application_policy_invalidates_revise_and_vision_stages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = corrective_run(tmp_path)
+    before = prepared.spec
+    monkeypatch.setattr(
+        book_workflow,
+        "REVISION_APPLICATION_POLICY_VERSION",
+        "needs-review-effective-english-next",
+    )
+    after = build_full_book_spec(
+        prepared.config,
+        document_id=DOCUMENT_ID,
+        page_count=1,
+        glossary=prepared.glossary,
+        proof_config_sha256="b" * 64,
+    )
+
+    changed = {
+        stage
+        for stage in before.stages
+        if stage_config_identity(before, stage) != stage_config_identity(after, stage)
+    }
+    assert changed == {BookStage.REVISE, BookStage.VISION_CORRECT}
 
 
 def test_spec_refuses_a_glossary_from_another_document() -> None:

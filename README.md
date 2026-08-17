@@ -253,9 +253,11 @@ quality baseline.
 
 The 114-page Milestone 5 run completed render, OCR, translation, semantic
 review, 13 explicitly authorized bounded crop-vision corrections, revision, and
-proof attempts. The current live queue reports 43 unresolved translation
-regions across 33 pages; proof passes on 15 pages and blocks 66. Its 472
-findings are the input to Milestone 6 review.
+proof attempts. Its historical Milestone 5 queue contained 472 findings. A
+manual root-cause pass reclassified raw secondary-OCR comparisons as advisory
+and removed derivative downstream fallout. A representative automated
+correction rerun on page 17 then reduced the live queue to 352 findings and
+reached the genuine proof text-fit gate; no page was accepted or waived.
 
 The generated 114-page `REVIEW DRAFT / NOT ACCEPTED` PDF contains 12
 hash-verified translated proof pages and 102 immutable source-render fallbacks.
@@ -265,8 +267,9 @@ production-quality claim. Linux/AMD and broader reviewed OCR truth remain open.
 The Milestone 6 localhost editor foundation is implemented. Review now starts
 with user-led page inspection: use visible failure patterns to decide whether
 the next fix belongs in OCR, translation, vision, or layout before spending
-time on individual finding decisions. The strict queue and finalizer still
-prevent an unfinished draft from becoming an accepted PDF.
+time on individual finding decisions. The canonical stage report and final
+document audits—not the diagnostic queue by itself—prevent an unfinished draft
+from becoming an accepted PDF.
 
 The default book view shows the real rendered proof whenever one exists. When
 strict proof rendering is blocked, it instead builds a clearly labeled,

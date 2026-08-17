@@ -8,6 +8,10 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from origami_pdf.book_workflow import (
+    BookVisionCorrectiveStageArtifact,
+    book_page_paths,
+)
 from origami_pdf.full_book import (
     LEDGER_ARTIFACT_NAME,
     BookStage,
@@ -445,6 +449,68 @@ def test_build_review_state_projects_114_pages_region_and_explicit_fallback(
         entry.model_dump(mode="json") for entry in review_finding_evidence(item) or ()
     ]
     assert str(root) not in json.dumps(state)
+
+
+def test_review_state_follows_verification_artifacts_bound_by_vision_stage(
+    tmp_path: Path,
+) -> None:
+    root, _, _, translation = _run(
+        tmp_path,
+        page_count=1,
+        selected_page=0,
+        draft=False,
+    )
+    assert translation is not None
+    paths = book_page_paths(root, 0)
+    verification_dir = paths.vision_semantic_dir / "verification-1"
+    review_path = verification_dir / "p0001.review.json"
+    revision_path = verification_dir / "p0001.revisions.json"
+    reviewed_path = verification_dir / "p0001.reviewed.json"
+    scorecard_path = verification_dir / "p0001.scorecard.json"
+    vision_report_path = paths.vision_corrective_report_json
+    atomic_write_json(review_path, {"status": "verification"})
+    atomic_write_json(revision_path, {"status": "verification"})
+    verified_result = translation.result.model_copy(
+        update={
+            "results": [
+                translation.result.results[0].model_copy(
+                    update={"english": "Verified mountain fold."}
+                )
+            ]
+        }
+    )
+    verified_translation = translation.model_copy(update={"result": verified_result})
+    atomic_write_json(reviewed_path, verified_translation)
+    atomic_write_json(scorecard_path, _scorecard(verified_translation))
+    atomic_write_json(vision_report_path, {"status": "verification"})
+    atomic_write_json(
+        paths.vision_corrective_stage_json,
+        BookVisionCorrectiveStageArtifact(
+            document_id=DOCUMENT_ID,
+            page_index=0,
+            vision_report=vision_report_path.relative_to(root).as_posix(),
+            vision_report_sha256=sha256_file(vision_report_path),
+            semantic_review=review_path.relative_to(root).as_posix(),
+            semantic_review_sha256=sha256_file(review_path),
+            revision=revision_path.relative_to(root).as_posix(),
+            revision_sha256=sha256_file(revision_path),
+            reviewed_translation=reviewed_path.relative_to(root).as_posix(),
+            reviewed_translation_sha256=sha256_file(reviewed_path),
+            scorecard=scorecard_path.relative_to(root).as_posix(),
+            scorecard_sha256=sha256_file(scorecard_path),
+            needs_review=0,
+        ),
+    )
+
+    state = build_review_state(root, page_index=0)
+
+    assert state["selected_page"]["regions"][0]["english"] == (
+        "Verified mountain fold."
+    )
+    artifacts = state["selected_page"]["artifacts"]
+    assert artifacts["vision_reviewed_translation"]["path"].endswith(
+        "/semantic-review/verification-1/p0001.reviewed.json"
+    )
 
 
 def test_projection_reports_missing_optional_evidence_without_inventing_fallback(

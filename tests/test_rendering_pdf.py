@@ -93,7 +93,27 @@ def make_background(path: Path, width: int, height: int) -> None:
     image.save(path)
 
 
-def write_empty_raster_ocr(path: Path) -> None:
+def write_raster_ocr(path: Path, text: str | None = None) -> None:
+    regions = []
+    if text is not None:
+        regions.append(
+            {
+                "region_id": "residue",
+                "page_index": 0,
+                "polygon": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.2], [0.1, 0.2]],
+                "text": text,
+                "confidence": 0.9,
+                "orientation": "horizontal",
+                "reading_order": 0,
+                "kind": "text",
+                "backend": {
+                    "name": "fixture",
+                    "version": "1",
+                    "device": "cpu",
+                    "details": {},
+                },
+            }
+        )
     path.write_text(
         json.dumps(
             {
@@ -102,7 +122,7 @@ def write_empty_raster_ocr(path: Path) -> None:
                 "page_index": 0,
                 "width_px": 240,
                 "height_px": 120,
-                "regions": [],
+                "regions": regions,
                 "backend": {
                     "name": "fixture",
                     "version": "1",
@@ -113,6 +133,10 @@ def write_empty_raster_ocr(path: Path) -> None:
         ),
         encoding="utf-8",
     )
+
+
+def write_empty_raster_ocr(path: Path) -> None:
+    write_raster_ocr(path)
 
 
 def write_stub_typeset_result(output: Path, placements: object) -> TypesetResult:
@@ -407,44 +431,25 @@ def test_raster_japanese_residue_blocks_visible_text(
     tmp_path: Path,
 ) -> None:
     evidence = tmp_path / "post-clean-ocr.json"
-    payload = {
-        "document_id": "0" * 64,
-        "source_image_sha256": "0" * 64,
-        "page_index": 0,
-        "width_px": 100,
-        "height_px": 100,
-        "regions": [
-            {
-                "region_id": "residue",
-                "page_index": 0,
-                "polygon": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.2], [0.1, 0.2]],
-                "text": "残り",
-                "confidence": 0.9,
-                "orientation": "horizontal",
-                "reading_order": 0,
-                "kind": "text",
-                "backend": {
-                    "name": "fixture",
-                    "version": "1",
-                    "device": "cpu",
-                    "details": {},
-                },
-            }
-        ],
-        "backend": {
-            "name": "fixture",
-            "version": "1",
-            "device": "cpu",
-            "details": {},
-        },
-    }
-    evidence.write_text(json.dumps(payload), encoding="utf-8")
+    write_raster_ocr(evidence, "残り")
 
     result = audit_raster_japanese_residue(evidence)
 
     assert result.status is AuditStatus.FAIL
     assert result.blocking is True
     assert "Japanese residue" in result.message
+
+
+def test_raster_japanese_residue_ignores_isolated_middle_dot(
+    tmp_path: Path,
+) -> None:
+    evidence = tmp_path / "post-clean-ocr.json"
+    write_raster_ocr(evidence, "Paper used ・ 23cm × 23cm")
+
+    result = audit_raster_japanese_residue(evidence)
+
+    assert result.status is AuditStatus.PASS
+    assert result.blocking is True
 
 
 def test_visual_integrity_rasterizes_to_quantized_source_dimensions(

@@ -234,7 +234,32 @@ A second pass should verify semantic fidelity, not rewrite for style. It should 
 - ordering words such as “then,” “open,” “return,” and “turn over”; and
 - the translation’s fit with the diagram.
 
-Model agreement is not proof. Disagreement, low OCR confidence, glossary conflict, and diagram/text mismatch must enter a human review queue.
+Model agreement is not proof, but disagreement alone is not a defect either.
+Raw secondary-OCR comparison evidence should stay advisory until exact crop
+adjudication or downstream semantic evidence shows that meaning, a proper name,
+measurement, label, or diagram reference is at risk.
+
+### Full-book blocker review
+
+The 2026-08-16 manual cross-section found four distinct populations:
+
+- secondary PaddleOCR output was generally weaker than the selected YomiToku
+  primary on the sampled pages; 96 raw disagreements were comparison evidence,
+  not 96 proven OCR defects;
+- semantic review found real problems such as `ロ.70` versus `p.70`, a missing
+  arrow, a wrong pinch-fold term, and omitted instruction text, but also carried
+  already-applied structured corrections forward as permanent blockers;
+- 66 proof failures reduced to 47 minimum-font text-fit failures, 7 cleanup-mask
+  overlaps, 8 marker-preservation failures, and 4 residue audits; and
+- three residue audits were isolated `・` punctuation OCR, while page 29
+  visibly retained the Japanese paper name `格紙`/likely `楮紙` and remains a
+  real OCR/translation correction.
+
+The automation consequence is to preserve the strict geometry, residue,
+searchability, and visual-integrity gates while making semantic review
+convergent: apply structured corrections, rereview the effective English,
+escalate exact OCR/diagram crops to vision, and retry text fit with concise
+layout-aware English or deterministic region grouping.
 
 ## Rendering findings
 

@@ -58,7 +58,8 @@ class AuditReport(RenderingModel):
 _JAPANESE_PATTERN = re.compile(
     "["
     "\u3040-\u309f"  # Hiragana
-    "\u30a0-\u30ff"  # Katakana
+    "\u30a0-\u30fa"  # Katakana before the middle dot
+    "\u30fc-\u30ff"  # Katakana after the middle dot
     "\u31f0-\u31ff"  # Katakana phonetic extensions
     "\u3400-\u4dbf"  # CJK extension A
     "\u4e00-\u9fff"  # CJK unified ideographs

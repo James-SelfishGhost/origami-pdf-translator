@@ -73,7 +73,6 @@ from .review_queue import (
     ReviewPriority,
     ReviewQueue,
     ReviewQueueError,
-    ReviewQueueStatus,
     build_review_queue,
     review_queue_path,
     write_review_queue,
@@ -1616,6 +1615,23 @@ def _book_run_summary(
     }
 
 
+def _book_run_finalization_blockers(
+    report: FullBookRunReport,
+    queue: ReviewQueue,
+) -> list[str]:
+    """Return canonical pipeline blockers; the derived queue is advisory."""
+
+    _ = queue.status
+    blockers: list[str] = []
+    if report.status is not RunProgressState.COMPLETE:
+        blockers.append(f"full-book run status is {report.status.value}")
+    if report.failures:
+        blockers.append(f"{len(report.failures)} failed stage outcome(s) remain")
+    if report.reviews:
+        blockers.append(f"{len(report.reviews)} review-blocked stage outcome(s) remain")
+    return blockers
+
+
 @app.command("init-book-decision")
 def init_book_decision_command(
     source_pdf: SourceArgument,
@@ -1856,9 +1872,9 @@ def run_book_command(
 ) -> None:
     """Resume one whole book: every stage, then the review queue, then the book.
 
-    Finalization runs only when this invocation settled every source page and
-    the derived review queue holds no blocking item. A --pages subset is a
-    resumable slice and is never finalized.
+    Finalization runs only when the canonical stage report settles every source
+    page. The derived review queue remains diagnostic, and a --pages subset is
+    a resumable slice that is never finalized.
     """
 
     try:
@@ -1942,8 +1958,8 @@ def run_book_command(
             decision=decision,
         )
         report = run_full_book(spec, context.run_dir, worker=worker)
-        # The queue is derived from persisted evidence before anything is
-        # assembled, so one blocking finding stops finalization.
+        # Derive the queue for diagnostics before finalization. The canonical
+        # stage report remains the authority for whether the book is complete.
         queue = build_review_queue(
             context.run_dir, include_informational=include_informational
         )
@@ -1967,19 +1983,7 @@ def run_book_command(
         queue=queue,
         queue_path=queue_path,
     )
-    blockers: list[str] = []
-    if report.status is not RunProgressState.COMPLETE:
-        blockers.append(
-            f"the whole-book run status is {report.status.value} with "
-            f"{len(report.failures)} failed and {len(report.reviews)} "
-            "reviewed page-stage(s)"
-        )
-    if queue.status is ReviewQueueStatus.BLOCKED:
-        blocking = sum(
-            queue.counts.by_priority[priority]
-            for priority in _BLOCKING_REVIEW_PRIORITIES
-        )
-        blockers.append(f"the review queue holds {blocking} blocking item(s)")
+    blockers = _book_run_finalization_blockers(report, queue)
     if blockers:
         summary["blockers"] = blockers
         _echo_json(summary)

@@ -303,6 +303,99 @@ def _build_vision_queue_run(
     return built, selected
 
 
+def _queue_with_needs_review_stage(
+    tmp_path: Path,
+    *,
+    stage: BookStage,
+    downstream: BookStage | None = None,
+) -> ReviewQueue:
+    root = tmp_path / "run"
+    output = root / "full-book/pages/page-0001/page.evidence.json"
+    atomic_write_json(output, {"detail": f"{stage.value} needs review"})
+    stages = (stage,) if downstream is None else (stage, downstream)
+    stage_configs = tuple(
+        StageConfiguration(
+            stage=item,
+            adapter_id=f"fixture.{item.value}",
+            config_sha256=hashlib.sha256(f"{item.value}-config".encode()).hexdigest(),
+        )
+        for item in stages
+    )
+    entries = [
+        StageEntry(
+            stage=stage,
+            state=StageState.NEEDS_REVIEW,
+            attempts=1,
+            updated_at=NOW,
+            input_identity=hashlib.sha256(f"{stage.value}-input".encode()).hexdigest(),
+            config_identity=stage_configs[0].config_sha256,
+            output_artifact=output.relative_to(root).as_posix(),
+            output_sha256=sha256_file(output),
+            detail=f"{stage.value} needs review",
+        )
+    ]
+    if downstream is not None:
+        entries.append(
+            StageEntry(
+                stage=downstream,
+                state=StageState.PENDING,
+                attempts=0,
+                updated_at=NOW,
+            )
+        )
+    ledger = FullBookLedger(
+        spec=FullBookRunSpec(
+            document_id=DOCUMENT_ID,
+            source_sha256=DOCUMENT_ID,
+            page_count=1,
+            stages=stages,
+            stage_configs=stage_configs,
+        ),
+        started_at=NOW,
+        updated_at=NOW,
+        pages=(PageLedger(page_index=0, stages=tuple(entries)),),
+    )
+    atomic_write_json(root / LEDGER_ARTIFACT_NAME, ledger)
+    return build_review_queue(root, clock=lambda: NOW)
+
+
+def test_needs_review_proof_does_not_require_unwritten_legacy_audit(
+    tmp_path: Path,
+) -> None:
+    queue = _queue_with_needs_review_stage(tmp_path, stage=BookStage.PROOF)
+
+    assert any(
+        item.category is ReviewCategory.STAGE_REVIEW and item.stage is BookStage.PROOF
+        for item in queue.items
+    )
+    assert not any(
+        item.category is ReviewCategory.MISSING_ARTIFACT
+        and item.stage is BookStage.PROOF
+        for item in queue.items
+    )
+
+
+def test_needs_review_stage_suppresses_pending_downstream_fallout(
+    tmp_path: Path,
+) -> None:
+    queue = _queue_with_needs_review_stage(
+        tmp_path,
+        stage=BookStage.VISION_CORRECT,
+        downstream=BookStage.PROOF,
+    )
+
+    assert not any(
+        item.category is ReviewCategory.MISSING_ARTIFACT
+        and item.stage is BookStage.VISION_CORRECT
+        for item in queue.items
+    )
+    assert not any(
+        item.category is ReviewCategory.STAGE_INCOMPLETE
+        and item.stage is BookStage.PROOF
+        for item in queue.items
+    )
+
+
 def _item(
     *,
     priority: ReviewPriority,

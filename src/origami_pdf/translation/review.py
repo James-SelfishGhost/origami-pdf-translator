@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal, NamedTuple
+from typing import Annotated, Literal, NamedTuple, cast
 
 from dotenv import load_dotenv
 from pydantic import Field, ValidationError, field_validator, model_validator
@@ -38,6 +38,7 @@ from .openrouter import (
     RegionReviewOutcome,
     Severity,
     TranslationConfigurationError,
+    TranslationLengthError,
     TranslationReviewBatchResult,
     TranslationSchemaError,
     resolve_model_price_policy,
@@ -51,6 +52,7 @@ from .scorecard import (
     CriticalSemanticError,
     CriticalSemanticErrorCategory,
     RegionTranslationScore,
+    TranslationCriterion,
     TranslationDisposition,
     TranslationScorecard,
     audit_translation_scorecard,
@@ -386,6 +388,7 @@ class _EffectiveReview(NamedTuple):
     disposition: TranslationDisposition
     severity: Severity
     rationale: str | None
+    resolved_existing_correction: bool = False
 
 
 def review_translation_packet(
@@ -661,7 +664,7 @@ def review_translation_packet(
                     page_index, chunk_index = work
                     request = chunk_requests[page_index][chunk_index]
                     try:
-                        result = worker.review(request)
+                        result = _review_with_length_bisection(worker, request)
                         chunk_artifact = _review_chunk_artifact(
                             pages[page_index],
                             artifacts_in[page_index],
@@ -756,7 +759,17 @@ def review_translation_packet(
         if review is None:  # pragma: no cover - guarded by the miss loop
             raise RuntimeError("packet review did not produce every page artifact")
         outcomes = review.result.outcomes
-        effective = [_effective_review(outcome) for outcome in outcomes]
+        current_english = {
+            result.region_id: result.english
+            for result in artifacts_in[index].result.results
+        }
+        effective = [
+            _effective_review(
+                outcome,
+                current_english=current_english[outcome.region_id],
+            )
+            for outcome in outcomes
+        ]
         _finalize_page(
             review,
             effective,
@@ -1078,6 +1091,93 @@ def _review_chunk_request_sha256(
         sort_keys=True,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _review_with_length_bisection(
+    reviewer: OpenRouterSemanticReviewer,
+    request: TranslationReviewRequest,
+) -> TranslationReviewBatchResult:
+    """Retry a length-limited structured review as smaller exact-ID requests."""
+
+    try:
+        return reviewer.review(request)
+    except TranslationLengthError:
+        if len(request.items) == 1:
+            raise
+    split_at = len(request.items) // 2
+    results = [
+        _review_with_length_bisection(
+            reviewer,
+            _review_subrequest(request, items),
+        )
+        for items in (request.items[:split_at], request.items[split_at:])
+    ]
+    provenance = results[0].provenance
+    if any(result.provenance != provenance for result in results[1:]):
+        raise TranslationConfigurationError(
+            "length-bisected review responses resolved to different providers"
+        )
+    usage = _summed_review_usage(results)
+    return TranslationReviewBatchResult(
+        requested_region_ids=[
+            region_id for result in results for region_id in result.requested_region_ids
+        ],
+        outcomes=[outcome for result in results for outcome in result.outcomes],
+        provenance=provenance,
+        usage=usage,
+        cost=(
+            None
+            if any(result.cost is None for result in results)
+            else sum(cast(float, result.cost) for result in results)
+        ),
+        latency_seconds=(
+            None
+            if any(result.latency_seconds is None for result in results)
+            else sum(cast(float, result.latency_seconds) for result in results)
+        ),
+    )
+
+
+def _review_subrequest(
+    request: TranslationReviewRequest,
+    items: list[TranslationReviewItem],
+) -> TranslationReviewRequest:
+    region_ids = {item.region_id for item in items}
+    return TranslationReviewRequest(
+        items=items,
+        context=request.context,
+        glossary=request.glossary,
+        vision_evidence=[
+            evidence
+            for evidence in request.vision_evidence
+            if evidence.region_id in region_ids
+        ],
+    )
+
+
+def _summed_review_usage(
+    results: list[TranslationReviewBatchResult],
+) -> UsageMetadata | None:
+    if any(result.usage is None for result in results):
+        return None
+
+    def total(field: str) -> int | None:
+        values = [
+            cast(int | None, getattr(cast(UsageMetadata, result.usage), field))
+            for result in results
+        ]
+        return (
+            None
+            if any(value is None for value in values)
+            else sum(cast(int, value) for value in values)
+        )
+
+    return UsageMetadata(
+        prompt_tokens=total("prompt_tokens"),
+        completion_tokens=total("completion_tokens"),
+        total_tokens=total("total_tokens"),
+        cost=None,
+    )
 
 
 def _review_chunk_artifact(
@@ -1466,9 +1566,21 @@ def _normalize_critical_errors(
     ]
 
 
-def _effective_review(outcome: RegionReviewOutcome) -> _EffectiveReview:
-    """Return the disposition that survives escalation, which never auto-clears."""
+def _effective_review(
+    outcome: RegionReviewOutcome,
+    *,
+    current_english: str | None,
+) -> _EffectiveReview:
+    """Keep real failures blocking, but clear an already-applied exact correction."""
 
+    corrected = outcome.corrected_english
+    if (
+        corrected is not None
+        and current_english is not None
+        and corrected.strip() == current_english.strip()
+        and outcome.disposition == "needs_review"
+    ):
+        return _EffectiveReview("accepted", "info", None, True)
     critical_errors = _normalize_critical_errors(outcome.critical_errors)
     if critical_errors:
         return _EffectiveReview(
@@ -1527,6 +1639,18 @@ def _revision_file(
     )
 
 
+def _effective_criterion(
+    criterion: TranslationCriterion,
+    effective: _EffectiveReview,
+) -> TranslationCriterion:
+    if effective.resolved_existing_correction and criterion.status == "fail":
+        return TranslationCriterion(
+            status="pass",
+            notes="The reviewer's exact correction was already present.",
+        )
+    return criterion
+
+
 def _scorecard(
     review: TranslationReviewArtifact,
     effective: Sequence[_EffectiveReview],
@@ -1534,17 +1658,33 @@ def _scorecard(
     regions = [
         RegionTranslationScore(
             region_id=outcome.region_id,
-            source_meaning_preserved=outcome.source_meaning_preserved,
-            fold_type_and_direction=outcome.fold_type_and_direction,
-            reference_point_or_edge=outcome.reference_point_or_edge,
-            layer_repetition_and_symmetry=outcome.layer_repetition_and_symmetry,
-            measurements_and_labels_preserved=(
-                outcome.measurements_and_labels_preserved
+            source_meaning_preserved=_effective_criterion(
+                outcome.source_meaning_preserved, entry
             ),
-            terminology_consistency=outcome.terminology_consistency,
-            natural_concise_english=outcome.natural_concise_english,
-            safe_region_length=outcome.safe_region_length,
-            critical_errors=_normalize_critical_errors(outcome.critical_errors),
+            fold_type_and_direction=_effective_criterion(
+                outcome.fold_type_and_direction, entry
+            ),
+            reference_point_or_edge=_effective_criterion(
+                outcome.reference_point_or_edge, entry
+            ),
+            layer_repetition_and_symmetry=_effective_criterion(
+                outcome.layer_repetition_and_symmetry, entry
+            ),
+            measurements_and_labels_preserved=_effective_criterion(
+                outcome.measurements_and_labels_preserved, entry
+            ),
+            terminology_consistency=_effective_criterion(
+                outcome.terminology_consistency, entry
+            ),
+            natural_concise_english=_effective_criterion(
+                outcome.natural_concise_english, entry
+            ),
+            safe_region_length=_effective_criterion(outcome.safe_region_length, entry),
+            critical_errors=(
+                []
+                if entry.resolved_existing_correction
+                else _normalize_critical_errors(outcome.critical_errors)
+            ),
             disposition=entry.disposition,
             notes=outcome.notes,
         )

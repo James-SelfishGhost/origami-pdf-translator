@@ -1251,20 +1251,76 @@ def _selected_evidence(
         BookVisionCorrectiveStageArtifact,
         validate=lambda artifact: page_identity(artifact, "vision corrective stage"),
     )
+    vision_review_path = (
+        paths.vision_review_json
+        if vision_stage is None
+        else root / vision_stage.semantic_review
+    )
+    vision_revision_path = (
+        paths.vision_revision_json
+        if vision_stage is None
+        else root / vision_stage.revision
+    )
+    vision_reviewed_path = (
+        paths.vision_reviewed_translation_json
+        if vision_stage is None
+        else root / vision_stage.reviewed_translation
+    )
+    vision_scorecard_path = (
+        paths.vision_scorecard_json
+        if vision_stage is None
+        else root / vision_stage.scorecard
+    )
+
+    def stage_digest_matches(path: Path, expected: str, label: str) -> None:
+        if _artifact_descriptor(root, path)["sha256"] != expected:
+            raise ValueError(f"{label} digest does not match the corrective stage")
+
+    def vision_review_identity(artifact: TranslationReviewArtifact) -> None:
+        review_identity(artifact)
+        if vision_stage is not None:
+            stage_digest_matches(
+                vision_review_path,
+                vision_stage.semantic_review_sha256,
+                "vision semantic review",
+            )
+
     vision_review_entry, vision_review = _optional_model(
         root,
-        paths.vision_review_json,
+        vision_review_path,
         TranslationReviewArtifact,
-        validate=review_identity,
+        validate=vision_review_identity,
     )
+
+    def vision_revision_identity(artifact: TranslationRevisionFile) -> None:
+        if vision_stage is not None:
+            stage_digest_matches(
+                vision_revision_path,
+                vision_stage.revision_sha256,
+                "vision revision",
+            )
+
     vision_revision_entry, vision_revision = _optional_model(
-        root, paths.vision_revision_json, TranslationRevisionFile
+        root,
+        vision_revision_path,
+        TranslationRevisionFile,
+        validate=vision_revision_identity,
     )
+
+    def vision_reviewed_identity(artifact: TranslationArtifact) -> None:
+        translation_identity(artifact)
+        if vision_stage is not None:
+            stage_digest_matches(
+                vision_reviewed_path,
+                vision_stage.reviewed_translation_sha256,
+                "vision reviewed translation",
+            )
+
     vision_reviewed_entry, vision_reviewed = _optional_model(
         root,
-        paths.vision_reviewed_translation_json,
+        vision_reviewed_path,
         TranslationArtifact,
-        validate=translation_identity,
+        validate=vision_reviewed_identity,
     )
 
     def vision_scorecard_identity(artifact: TranslationScorecard) -> None:
@@ -1272,10 +1328,16 @@ def _selected_evidence(
         semantic = vision_reviewed or reviewed or translation
         if semantic is not None:
             audit_translation_scorecard(semantic, artifact)
+        if vision_stage is not None:
+            stage_digest_matches(
+                vision_scorecard_path,
+                vision_stage.scorecard_sha256,
+                "vision scorecard",
+            )
 
     vision_scorecard_entry, vision_scorecard = _optional_model(
         root,
-        paths.vision_scorecard_json,
+        vision_scorecard_path,
         TranslationScorecard,
         validate=vision_scorecard_identity,
     )
@@ -1784,6 +1846,10 @@ def build_review_state(
     evidence, models = _selected_evidence(
         root, queue, selected_index, revisions.get(selected_index)
     )
+
+    def selected_artifact(name: str) -> object:
+        return cast(Mapping[str, object], evidence[name])["artifact"]
+
     neighbors = _neighboring_ocr(root, queue, selected_index)
     selected_paths = book_page_paths(root, selected_index)
     selected_items = items_by_page[selected_index]
@@ -1897,18 +1963,12 @@ def build_review_state(
                 "vision_corrective_stage": _artifact_descriptor(
                     root, selected_paths.vision_corrective_stage_json
                 ),
-                "vision_review": _artifact_descriptor(
-                    root, selected_paths.vision_review_json
+                "vision_review": selected_artifact("vision_review"),
+                "vision_revision": selected_artifact("vision_revision"),
+                "vision_reviewed_translation": selected_artifact(
+                    "vision_reviewed_translation"
                 ),
-                "vision_revision": _artifact_descriptor(
-                    root, selected_paths.vision_revision_json
-                ),
-                "vision_reviewed_translation": _artifact_descriptor(
-                    root, selected_paths.vision_reviewed_translation_json
-                ),
-                "vision_scorecard": _artifact_descriptor(
-                    root, selected_paths.vision_scorecard_json
-                ),
+                "vision_scorecard": selected_artifact("vision_scorecard"),
                 "proof": _artifact_descriptor(root, selected_paths.proof_pdf),
                 "proof_audit": _artifact_descriptor(
                     root, selected_paths.proof_artifact_json

@@ -339,10 +339,12 @@ per-page re-render, and final quality acceptance.
 - Interrupted translation/review resumed without repeating accepted API work.
 - The non-accepted review draft preserves source page count, order, dimensions,
   orientation, and per-page source/proof provenance.
-- Every unresolved semantic, OCR, residue, layout, and missing-artifact finding
-  remains in the deterministic Milestone 6 queue.
-- Production finalization still rejects unresolved P0/P1 findings; the review
-  draft is not an accepted translated deliverable.
+- Every unresolved semantic, OCR, residue, layout, and artifact finding remains
+  visible in the deterministic Milestone 6 queue.
+- Production finalization requires the canonical full-book stage report to be
+  complete and still applies all document geometry, residue, visual-integrity,
+  and searchability audits. The derived queue is diagnostic, not a second
+  source of finalization truth; the review draft remains non-accepted.
 
 ## Milestone 6 — Local review UI
 
@@ -373,15 +375,24 @@ human quality acceptance; it must not hide or auto-waive Milestone 5 blockers.
   persisted text-review configuration.
 
 This is mechanism completion plus a representative cross-section, not book
-acceptance. The current live queue reports 43 unresolved translation regions,
-down from 46 at the Milestone 5 handoff. No exact finding-decision file or
-accepted final PDF exists, and no human acceptance is claimed.
+acceptance. Manual inspection covered translation, OCR disagreement, proof
+layout, marker cleanup, and residue evidence. The first rebuilt queue dropped
+from 472 to 359 findings without accepting or waiving a page: 96 raw
+secondary-OCR comparisons became advisory, 25 nonexistent legacy vision
+artifacts and 33 downstream-pending proof findings were removed as duplicate
+fallout, and style, terminology, and fit preferences no longer masquerade as
+semantic P0 failures. A representative page-17 rerun then exercised the bounded
+correction loop, reduced the live queue to 352, and advanced that page to its
+real 6-point proof text-fit blocker.
 
-The next step is deliberately exploratory. The user will inspect pages in the
-localhost editor and identify recurring failures that belong in OCR,
-translation, vision, or layout before the project spends time adjudicating
-individual findings. This changes review order, not the queue or finalizer
-rules.
+The pipeline now prefers a passing proof over advisory queue noise, keeps the
+canonical stage report as finalization authority, accepts a structured
+correction already present in the effective English, and performs bounded
+corrective semantic rereview. Isolated OCR `・` punctuation no longer counts as
+Japanese script residue. The remaining work is substantive: OCR/diagram
+ambiguity, translation corrections, 47 text-fit failures, 7 cleanup-overlap
+failures, 8 marker-protection failures, and one visually confirmed Japanese
+paper-name residue.
 
 For this sample, the user states that the material is not private and
 authorizes relevant image evidence on recorded vision routes, including

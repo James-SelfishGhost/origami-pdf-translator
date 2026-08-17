@@ -164,6 +164,9 @@ def apply_translation_revisions(
             results.append(
                 result.model_copy(
                     update={
+                        "english": (
+                            result.english if entry.english is None else entry.english
+                        ),
                         "needs_review": True,
                         "review_reason": entry.rationale,
                         "review": review,

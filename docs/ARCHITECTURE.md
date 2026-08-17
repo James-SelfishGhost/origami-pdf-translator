@@ -318,11 +318,13 @@ transitions, input/output digests, resulting queue digest or rebuild error, and
 `needs_review`, and a page rerun never finalizes the book.
 
 The production finalizer remains separate and strict. `run-book` derives the
-queue before assembly, refuses any P0/P1 finding or non-complete full-book run,
-requires every source page, then applies the document audit gates. Final audit
-and report artifacts are persisted before a failing exit. Editor mechanics do
-not establish human acceptance, resolve a blocker by themselves, or make a
-review-draft/final PDF accepted.
+review queue for diagnosis, but finalization authority belongs to the canonical
+full-book stage report: every configured stage for every selected source page
+must be `complete`. It then requires every source page and applies the document
+geometry, residue, visual-integrity, and searchability audits. A queue item may
+explain or prioritize a stage failure, but cannot independently reject a
+complete canonical run or substitute for a failed stage. Final audit and report
+artifacts are persisted before a failing exit.
 
 The editor is also a diagnostic surface. A reviewer may pause per-finding
 adjudication, inspect a recurring pattern, and choose an upstream OCR,
@@ -337,6 +339,17 @@ available English. It must label that preview, distinguish unresolved regions,
 and keep it out of every persisted stage, audit, and finalizer input. This
 lets the reviewer see the most complete page possible without weakening the
 production proof contract.
+
+Corrective semantic review is bounded and convergent. The first pass applies a
+structured correction as effective English while retaining `needs_review`; the
+corrective stage reviews that effective English up to two more times. If a
+`needs_review` outcome proposes exactly the English already present, the stale
+error is resolved rather than carried forward forever. Length-limited review
+responses are bisected into smaller exact-ID requests, and their cost, usage,
+latency, and provider provenance are recombined only when the provider identity
+remains consistent. Secondary OCR disagreements remain P2 comparison evidence
+unless an actual semantic, label, measurement, or diagram ambiguity creates a
+blocking stage result.
 
 ## 6. Intermediate data contract
 

@@ -111,6 +111,8 @@ BOOK_PAGE_EVIDENCE_NAME = "page.evidence.json"
 BOOK_PROOF_PDF_NAME = "proof.pdf"
 BOOK_PAGE_AUDIT_NAME = "audit.json"
 BOOK_VISION_CORRECTIVE_STAGE_NAME = "stage.json"
+VISION_CORRECTIVE_STAGE_POLICY_VERSION = "corrective-semantic-rereview-v3"
+REVISION_APPLICATION_POLICY_VERSION = "needs-review-effective-english-v2"
 
 #: The reviewed terminology pages. Their translations and the accepted glossary
 #: derived from them are a prerequisite for translating the rest of the book.
@@ -490,6 +492,7 @@ def _revise_config_payload(
         "price_policy": _price_payload(price_policy),
         "prompt_version": config.review_prompt_version,
         "provider": _provider_payload(price_policy, zdr=config.zdr),
+        "revision_application_policy": REVISION_APPLICATION_POLICY_VERSION,
         "source_sha256": document_id,
         "zdr": config.zdr,
     }
@@ -515,6 +518,8 @@ def _vision_corrective_config_payload(
             "glossary_identity": glossary_identity(glossary),
             "glossary_version": glossary.glossary_version,
             "max_regions_per_review_request": (config.max_regions_per_review_request),
+            "corrective_review_policy": VISION_CORRECTIVE_STAGE_POLICY_VERSION,
+            "revision_application_policy": REVISION_APPLICATION_POLICY_VERSION,
             "max_output_tokens": config.max_output_tokens,
             "model": config.review_model,
             "price_policy": _price_payload(review_price_policy),
@@ -1659,13 +1664,13 @@ class BookStageWorker:
             paths.vision_corrective_dir,
             config=config,
         )
-        if not report.requested_region_ids:
-            unresolved = reviewed_unresolved_region_ids(
-                paths.reviewed_translation_json,
-                paths.scorecard_json,
-                document_id=self._spec.document_id,
-                page_index=task.page_index,
-            )
+        unresolved = reviewed_unresolved_region_ids(
+            paths.reviewed_translation_json,
+            paths.scorecard_json,
+            document_id=self._spec.document_id,
+            page_index=task.page_index,
+        )
+        if not report.requested_region_ids and not unresolved:
             artifact = self._write_vision_stage_evidence(
                 paths,
                 task.page_index,
@@ -1673,57 +1678,71 @@ class BookStageWorker:
                 revision=paths.revision_json,
                 reviewed_translation=paths.reviewed_translation_json,
                 scorecard=paths.scorecard_json,
-                needs_review=len(unresolved),
+                needs_review=0,
             )
-            if unresolved:
-                return StageOutcome(
-                    status=StageOutcomeStatus.NEEDS_REVIEW,
-                    output_artifact=artifact,
-                    detail=(
-                        f"{len(unresolved)} region(s) remain unresolved after "
-                        "semantic review, but none has eligible bounded vision "
-                        "evidence"
-                    ),
-                )
             return StageOutcome(
                 status=StageOutcomeStatus.COMPLETE,
                 output_artifact=artifact,
             )
-        reviewed = self._review_with_vision(
-            [paths.ocr_json],
-            [paths.translation_json],
-            output_dir=paths.vision_semantic_dir,
-            glossary=self._glossary,
-            model=self._config.review_model,
-            context_ocr_paths=self._review_context([task.page_index]),
-            prompt_version=self._config.review_prompt_version,
-            zdr=self._config.zdr,
-            max_output_tokens=self._config.max_output_tokens,
-            max_api_concurrency=self._config.max_api_concurrency,
-            max_regions_per_review_request=(
-                self._config.max_regions_per_review_request
-            ),
-            allow_unpriced_model=self._config.allow_unpriced_model,
-            price_policy=self._config.review_price_policy,
-            vision_evidence_paths={
-                task.page_index: paths.vision_corrective_report_json
-            },
+        vision_evidence_paths = (
+            {task.page_index: paths.vision_corrective_report_json}
+            if report.requested_region_ids
+            else {}
         )
-        page = next(
-            (item for item in reviewed.pages if item.page_index == task.page_index),
-            None,
-        )
+        translation_input = paths.reviewed_translation_json
+        page = None
+        final_output_dir = paths.vision_semantic_dir
+        for attempt in range(2):
+            output_dir = (
+                paths.vision_semantic_dir
+                if attempt == 0
+                else paths.vision_semantic_dir / f"verification-{attempt}"
+            )
+            reviewed = self._review_with_vision(
+                [paths.ocr_json],
+                [translation_input],
+                output_dir=output_dir,
+                glossary=self._glossary,
+                model=self._config.review_model,
+                context_ocr_paths=self._review_context([task.page_index]),
+                prompt_version=self._config.review_prompt_version,
+                zdr=self._config.zdr,
+                max_output_tokens=self._config.max_output_tokens,
+                max_api_concurrency=self._config.max_api_concurrency,
+                max_regions_per_review_request=(
+                    self._config.max_regions_per_review_request
+                ),
+                allow_unpriced_model=self._config.allow_unpriced_model,
+                price_policy=self._config.review_price_policy,
+                vision_evidence_paths=vision_evidence_paths,
+            )
+            page = next(
+                (item for item in reviewed.pages if item.page_index == task.page_index),
+                None,
+            )
+            final_output_dir = output_dir
+            if page is None:
+                raise BookWorkflowError(
+                    "corrective semantic review produced no page artifact"
+                )
+            if page.needs_review == 0:
+                break
+            translation_input = output_dir / page.reviewed_translation_path
         if page is None:
             raise BookWorkflowError(
-                "vision-informed semantic review produced no page artifact"
+                "corrective semantic review produced no page artifact"
             )
+        review_path = final_output_dir / page.review_path
+        revision_path = final_output_dir / page.revision_path
+        reviewed_translation_path = final_output_dir / page.reviewed_translation_path
+        scorecard_path = final_output_dir / page.scorecard_path
         artifact = self._write_vision_stage_evidence(
             paths,
             task.page_index,
-            semantic_review=paths.vision_review_json,
-            revision=paths.vision_revision_json,
-            reviewed_translation=paths.vision_reviewed_translation_json,
-            scorecard=paths.vision_scorecard_json,
+            semantic_review=review_path,
+            revision=revision_path,
+            reviewed_translation=reviewed_translation_path,
+            scorecard=scorecard_path,
             needs_review=page.needs_review,
         )
         if page.needs_review:
@@ -1732,7 +1751,11 @@ class BookStageWorker:
                 output_artifact=artifact,
                 detail=(
                     f"{page.needs_review} region(s) remain unresolved after "
-                    "vision-informed semantic review"
+                    + (
+                        "vision-informed semantic review"
+                        if report.requested_region_ids
+                        else "automated corrective semantic review"
+                    )
                 ),
             )
         return StageOutcome(

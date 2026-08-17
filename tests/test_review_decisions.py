@@ -193,7 +193,7 @@ def _item(
 ) -> ReviewQueueItem:
     priority, action = {
         ReviewCategory.OCR_DISAGREEMENT: (
-            ReviewPriority.P1,
+            ReviewPriority.P2,
             ReviewAction.ADJUDICATE_OCR,
         ),
         ReviewCategory.TRANSLATION_REVIEW: (
@@ -556,6 +556,7 @@ def test_derived_queue_reports_one_dispute_and_one_blocker(tmp_path: Path) -> No
     assert queue.counts.suppressed_by_decision == 0
     dispute = _find(queue, ReviewCategory.OCR_DISAGREEMENT)
     assert dispute.region_id == REGION_ID
+    assert dispute.priority is ReviewPriority.P2
     assert sorted(evidence.artifact for evidence in dispute.evidence) == [
         f"pages/p0001/ocr/{SECONDARY_BACKEND}.json",
         f"pages/p0001/ocr/{PRIMARY_BACKEND}.json",

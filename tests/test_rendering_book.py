@@ -1158,7 +1158,10 @@ def test_dashboard_discovers_the_finalized_book(tmp_path: Path) -> None:
 
 
 def prepare_review_draft_run(
-    tmp_path: Path, *, blocked_page: int | None
+    tmp_path: Path,
+    *,
+    blocked_page: int | None,
+    proof_fails: bool = True,
 ) -> tuple[Path, str]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     original = tmp_path / "original.pdf"
@@ -1173,7 +1176,9 @@ def prepare_review_draft_run(
         document_id,
         pages,
         failing_pages=(
-            frozenset({blocked_page}) if blocked_page is not None else frozenset()
+            frozenset({blocked_page})
+            if blocked_page is not None and proof_fails
+            else frozenset()
         ),
     )
     boxes = [
@@ -1359,6 +1364,24 @@ def test_review_draft_mixes_searchable_proof_and_source_fallback_exactly(
         "review_draft_pdf",
         "review_draft_pdf_sha256",
     }
+
+
+def test_review_draft_prefers_passing_proof_over_advisory_queue(
+    tmp_path: Path,
+) -> None:
+    run_root, _ = prepare_review_draft_run(
+        tmp_path,
+        blocked_page=1,
+        proof_fails=False,
+    )
+
+    artifact = build_review_draft(run_root / "source.pdf", run_root)
+
+    assert all(
+        page.disposition is ReviewDraftDisposition.TRANSLATED_PROOF
+        for page in artifact.pages
+    )
+    assert artifact.pages[1].selected_artifact.endswith("/proof.pdf")
 
 
 def test_review_draft_rejects_tampered_selected_proof_and_source(

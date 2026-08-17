@@ -232,7 +232,13 @@ def build_review_draft(
     for geometry in document.pages:
         page_index = geometry.page_index
         items = blocking[page_index]
-        if items:
+        try:
+            selected, selected_sha256 = _validated_translated_proof(
+                root, source_sha256, page_index, geometry
+            )
+        except ReviewDraftError:
+            if not items:
+                raise
             source_page = render_pages.get(page_index)
             if source_page is None:
                 raise ReviewDraftError(
@@ -240,9 +246,8 @@ def build_review_draft(
                     "source render"
                 )
             selected = _validated_source_render(root, source_page, geometry)
-            assembled_page = fallback_root / f"page-{page_index + 1:04d}.pdf"
-            _write_source_render_page(selected, geometry, assembled_page)
-            selected_pdfs.append(assembled_page)
+            selected_pdf = fallback_root / f"page-{page_index + 1:04d}.pdf"
+            _write_source_render_page(selected, geometry, selected_pdf)
             disposition = ReviewDraftDisposition.SOURCE_REVIEW_BLOCKED
             region_ids = tuple(
                 sorted({item.region_id for item in items if item.region_id is not None})
@@ -250,13 +255,11 @@ def build_review_draft(
             categories = tuple(sorted({item.category.value for item in items}))
             selected_sha256 = source_page.sha256
         else:
-            selected, selected_sha256 = _validated_translated_proof(
-                root, source_sha256, page_index, geometry
-            )
-            selected_pdfs.append(selected)
             disposition = ReviewDraftDisposition.TRANSLATED_PROOF
             region_ids = ()
             categories = ()
+            selected_pdf = selected
+        selected_pdfs.append(selected_pdf)
         manifest_pages.append(
             ReviewDraftPage(
                 page_index=page_index,

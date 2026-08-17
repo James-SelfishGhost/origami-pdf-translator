@@ -14,10 +14,11 @@ Priority is a fixed property of a finding's category, never inferred:
   semantic error, a failed scorecard criterion, a preserve-token violation, an
   unsettled or failed stage, and a required artifact that is missing.
 * ``P1`` blocks its page. A persisted ``needs_review`` disposition, a
-  low-confidence translation, a blocking ambiguity, an OCR disagreement that
-  needs adjudication, Japanese residue, and a failed proof audit.
-* ``P2`` is noncritical: an applied revision's terminology, layout, or general
-  warning, and a non-blocking proof-audit check that did not pass.
+  low-confidence translation, a blocking ambiguity, Japanese residue, and a
+  failed proof audit.
+* ``P2`` is noncritical: unadjudicated secondary-OCR comparison evidence, an
+  applied revision's terminology, layout, or general warning, and a
+  non-blocking proof-audit check that did not pass.
 * ``P3`` is the informational accepted/revised audit trail, emitted only when
   the caller explicitly asks for it.
 
@@ -234,7 +235,7 @@ _CATEGORY_RULES: Mapping[ReviewCategory, tuple[ReviewPriority, ReviewAction]] = 
         ReviewPriority.P1,
         ReviewAction.RESOLVE_AMBIGUITY,
     ),
-    ReviewCategory.OCR_DISAGREEMENT: (ReviewPriority.P1, ReviewAction.ADJUDICATE_OCR),
+    ReviewCategory.OCR_DISAGREEMENT: (ReviewPriority.P2, ReviewAction.ADJUDICATE_OCR),
     ReviewCategory.JAPANESE_RESIDUE: (ReviewPriority.P1, ReviewAction.REPAIR_RENDER),
     ReviewCategory.PROOF_AUDIT: (ReviewPriority.P1, ReviewAction.REPAIR_RENDER),
     ReviewCategory.TERMINOLOGY: (ReviewPriority.P2, ReviewAction.CONFIRM_TERMINOLOGY),
@@ -1024,11 +1025,9 @@ class _QueueBuilder:
     def build(self, *, clock: Clock) -> ReviewQueue:
         spec = self._ledger.spec
         pages = {page.page_index: page for page in self._ledger.pages}
-        for page_index in spec.selected_pages:
-            page = pages.get(page_index)
-            if page is None:  # pragma: no cover - ledger coverage is validated
-                continue
-            self._page(page)
+        reviewed_pages = tuple(sorted(pages))
+        for page_index in reviewed_pages:
+            self._page(pages[page_index])
         built = [
             finding.item()
             for finding in self._findings.values()
@@ -1062,7 +1061,7 @@ class _QueueBuilder:
             status=queue_status(items),
             include_informational=self._include_informational,
             page_count=spec.page_count,
-            reviewed_pages=tuple(spec.selected_pages),
+            reviewed_pages=reviewed_pages,
             ledger=ReviewQueueSource(
                 artifact=self._relative(self._root / LEDGER_ARTIFACT_NAME),
                 sha256=_require_digest(
@@ -1171,13 +1170,18 @@ class _QueueBuilder:
         if BookStage.REVISE in settled and BookStage.VISION_CORRECT not in settled:
             self._upstream_review_artifacts(page_index, paths, loaded)
         if BookStage.VISION_CORRECT in settled:
+            vision_stage = next(
+                entry
+                for entry in page.stages
+                if entry.stage is BookStage.VISION_CORRECT
+            )
             stage = self._load(
                 paths.vision_corrective_stage_json,
                 _read_book_vision_corrective_stage,
                 page_index=page_index,
                 stage=BookStage.VISION_CORRECT,
                 label="vision corrective stage evidence",
-                required=True,
+                required=vision_stage.state is StageState.COMPLETE,
             )
             if stage is not None:
                 self._vision_stage_artifacts(page_index, paths, loaded, stage)
@@ -1190,13 +1194,22 @@ class _QueueBuilder:
         self._vision_corrective(page_index, paths, loaded)
         self._revisions(page_index, paths, loaded)
         if BookStage.PROOF in settled:
-            self._proof(page_index, paths, loaded)
+            proof_stage = next(
+                entry for entry in page.stages if entry.stage is BookStage.PROOF
+            )
+            self._proof(
+                page_index,
+                paths,
+                loaded,
+                required=proof_stage.state is StageState.COMPLETE,
+            )
         self._disagreements(page_index, paths, loaded)
 
     def _stages(self, page: PageLedger) -> frozenset[BookStage]:
-        """Report every settled stage, blocking on unsettled or failed work."""
+        """Report root stage blockers without repeating downstream fallout."""
 
         settled: set[BookStage] = set()
+        upstream_blocked = False
         vision_completed = any(
             entry.stage is BookStage.VISION_CORRECT
             and entry.state is StageState.COMPLETE
@@ -1205,6 +1218,8 @@ class _QueueBuilder:
         for entry in page.stages:
             page_index = page.page_index
             if entry.state in (StageState.PENDING, StageState.RUNNING):
+                if upstream_blocked:
+                    continue
                 self._add(
                     ReviewCategory.STAGE_INCOMPLETE,
                     page_index,
@@ -1215,11 +1230,12 @@ class _QueueBuilder:
                     ),
                     evidence=(
                         self._ledger_evidence(
-                            f"page {page_index} {entry.stage.value} state is "
+                            f"page {page_index} {entry.stage.value} is "
                             f"{entry.state.value}"
                         ),
                     ),
                 )
+                upstream_blocked = True
                 continue
             if entry.state is StageState.FAILED:
                 self._add(
@@ -1234,6 +1250,7 @@ class _QueueBuilder:
                         ),
                     ),
                 )
+                upstream_blocked = True
                 continue
             settled.add(entry.stage)
             artifact, digest = entry.verified_output
@@ -1257,6 +1274,7 @@ class _QueueBuilder:
                         ),
                     ),
                 )
+                upstream_blocked = True
             elif observed != digest:
                 self._add(
                     ReviewCategory.ARTIFACT_INTEGRITY,
@@ -1273,9 +1291,11 @@ class _QueueBuilder:
                         ),
                     ),
                 )
-            if entry.state is StageState.NEEDS_REVIEW and not (
+                upstream_blocked = True
+            review_blocked = entry.state is StageState.NEEDS_REVIEW and not (
                 entry.stage is BookStage.REVISE and vision_completed
-            ):
+            )
+            if review_blocked:
                 self._add(
                     ReviewCategory.STAGE_REVIEW,
                     page_index,
@@ -1289,6 +1309,7 @@ class _QueueBuilder:
                         ),
                     ),
                 )
+                upstream_blocked = True
         return frozenset(settled)
 
     # -------------------------------------------------------------- identity
@@ -1629,17 +1650,45 @@ class _QueueBuilder:
                 for name, criterion in _criteria(score)
                 if criterion.status == "fail"
             ]
-            if failed:
+            blocking_failed = [
+                name
+                for name in failed
+                if name
+                not in {
+                    "terminology_consistency",
+                    "natural_concise_english",
+                    "safe_region_length",
+                }
+            ]
+            if blocking_failed:
                 self._add(
                     ReviewCategory.FAILED_CRITERION,
                     page_index,
                     stage=BookStage.REVISE,
                     region_id=region_id,
                     reading_order=reading_order,
-                    rationale="failed scorecard criteria: " + ", ".join(failed),
+                    rationale=(
+                        "failed scorecard criteria: " + ", ".join(blocking_failed)
+                    ),
                     evidence=evidence,
                     disposition=score.disposition,
                 )
+            for criterion, category in (
+                ("terminology_consistency", ReviewCategory.TERMINOLOGY),
+                ("natural_concise_english", ReviewCategory.REVISION_NOTE),
+                ("safe_region_length", ReviewCategory.LAYOUT),
+            ):
+                if criterion in failed:
+                    self._add(
+                        category,
+                        page_index,
+                        stage=BookStage.REVISE,
+                        region_id=region_id,
+                        reading_order=reading_order,
+                        rationale=f"failed scorecard criterion: {criterion}",
+                        evidence=evidence,
+                        disposition=score.disposition,
+                    )
             if score.disposition == "needs_review":
                 self._add(
                     ReviewCategory.TRANSLATION_REVIEW,
@@ -1875,7 +1924,12 @@ class _QueueBuilder:
     # ------------------------------------------------------------------ proof
 
     def _proof(
-        self, page_index: int, paths: BookPageArtifacts, loaded: _PageArtifacts
+        self,
+        page_index: int,
+        paths: BookPageArtifacts,
+        loaded: _PageArtifacts,
+        *,
+        required: bool,
     ) -> None:
         proof = self._load(
             paths.proof_artifact_json,
@@ -1883,7 +1937,7 @@ class _QueueBuilder:
             page_index=page_index,
             stage=BookStage.PROOF,
             label="page proof evidence",
-            required=True,
+            required=required,
         )
         if proof is None:
             return

@@ -26,6 +26,7 @@ from origami_pdf.translation import (
     TranslationBatchResult,
     TranslationConfigurationError,
     TranslationCriterion,
+    TranslationLengthError,
     TranslationRequest,
     TranslationResult,
     TranslationReviewArtifact,
@@ -259,6 +260,7 @@ def _install_reviewer(
     cost: float | None = 0.001,
     estimate: float = 0.002,
     before_review: Callable[[int], None] | None = None,
+    max_items_before_length: int | None = None,
 ) -> _Recorder:
     recorder = _Recorder()
 
@@ -293,6 +295,11 @@ def _install_reviewer(
             try:
                 if before_review is not None:
                     before_review(page_index)
+                if (
+                    max_items_before_length is not None
+                    and len(request.items) > max_items_before_length
+                ):
+                    raise TranslationLengthError("finish_reason=length")
                 return TranslationReviewBatchResult(
                     requested_region_ids=[item.region_id for item in request.items],
                     outcomes=outcomes(request),
@@ -333,6 +340,34 @@ def test_review_chunks_isolate_exact_glossary_exclusion() -> None:
         ["山折り", "谷折り"],
     ]
     assert all(chunk.context == request.context for chunk in chunks)
+
+
+def test_review_bisects_length_limited_chunks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ocr_path, translation_path = _write_page(
+        tmp_path,
+        0,
+        ("山折り", "谷折り", "裏返す"),
+    )
+    recorder = _install_reviewer(
+        monkeypatch,
+        max_items_before_length=1,
+    )
+
+    manifest = review_translation_packet(
+        [ocr_path],
+        [translation_path],
+        output_dir=tmp_path / "review",
+        glossary=_glossary(),
+        model=MODEL,
+        max_regions_per_review_request=3,
+    )
+
+    assert manifest.needs_review == 0
+    assert [len(request.items) for request in recorder.requests] == [3, 1, 2, 1, 1]
+    assert manifest.actual_cost == pytest.approx(0.003)
 
 
 def test_review_glossary_override_requires_exact_source_occurrence() -> None:
@@ -608,7 +643,7 @@ def test_review_never_clears_critical_or_failed_criteria(
     unresolved = {
         result.region_id: result.english for result in reviewed.result.results
     }
-    assert unresolved["p0001-r0002"] == "Fold the paper."
+    assert unresolved["p0001-r0002"] == "Turn the paper over."
 
     scorecard = read_translation_scorecard(output_dir / record.scorecard_path)
     assert scorecard.requested_region_ids == ["p0001-r0001", "p0001-r0002"]
@@ -631,6 +666,50 @@ def test_review_never_clears_critical_or_failed_criteria(
     )
     assert critical_errors[1].description == "the draft names the wrong target edge"
     assert scorecard.regions[1].reference_point_or_edge.status == "fail"
+
+
+def test_review_clears_an_exact_correction_already_present_in_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ocr_path, translation_path = _write_page(tmp_path, 0, ("裏返す",))
+    output_dir = tmp_path / "review"
+
+    def outcomes(request: TranslationReviewRequest) -> list[RegionReviewOutcome]:
+        item = request.items[0]
+        return [
+            _outcome(
+                item.region_id,
+                disposition="needs_review",
+                corrected_english=item.draft_english,
+                severity="critical",
+                rationale="the exact correction is already present",
+                critical_errors=[
+                    CriticalSemanticError(
+                        category="measurement_or_label_loss",
+                        description="stale evidence describes the prior draft",
+                    )
+                ],
+            )
+        ]
+
+    _install_reviewer(monkeypatch, outcomes=outcomes)
+    manifest = review_translation_packet(
+        [ocr_path],
+        [translation_path],
+        output_dir=output_dir,
+        glossary=_glossary(),
+        model=MODEL,
+    )
+
+    assert manifest.needs_review == 0
+    assert manifest.pages[0].accepted == 1
+    reviewed = TranslationArtifact.model_validate_json(
+        (output_dir / manifest.pages[0].reviewed_translation_path).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert reviewed.result.results[0].needs_review is False
 
 
 def test_review_rejects_a_draft_that_lost_a_preserve_token(

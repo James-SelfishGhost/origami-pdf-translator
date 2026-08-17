@@ -142,7 +142,7 @@ def test_revision_application_detects_symlink_output_collision(tmp_path: Path) -
         )
 
 
-def test_needs_review_revision_remains_blocked_without_replacing_english(
+def test_needs_review_revision_applies_proposed_english_while_remaining_blocked(
     tmp_path: Path,
 ) -> None:
     provenance = TranslatorProvenance(
@@ -190,6 +190,7 @@ def test_needs_review_revision_remains_blocked_without_replacing_english(
                 severity="critical",
                 category="reference_point",
                 rationale="The OCR does not identify which point is A.",
+                english="Fold the edge to A.",
             )
         ],
         reviewer="Ada Lovelace",
@@ -209,7 +210,7 @@ def test_needs_review_revision_remains_blocked_without_replacing_english(
     )
 
     reviewed_result = reviewed.result.results[0]
-    assert reviewed_result.english == result.english
+    assert reviewed_result.english == "Fold the edge to A."
     assert reviewed_result.needs_review is True
     assert reviewed_result.review_reason == revision.revisions[0].rationale
     assert reviewed_result.review is not None
