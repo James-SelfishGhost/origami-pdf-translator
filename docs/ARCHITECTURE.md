@@ -124,6 +124,16 @@ provenance remains in the local cache key but is not repeated in the provider
 payload. The model returns one result per stable region ID; rendering never
 relies on model-generated coordinates.
 
+The package ships the 38 accepted entries from the first reviewed translation as
+`origami-fukui-v1`. Importing a document writes a document-bound copy to
+`glossary/accepted.json`; an existing run-local glossary is never replaced.
+Bundled entries carry explicit `bundled_default` provenance and omit source-book
+passages, source coordinates, applicability overrides, and unaccepted
+candidates. A lower-level `translate-packet` call uses the same bundle when
+`--glossary` is omitted. This removes a setup-only missing-glossary block without
+turning the template into proof that its terms fit a new book: conflicts and
+book-specific terminology remain review items.
+
 Use an explicit OpenRouter model chosen by benchmark. The 2026-08-15 text-only
 packet provisionally selected `z-ai/glm-5.2` for this sample; DeepSeek V4 Flash
 failed the latency gate and V4 Pro failed the provider-rate gate. Do not use a

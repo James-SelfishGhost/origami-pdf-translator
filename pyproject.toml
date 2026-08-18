@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "origami-pdf"
-version = "0.1.1"
+version = "0.1.2"
 description = "A local-first, inspectable pipeline for translating scanned Japanese origami PDFs"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -23,7 +23,7 @@ classifiers = [
   "Topic :: Text Processing :: Linguistic",
 ]
 dependencies = [
-  "pydantic>=2.10",
+  "pydantic>=2.12",
   "typer>=0.15",
   "pypdf>=5",
   "pypdfium2>=4.30",

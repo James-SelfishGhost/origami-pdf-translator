@@ -92,6 +92,7 @@ from .translation import (
     VisionCorrectiveConfig,
     apply_translation_revisions,
     benchmark_vision_crops,
+    default_glossary,
     read_glossary,
     translate_ocr_packet,
     translate_ocr_page,
@@ -740,17 +741,18 @@ def translate_packet_command(
             help="Ordered normalized OCR page artifacts.",
         ),
     ],
+    output_dir: Annotated[Path, typer.Option("--output-dir")],
     glossary_json: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--glossary",
             exists=True,
             file_okay=True,
             dir_okay=False,
             readable=True,
+            help="Accepted glossary override; defaults to the bundled reviewed glossary.",
         ),
-    ],
-    output_dir: Annotated[Path, typer.Option("--output-dir")],
+    ] = None,
     model: Annotated[
         str,
         typer.Option(
@@ -856,7 +858,11 @@ def translate_packet_command(
         manifest = translate_ocr_packet(
             ocr_jsons,
             output_dir=output_dir,
-            glossary=read_glossary(glossary_json),
+            glossary=(
+                read_glossary(glossary_json)
+                if glossary_json is not None
+                else default_glossary(read_ocr_page(ocr_jsons[0]).document_id)
+            ),
             model=model,
             zdr=zdr,
             max_output_tokens=max_output_tokens,

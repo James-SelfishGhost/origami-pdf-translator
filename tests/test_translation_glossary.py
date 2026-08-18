@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -16,7 +17,9 @@ from origami_pdf.translation import (
     TranslationContext,
     TranslationItem,
     TranslationRequest,
+    default_glossary,
     read_glossary,
+    seed_default_glossary,
     write_glossary,
 )
 
@@ -96,6 +99,32 @@ def test_reviewed_glossary_round_trips_atomically(tmp_path) -> None:
     assert restored == glossary
     assert restored.schema_version == 1
     assert [item.source_term for item in restored.accepted_entries] == ["谷折り"]
+
+
+def test_bundled_default_glossary_is_reviewed_reusable_and_document_bound(
+    tmp_path: Path,
+) -> None:
+    glossary = default_glossary(DOCUMENT_ID)
+    terms = {item.source_term: item.english for item in glossary.entries}
+
+    assert glossary.document_id == DOCUMENT_ID
+    assert glossary.glossary_version == "origami-fukui-v1"
+    assert len(glossary.entries) == 38
+    assert terms["谷折り線"] == "valley fold line"
+    assert terms["中割折り"] == "inside reverse fold"
+    assert terms["裏も同様に"] == "repeat behind"
+    assert all(item.status == "accepted" for item in glossary.entries)
+    assert all(item.provenance == "bundled_default" for item in glossary.entries)
+    assert all(not item.sources for item in glossary.entries)
+
+    destination = tmp_path / "glossary" / "accepted.json"
+    assert seed_default_glossary(destination, document_id=DOCUMENT_ID) is True
+    assert read_glossary(destination) == glossary
+
+    replacement = artifact(entry())
+    write_glossary(destination, replacement)
+    assert seed_default_glossary(destination, document_id=DOCUMENT_ID) is False
+    assert read_glossary(destination) == replacement
 
 
 def test_legacy_glossary_without_applicability_overrides_is_compatible() -> None:
@@ -186,6 +215,9 @@ def test_applicability_identity_uses_only_authoritative_content() -> None:
         overrides=[binding.model_copy(update={"proposed_english": "valley fold"})],
     )
     assert evidence_edit.authoritative_content == glossary.authoritative_content
+    accepted = glossary.authoritative_content["accepted_entries"]
+    assert isinstance(accepted, list)
+    assert "provenance" not in accepted[0]
     assert glossary_identity(evidence_edit) == glossary_identity(glossary)
     assert binding_edit.authoritative_content != glossary.authoritative_content
     assert glossary_identity(binding_edit) != glossary_identity(glossary)

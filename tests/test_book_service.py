@@ -59,7 +59,7 @@ from origami_pdf.run_request import (
     default_run_request,
     read_run_request,
 )
-from origami_pdf.translation.glossary import GlossaryArtifact
+from origami_pdf.translation.glossary import GlossaryArtifact, read_glossary
 from origami_pdf.translation.models import GlossaryEntry, GlossarySource
 
 PAGE_COUNT = 6
@@ -157,6 +157,8 @@ class Fixture:
         )
         if with_glossary:
             self.write_glossary(accepted_glossary(self.document_id))
+        else:
+            (self.run_dir / "glossary" / "accepted.json").unlink()
 
     def write_glossary(self, glossary: GlossaryArtifact) -> None:
         atomic_write_json(self.run_dir / "glossary" / "accepted.json", glossary)
@@ -247,6 +249,20 @@ def entry_states(run_dir: Path, stage: BookStage) -> set[StageState]:
 # --------------------------------------------------------------------------- #
 # Configuration identity
 # --------------------------------------------------------------------------- #
+
+
+def test_import_seeds_the_bundled_default_glossary(tmp_path: Path) -> None:
+    source = make_source_pdf(tmp_path / "source-input.pdf")
+
+    context, _, _ = import_source_pdf(source, tmp_path / "runs")
+    glossary = read_glossary(context.run_dir / "glossary" / "accepted.json")
+
+    assert glossary.document_id == context.document_id
+    assert glossary.glossary_version == "origami-fukui-v1"
+    assert len(glossary.accepted_entries) == 38
+    assert all(
+        entry.provenance == "bundled_default" for entry in glossary.accepted_entries
+    )
 
 
 def test_request_reproduces_the_library_stage_identities(tmp_path: Path) -> None:

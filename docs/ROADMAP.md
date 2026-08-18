@@ -133,6 +133,12 @@ The seven-page packet completed with pinned package/model provenance, strict nor
   approval, broader books, full-page/full-book quality, and Linux/AMD remain
   separate gates.
 
+The later full-book glossary retains 38 accepted terms. Those accepted bindings
+now ship as the `origami-fukui-v1` default for new runs and lower-level packet
+translation. The bundle omits the source-book evidence passages and unaccepted
+candidates; each run receives its own document-bound copy, and terminology
+conflicts remain review items.
+
 ### Work
 
 - Define the strict translation and semantic-review schemas.

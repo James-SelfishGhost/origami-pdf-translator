@@ -10,9 +10,10 @@ changing the document.
 
 > [!IMPORTANT]
 > This is an **alpha research tool**, not a one-click production translator.
-> Every new book requires glossary and output review. Only process documents you
-> are entitled to use, and do not redistribute translated books without the
-> necessary permission.
+> Every new book requires output review. Runs start with the reviewed bundled
+> origami glossary, but book-specific terminology and glossary conflicts still
+> require review. Only process documents you are entitled to use, and do not
+> redistribute translated books without the necessary permission.
 
 ## What it does
 
@@ -112,8 +113,11 @@ origami-pdf-translator
 ```
 
 The browser binds to `127.0.0.1`, not to the LAN. Import a PDF, inspect source
-previews, save the run settings, and start the workflow. A new book pauses for
-document-bound glossary review before translation.
+previews, save the run settings, and start the workflow. Each new run receives a
+document-bound copy of the 38 accepted terms from the first reviewed translation
+at `glossary/accepted.json`, so no separate glossary file is required to start.
+The bundled file excludes source-book passages and unaccepted candidate terms.
+Review or edit that run-local copy when a book uses different terminology.
 
 ### Configure OpenRouter
 
@@ -220,6 +224,9 @@ Resume an already initialized full-book run:
 ```bash
 origami-pdf run-book /path/to/runs/<document-sha256>
 ```
+
+`translate-packet` also uses the bundled glossary when `--glossary` is omitted.
+Pass `--glossary PATH` to override it with a reviewed document-specific artifact.
 
 Rebuild its review queue or create a clearly marked, non-accepted review draft:
 

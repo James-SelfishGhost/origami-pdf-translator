@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -11,6 +12,8 @@ from origami_pdf.manifest import Sha256, atomic_write_json
 from .models import GlossaryEntry, NonEmptyString, RegionId, StrictModel
 
 _MAX_GLOSSARY_JSON_BYTES = 8 * 1024 * 1024
+
+_DEFAULT_GLOSSARY_RESOURCE = "data/default_glossary.json"
 
 
 class GlossaryApplicabilityOverride(StrictModel):
@@ -56,6 +59,34 @@ class GlossaryApplicabilityOverride(StrictModel):
             "region_id": self.region_id,
             "source_term": self.source_term,
         }
+
+
+class BundledGlossaryTemplate(StrictModel):
+    """Reviewed reusable terms shipped without copyrighted source passages."""
+
+    schema_version: Literal[1] = 1
+    source_document_id: Sha256
+    glossary_version: NonEmptyString
+    reviewer: NonEmptyString
+    reviewed_at: datetime
+    entries: list[GlossaryEntry]
+
+    @field_validator("reviewed_at")
+    @classmethod
+    def review_timestamp_is_timezone_aware(cls, reviewed_at: datetime) -> datetime:
+        if reviewed_at.tzinfo is None or reviewed_at.utcoffset() is None:
+            raise ValueError("bundled glossary review timestamp must be timezone-aware")
+        return reviewed_at
+
+    @model_validator(mode="after")
+    def entries_are_reusable_reviewed_defaults(self) -> BundledGlossaryTemplate:
+        if not self.entries:
+            raise ValueError("bundled glossary must contain at least one entry")
+        if any(entry.provenance != "bundled_default" for entry in self.entries):
+            raise ValueError(
+                "bundled glossary entries must declare bundled_default provenance"
+            )
+        return self
 
 
 class GlossaryArtifact(StrictModel):
@@ -170,7 +201,8 @@ class GlossaryArtifact(StrictModel):
 
         return {
             "accepted_entries": [
-                entry.model_dump(mode="json") for entry in self.accepted_entries
+                entry.model_dump(mode="json", exclude={"provenance"})
+                for entry in self.accepted_entries
             ],
             "applicability_overrides": [
                 override.authoritative_content
@@ -186,6 +218,34 @@ class GlossaryArtifact(StrictModel):
             "document_id": self.document_id,
             "glossary_version": self.glossary_version,
         }
+
+
+def default_glossary(document_id: str) -> GlossaryArtifact:
+    """Bind the packaged reviewed origami terms to one document run."""
+
+    resource = files("origami_pdf").joinpath(_DEFAULT_GLOSSARY_RESOURCE)
+    payload = resource.read_bytes()
+    if len(payload) > _MAX_GLOSSARY_JSON_BYTES:
+        raise ValueError(
+            f"bundled glossary exceeds {_MAX_GLOSSARY_JSON_BYTES} byte input limit"
+        )
+    template = BundledGlossaryTemplate.model_validate_json(payload)
+    return GlossaryArtifact(
+        document_id=document_id,
+        glossary_version=template.glossary_version,
+        reviewer=template.reviewer,
+        reviewed_at=template.reviewed_at,
+        entries=template.entries,
+    )
+
+
+def seed_default_glossary(path: Path, *, document_id: str) -> bool:
+    """Create a run-bound default glossary without replacing operator edits."""
+
+    destination = Path(path)
+    if destination.exists() or destination.is_symlink():
+        return False
+    return atomic_write_json(destination, default_glossary(document_id))
 
 
 def _read_bounded(path: Path) -> bytes:

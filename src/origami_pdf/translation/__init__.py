@@ -17,7 +17,9 @@ from .corrective_vision import (
 from .glossary import (
     GlossaryApplicabilityOverride,
     GlossaryArtifact,
+    default_glossary,
     read_glossary,
+    seed_default_glossary,
     write_glossary,
 )
 from .models import (
@@ -240,6 +242,7 @@ __all__ = [
     "benchmark_vision_crops",
     "build_translation_request",
     "create_vision_crop_manifest",
+    "default_glossary",
     "read_glossary",
     "read_translation_packet_manifest",
     "read_translation_review_artifact",
@@ -254,6 +257,7 @@ __all__ = [
     "review_translation_packet",
     "reviewed_unresolved_region_ids",
     "run_vision_corrective_stage",
+    "seed_default_glossary",
     "semantic_review_vision_evidence",
     "translate_ocr_packet",
     "translate_ocr_page",

@@ -223,6 +223,43 @@ def test_translate_packet_fallback_is_explicit() -> None:
     assert fallback.default is None
 
 
+def test_translate_packet_uses_bundled_default_when_glossary_is_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ocr_path = _ocr_artifact(tmp_path)
+    output_dir = ocr_path.parents[1] / "translation"
+    captured: dict[str, object] = {}
+
+    def fake_translate(paths: list[Path], **kwargs: object) -> SimpleNamespace:
+        captured["paths"] = paths
+        captured.update(kwargs)
+        return SimpleNamespace(
+            model=kwargs["model"],
+            zdr=kwargs["zdr"],
+            pages=[],
+            cache_hits=0,
+            estimated_cost=0.0,
+            actual_cost=0.0,
+        )
+
+    monkeypatch.setattr(cli, "translate_ocr_packet", fake_translate)
+    result = RUNNER.invoke(
+        cli.app,
+        [
+            "translate-packet",
+            str(ocr_path),
+            "--output-dir",
+            str(output_dir),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    glossary = captured["glossary"]
+    assert glossary.document_id == DOCUMENT_ID
+    assert glossary.glossary_version == "origami-fukui-v1"
+    assert len(glossary.accepted_entries) == 38
+
+
 def test_translate_packet_cli_rejects_external_output_without_acknowledgement(
     tmp_path: Path,
 ) -> None:

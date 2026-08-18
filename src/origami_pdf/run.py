@@ -126,7 +126,9 @@ def import_source_pdf(
 
     ``source_label`` records the operator-visible document name when the adopted
     file is a private staging copy whose own name carries no meaning.
+
     """
+    from .translation.glossary import seed_default_glossary
 
     context = create_run(source, run_root)
     preflight = preflight_pdf(context.source_copy)
@@ -138,4 +140,8 @@ def import_source_pdf(
         pages=preflight.pages,
     )
     atomic_write_json(context.run_dir / "manifest.json", manifest)
+    seed_default_glossary(
+        context.run_dir / "glossary" / "accepted.json",
+        document_id=context.document_id,
+    )
     return context, preflight, manifest

@@ -33,6 +33,10 @@ class GlossaryEntry(StrictModel):
     english: NonEmptyString
     part_of_speech: NonEmptyString | None = None
     sources: list[GlossarySource] = Field(default_factory=list)
+    provenance: Literal["document", "bundled_default"] = Field(
+        default="document",
+        exclude_if=lambda value: value == "document",
+    )
     status: Literal["candidate", "accepted", "rejected"]
     notes: str | None = None
 
@@ -44,9 +48,22 @@ class GlossaryEntry(StrictModel):
         return variants
 
     @model_validator(mode="after")
-    def accepted_entries_have_sources(self) -> GlossaryEntry:
-        if self.status == "accepted" and not self.sources:
-            raise ValueError("accepted glossary entries require at least one source")
+    def accepted_entries_have_review_provenance(self) -> GlossaryEntry:
+        if (
+            self.status == "accepted"
+            and self.provenance == "document"
+            and not self.sources
+        ):
+            raise ValueError(
+                "accepted document glossary entries require at least one source"
+            )
+        if self.provenance == "bundled_default":
+            if self.status != "accepted":
+                raise ValueError("bundled default glossary entries must be accepted")
+            if self.sources:
+                raise ValueError(
+                    "bundled default glossary entries must not claim document sources"
+                )
         return self
 
 

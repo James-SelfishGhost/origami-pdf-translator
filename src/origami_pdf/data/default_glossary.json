@@ -1,0 +1,367 @@
+{
+  "entries": [
+    {
+      "english": "base fold",
+      "normalized_variants": [],
+      "notes": "Book-defined stage: the point up to which the diagrams produce an identical result for every folder. Independently reviewed translation; not a traditional base name.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "基礎折り",
+      "status": "accepted"
+    },
+    {
+      "english": "Bird Base",
+      "normalized_variants": [],
+      "notes": "Literally 'crane base'; standard English name is Bird Base (base names are capitalized proper nouns).",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "鶴の基本形",
+      "status": "accepted"
+    },
+    {
+      "english": "Pig Base",
+      "normalized_variants": [],
+      "notes": "Traditional base the book cites for the Stegosaurus body; capitalized as a base name.",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "ブタの基本形",
+      "status": "accepted"
+    },
+    {
+      "english": "valley fold line",
+      "normalized_variants": [
+        "谷線",
+        "谷"
+      ],
+      "notes": "Diagram-line notation; use 'valley-fold' only as a verb for the action. Single-character shorthand 谷 is a standalone diagram label only; never match it inside other words (e.g. 渋谷).",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "谷折り線",
+      "status": "accepted"
+    },
+    {
+      "english": "mountain fold line",
+      "normalized_variants": [
+        "山線",
+        "山"
+      ],
+      "notes": "Diagram-line notation; use 'mountain-fold' only as a verb for the action. Shorthand 山 is a standalone diagram label only; never match it inside other words.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "山折り線",
+      "status": "accepted"
+    },
+    {
+      "english": "hidden valley fold line",
+      "normalized_variants": [
+        "隠れ谷線"
+      ],
+      "notes": "X-ray-style thin valley line under covering paper; the book uses 隠れ谷線 in running text.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "隠れた谷折り線",
+      "status": "accepted"
+    },
+    {
+      "english": "hidden mountain fold line",
+      "normalized_variants": [
+        "隠れ山線"
+      ],
+      "notes": "X-ray-style thin mountain line under covering paper; the book uses 隠れ山線 in running text.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "隠れた山折り線",
+      "status": "accepted"
+    },
+    {
+      "english": "outline",
+      "normalized_variants": [],
+      "notes": "Silhouette line of the folded result; defined parenthetically in the symbol legend.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "外形線",
+      "status": "accepted"
+    },
+    {
+      "english": "hidden outline",
+      "normalized_variants": [],
+      "notes": null,
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "隠れた外形線",
+      "status": "accepted"
+    },
+    {
+      "english": "crease",
+      "normalized_variants": [
+        "折りすじ"
+      ],
+      "notes": "Standalone term only; 谷折り線/山折り線 and their hidden forms take their own entries (longest match wins).",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "折り線",
+      "status": "accepted"
+    },
+    {
+      "english": "inside reverse fold",
+      "normalized_variants": [
+        "中割り折り"
+      ],
+      "notes": "Book spells it 中割折り; 中割り折り is the common variant spelling.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "中割折り",
+      "status": "accepted"
+    },
+    {
+      "english": "outside reverse fold",
+      "normalized_variants": [],
+      "notes": "Standard fixed term; the Stegosaurus step applies it to the single covering flap, consistent with the standard maneuver.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "かぶせ折り",
+      "status": "accepted"
+    },
+    {
+      "english": "sink fold",
+      "normalized_variants": [],
+      "notes": null,
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "沈め折り",
+      "status": "accepted"
+    },
+    {
+      "english": "glue application",
+      "normalized_variants": [],
+      "notes": "Book-specific reinforcement technique using thinned wood glue; as an action, phrase as 'apply glue'.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "のり入れ",
+      "status": "accepted"
+    },
+    {
+      "english": "begin applying glue",
+      "normalized_variants": [],
+      "notes": "Fixed marker printed in the diagrams for the のり入れ technique.",
+      "part_of_speech": "phrase",
+      "provenance": "bundled_default",
+      "source_term": "のり入れ開始",
+      "status": "accepted"
+    },
+    {
+      "english": "reinforcement patch",
+      "normalized_variants": [],
+      "notes": "Small squares (about 1/5 of the side) cut from the same paper and glued to the corners.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "補強紙",
+      "status": "accepted"
+    },
+    {
+      "english": "shape the model to finish",
+      "normalized_variants": [],
+      "notes": "Fixed closing instruction of every diagram sequence; established reviewed translation.",
+      "part_of_speech": "phrase",
+      "provenance": "bundled_default",
+      "source_term": "形を整えて、できあがり",
+      "status": "accepted"
+    },
+    {
+      "english": "turn the paper over",
+      "normalized_variants": [],
+      "notes": null,
+      "part_of_speech": "verb phrase",
+      "provenance": "bundled_default",
+      "source_term": "紙を裏返す",
+      "status": "accepted"
+    },
+    {
+      "english": "fold back",
+      "normalized_variants": [],
+      "notes": "Fold a flap back over itself; distinct from 折り戻す (unfold back to an earlier state).",
+      "part_of_speech": "verb",
+      "provenance": "bundled_default",
+      "source_term": "折り返す",
+      "status": "accepted"
+    },
+    {
+      "english": "fold into equal parts",
+      "normalized_variants": [],
+      "notes": "Legend symbol for equal-division folds.",
+      "part_of_speech": "verb phrase",
+      "provenance": "bundled_default",
+      "source_term": "等分に折る",
+      "status": "accepted"
+    },
+    {
+      "english": "difficulty rating",
+      "normalized_variants": [],
+      "notes": null,
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "難易度ランク",
+      "status": "accepted"
+    },
+    {
+      "english": "paper used",
+      "normalized_variants": [],
+      "notes": "Header label preceding paper type and size for each model.",
+      "part_of_speech": "phrase",
+      "provenance": "bundled_default",
+      "source_term": "使用した紙",
+      "status": "accepted"
+    },
+    {
+      "english": "washi paper",
+      "normalized_variants": [],
+      "notes": null,
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "和紙",
+      "status": "accepted"
+    },
+    {
+      "english": "folding diagram",
+      "normalized_variants": [],
+      "notes": null,
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "折り図",
+      "status": "accepted"
+    },
+    {
+      "english": "creative origami",
+      "normalized_variants": [],
+      "notes": "Original-design origami as opposed to traditional models.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "創作折り紙",
+      "status": "accepted"
+    },
+    {
+      "english": "Real Origami",
+      "normalized_variants": [],
+      "notes": "Coined name of the book and the author's style; keep capitalized as a title.",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "リアル折り紙",
+      "status": "accepted"
+    },
+    {
+      "english": "Hisao Fukui",
+      "normalized_variants": [
+        "福井 久男"
+      ],
+      "notes": "Author; given-name-first Western order, standard Hepburn romanization.",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "福井久男",
+      "status": "accepted"
+    },
+    {
+      "english": "Kawade Shobo Shinsha",
+      "normalized_variants": [],
+      "notes": "Publisher's established romanized trade name.",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "河出書房新社",
+      "status": "accepted"
+    },
+    {
+      "english": "Rhinoceros Beetle",
+      "normalized_variants": [],
+      "notes": "Model title; capitalized as a title.",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "カブトムシ",
+      "status": "accepted"
+    },
+    {
+      "english": "Stegosaurus",
+      "normalized_variants": [],
+      "notes": "Model title.",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "ステゴサウルス",
+      "status": "accepted"
+    },
+    {
+      "english": "Ornamental Samurai Helmet",
+      "normalized_variants": [],
+      "notes": "Model title; decorative display kabuto. Chosen over a bare 'Kabuto' for accessibility.",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "飾り兜",
+      "status": "accepted"
+    },
+    {
+      "english": "Origami Kaikan",
+      "normalized_variants": [],
+      "notes": "Institution in Yushima, Tokyo; official romanized name.",
+      "part_of_speech": "proper noun",
+      "provenance": "bundled_default",
+      "source_term": "おりがみ会館",
+      "status": "accepted"
+    },
+    {
+      "english": "enlarged view",
+      "normalized_variants": [],
+      "notes": "Legend symbol caption; standard English diagram label.",
+      "part_of_speech": "phrase",
+      "provenance": "bundled_default",
+      "source_term": "図を拡大",
+      "status": "accepted"
+    },
+    {
+      "english": "pull out the paper",
+      "normalized_variants": [],
+      "notes": "Legend symbol caption (hollow-stem action arrow).",
+      "part_of_speech": "verb phrase",
+      "provenance": "bundled_default",
+      "source_term": "紙を引き出す",
+      "status": "accepted"
+    },
+    {
+      "english": "pull the paper",
+      "normalized_variants": [],
+      "notes": "Legend symbol caption; distinct from 紙を引き出す (pull out).",
+      "part_of_speech": "verb phrase",
+      "provenance": "bundled_default",
+      "source_term": "紙を引っ張る",
+      "status": "accepted"
+    },
+    {
+      "english": "repeat behind",
+      "normalized_variants": [],
+      "notes": "Canonical English diagram phrase for 'the same on the back'.",
+      "part_of_speech": "phrase",
+      "provenance": "bundled_default",
+      "source_term": "裏も同様に",
+      "status": "accepted"
+    },
+    {
+      "english": "corner",
+      "normalized_variants": [],
+      "notes": "Katakana convention for a corner/point of the paper or a flap.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "カド",
+      "status": "accepted"
+    },
+    {
+      "english": "horn",
+      "normalized_variants": [],
+      "notes": "Rhinoceros Beetle part label; the model has a long horn and a short horn.",
+      "part_of_speech": "noun",
+      "provenance": "bundled_default",
+      "source_term": "ツノ",
+      "status": "accepted"
+    }
+  ],
+  "glossary_version": "origami-fukui-v1",
+  "reviewed_at": "2026-08-15T00:00:00Z",
+  "reviewer": "fable-5-development-review",
+  "schema_version": 1,
+  "source_document_id": "7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3"
+}
