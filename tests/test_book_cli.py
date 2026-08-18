@@ -34,6 +34,13 @@ def test_run_book_help_exposes_resumable_controls_without_cost_budgets() -> None
         if "--fallback-model" in getattr(parameter, "opts", ())
     )
     assert fallback.default == DEFAULT_CORRECTIVE_FALLBACK_MODEL
+    max_attempts = next(
+        parameter
+        for parameter in run_book.params
+        if "--max-attempts" in getattr(parameter, "opts", ())
+    )
+    assert max_attempts.default == 3
+    assert max_attempts.help == "Bounded attempts per page-stage; defaults to three."
     assert all("max-estimated" not in option for option in options)
 
 

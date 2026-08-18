@@ -18,7 +18,10 @@ from origami_pdf.translation import (
     DEFAULT_CORRECTIVE_FALLBACK_MODEL,
     DEFAULT_OPENROUTER_MODEL,
     DEFAULT_PROMPT_VERSION,
+    FAILED_CALL_GLOB,
     PINNED_MODEL_PRICING,
+    BilledResponse,
+    FailedModelResponse,
     GlossaryApplicabilityOverride,
     GlossaryArtifact,
     GlossaryEntry,
@@ -26,17 +29,21 @@ from origami_pdf.translation import (
     TranslationArtifact,
     TranslationBatchResult,
     TranslationConfigurationError,
+    TranslationFallbackError,
     TranslationHTTPError,
     TranslationLengthError,
     TranslationPacketError,
     TranslationProviderError,
     TranslationRequest,
     TranslationResult,
+    TranslationRouteUnavailableError,
     TranslationSchemaError,
+    TranslationTransientProviderError,
     TranslationTransportError,
     TranslatorProvenance,
     UsageMetadata,
     build_translation_request,
+    read_failed_call_artifact,
     read_translation_packet_manifest,
     translate_ocr_packet,
     translate_ocr_page,
@@ -45,6 +52,14 @@ from origami_pdf.translation import (
 BACKEND = BackendMetadata(name="fixture", version="1", device="cpu")
 DOCUMENT_ID = "a" * 64
 SOURCE_IMAGE_SHA256 = "b" * 64
+
+
+class _NoBilledTranslationCalls:
+    def estimate_request_cost(self, _: TranslationRequest) -> float:
+        return 0.0
+
+    def drain_billed_failures(self) -> tuple[object, ...]:
+        return ()
 
 
 def region(region_id: str, text: str, reading_order: int) -> OCRRegion:
@@ -109,8 +124,9 @@ def test_request_preserves_reading_order() -> None:
     assert [item.region_id for item in request.items] == ["first", "second"]
 
 
-def test_translation_context_planner_accepts_boundary_and_recommends_safe_limit(
-) -> None:
+def test_translation_context_planner_accepts_boundary_and_recommends_safe_limit() -> (
+    None
+):
     request = build_translation_request(page(region("oversized", "山折り", 0)))
     planned_input = translation_workflow.translation_context_tokens(
         request, prompt_version=DEFAULT_PROMPT_VERSION
@@ -201,7 +217,7 @@ def test_translate_workflow_persists_ocr_source_identities(
         cost=0.0001,
     )
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         def __init__(self, **_: object) -> None:
             pass
 
@@ -485,7 +501,7 @@ def test_packet_cache_context_sparse_pages_and_strict_manifest(
         ocr_paths.append(path)
     output_dir = tmp_path / "translation"
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         instances = 0
         translated: list[TranslationRequest] = []
 
@@ -560,7 +576,7 @@ def test_packet_failures_preserve_billed_artifacts_without_retrying_calls(
     ocr_path = tmp_path / "ocr.json"
     write_ocr_page(ocr_path, _packet_page(0, "first"))
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         calls = 0
         response_cost: float | None = 0.001
 
@@ -674,7 +690,7 @@ def test_packet_bounded_concurrency_keeps_source_order_despite_late_completions(
     release_second = threading.Event()
     release_first = threading.Event()
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         state = threading.Lock()
         instances = 0
         in_flight = 0
@@ -757,7 +773,7 @@ def test_packet_structural_preflight_dispatches_nothing_when_a_page_is_invalid(
     ocr_paths = _packet_pages(tmp_path, 4)
     output_dir = tmp_path / "translation"
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         instances = 0
         estimated = 0
 
@@ -801,7 +817,7 @@ def test_packet_large_estimates_dispatch_and_are_recorded(
     ocr_paths = _packet_pages(tmp_path, 4)
     output_dir = tmp_path / "translation"
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         def __init__(self, **_: object) -> None:
             pass
 
@@ -837,7 +853,7 @@ def test_packet_concurrent_page_failure_keeps_siblings_and_resumes_that_page(
     output_dir = tmp_path / "translation"
     dispatched = threading.Barrier(3)
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         state = threading.Lock()
         translated: list[int] = []
         failing = True
@@ -906,7 +922,7 @@ def test_packet_multiple_concurrent_failures_raise_one_ordered_summary(
     output_dir = tmp_path / "translation"
     dispatched = threading.Barrier(3)
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         def __init__(self, **_: object) -> None:
             pass
 
@@ -952,7 +968,10 @@ def test_packet_multiple_concurrent_failures_raise_one_ordered_summary(
     [
         TranslationSchemaError("invalid structured response"),
         TranslationLengthError("finish_reason=length"),
-        TranslationHTTPError(404, "no compatible endpoints"),
+        TranslationTransientProviderError("finish_reason=error"),
+        TranslationRouteUnavailableError(
+            404, "No endpoints found that can handle the requested parameters"
+        ),
         TranslationHTTPError(429, "rate limited"),
         TranslationHTTPError(503, "provider unavailable"),
     ],
@@ -967,7 +986,7 @@ def test_corrective_fallback_triggers_for_recoverable_primary_failures(
     write_ocr_page(ocr_path, _packet_page(0, "fold"))
     calls: list[str] = []
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         def __init__(self, *, model: str, **_: object) -> None:
             self.model = model
 
@@ -1005,12 +1024,75 @@ def test_corrective_fallback_triggers_for_recoverable_primary_failures(
     assert artifact.result.cost == pytest.approx(0.006)
 
 
+def test_fallback_failure_preserves_both_models_and_typed_causes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ocr_path = tmp_path / "ocr.json"
+    write_ocr_page(ocr_path, _packet_page(0, "fold"))
+    calls: list[str] = []
+    primary_error = TranslationSchemaError(
+        "structured response contains duplicate region IDs"
+    )
+    fallback_error = TranslationRouteUnavailableError(
+        404, "No endpoints found that can handle the requested parameters"
+    )
+
+    class FakeTranslator(_NoBilledTranslationCalls):
+        def __init__(self, *, model: str, **_: object) -> None:
+            self.model = model
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def estimate_request_cost(self, _: TranslationRequest) -> float:
+            return 0.0
+
+        def translate(self, _: TranslationRequest) -> TranslationBatchResult:
+            calls.append(self.model)
+            if self.model == DEFAULT_OPENROUTER_MODEL:
+                raise primary_error
+            raise fallback_error
+
+    monkeypatch.setattr(translation_workflow, "OpenRouterTranslator", FakeTranslator)
+    with pytest.raises(TranslationFallbackError) as caught:
+        translate_ocr_page(
+            ocr_path,
+            output_path=tmp_path / "translation.json",
+            model=DEFAULT_OPENROUTER_MODEL,
+            fallback_model=DEFAULT_CORRECTIVE_FALLBACK_MODEL,
+        )
+
+    assert calls == [DEFAULT_OPENROUTER_MODEL, DEFAULT_CORRECTIVE_FALLBACK_MODEL]
+    failure = caught.value
+    assert failure.primary_model == DEFAULT_OPENROUTER_MODEL
+    assert failure.primary_error is primary_error
+    assert failure.fallback_model == DEFAULT_CORRECTIVE_FALLBACK_MODEL
+    assert failure.fallback_error is fallback_error
+    assert primary_error.args == ("structured response contains duplicate region IDs",)
+    assert fallback_error.args == (
+        "No endpoints found that can handle the requested parameters",
+    )
+    message = str(failure)
+    assert f"primary model {DEFAULT_OPENROUTER_MODEL!r}" in message
+    assert f"fallback model {DEFAULT_CORRECTIVE_FALLBACK_MODEL!r}" in message
+    assert "TranslationSchemaError" in message
+    assert "TranslationRouteUnavailableError" in message
+    assert "duplicate region IDs" in message
+    assert "No endpoints found" in message
+
+
 @pytest.mark.parametrize(
     "failure",
     [
         TranslationTransportError("connection reset"),
         TranslationHTTPError(401, "unauthorized"),
+        TranslationHTTPError(404, "generic route lookup failed"),
         TranslationProviderError("content filter"),
+        TranslationSchemaError("persisted chunk invariant", model_response=False),
     ],
 )
 def test_corrective_fallback_never_masks_transport_or_provider_failures(
@@ -1022,7 +1104,7 @@ def test_corrective_fallback_never_masks_transport_or_provider_failures(
     write_ocr_page(ocr_path, _packet_page(0, "fold"))
     calls: list[str] = []
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         def __init__(self, *, model: str, **_: object) -> None:
             self.model = model
 
@@ -1063,7 +1145,7 @@ def test_packet_chunks_dense_page_with_full_context_order_and_mixed_evidence(
         ocr_paths.append(path)
     output_dir = tmp_path / "translation"
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         dense_requests: list[TranslationRequest] = []
 
         def __init__(self, **_: object) -> None:
@@ -1173,13 +1255,22 @@ def test_packet_chunks_dense_page_with_full_context_order_and_mixed_evidence(
     assert artifact.result.usage.cost == pytest.approx(0.06)
 
 
-def test_translation_bisects_model_schema_failures_to_exact_ids() -> None:
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TranslationSchemaError("malformed structured response"),
+        TranslationLengthError("finish_reason=length"),
+    ],
+)
+def test_translation_bisects_model_content_failures_to_exact_ids(
+    failure: TranslationSchemaError | TranslationLengthError,
+) -> None:
     request = build_translation_request(
         _dense_packet_page(0, 3),
         glossary=_glossary().accepted_entries,
     )
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         model = DEFAULT_OPENROUTER_MODEL
         prompt_version = DEFAULT_PROMPT_VERSION
         calls: list[int] = []
@@ -1187,7 +1278,7 @@ def test_translation_bisects_model_schema_failures_to_exact_ids() -> None:
         def translate(self, current: TranslationRequest) -> TranslationBatchResult:
             type(self).calls.append(len(current.items))
             if len(current.items) > 1:
-                raise TranslationSchemaError("malformed structured response")
+                raise failure
             usage = UsageMetadata(
                 requests=1,
                 prompt_tokens=1,
@@ -1216,6 +1307,90 @@ def test_translation_bisects_model_schema_failures_to_exact_ids() -> None:
     assert result.usage.total_tokens == 9
 
 
+def test_length_bisection_persists_every_billed_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ocr_path = tmp_path / "ocr.json"
+    output_path = tmp_path / "translation.json"
+    write_ocr_page(ocr_path, _dense_packet_page(0, 3))
+    calls: list[int] = []
+
+    class FakeTranslator(_NoBilledTranslationCalls):
+        def __init__(self, *, model: str, prompt_version: str, **_: object) -> None:
+            self.model = model
+            self.prompt_version = prompt_version
+            self._failures: list[FailedModelResponse] = []
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def estimate_request_cost(self, _: TranslationRequest) -> float:
+            return 0.004
+
+        def drain_billed_failures(self) -> tuple[FailedModelResponse, ...]:
+            drained = tuple(self._failures)
+            self._failures.clear()
+            return drained
+
+        def translate(self, request: TranslationRequest) -> TranslationBatchResult:
+            calls.append(len(request.items))
+            if len(request.items) > 1:
+                provenance = TranslatorProvenance(
+                    requested_model=self.model,
+                    resolved_model=self.model,
+                    provider="fixture-provider",
+                    prompt_version=self.prompt_version,
+                )
+                self._failures.append(
+                    FailedModelResponse(
+                        billed=BilledResponse(
+                            response_id=f"gen-length-{len(request.items)}",
+                            provenance=provenance,
+                            usage=UsageMetadata(
+                                requests=1,
+                                prompt_tokens=10,
+                                completion_tokens=5,
+                                total_tokens=15,
+                                cost=0.002,
+                            ),
+                            cost=0.002,
+                            estimated_cost=0.004,
+                            latency_seconds=0.2,
+                        ),
+                        reason="finish_reason=length",
+                    )
+                )
+                raise TranslationLengthError("finish_reason=length")
+            return _batch(request)
+
+    monkeypatch.setattr(translation_workflow, "OpenRouterTranslator", FakeTranslator)
+    artifact, cache_hit = translate_ocr_page(
+        ocr_path,
+        output_path=output_path,
+        model=DEFAULT_OPENROUTER_MODEL,
+    )
+
+    assert cache_hit is False
+    assert calls == [3, 1, 2, 1, 1]
+    assert artifact.source_region_ids == [
+        "p0001-r0001",
+        "p0001-r0002",
+        "p0001-r0003",
+    ]
+    receipt_paths = sorted((tmp_path / ".chunks" / "p0001").glob(FAILED_CALL_GLOB))
+    receipts = [read_failed_call_artifact(path) for path in receipt_paths]
+    assert [receipt.attempt for receipt in receipts] == [1, 2]
+    assert [receipt.failure.billed.response_id for receipt in receipts] == [
+        "gen-length-3",
+        "gen-length-2",
+    ]
+    assert [receipt.failure.billed.cost for receipt in receipts] == [0.002, 0.002]
+    assert all(receipt.failure.reason == "finish_reason=length" for receipt in receipts)
+
+
 def test_packet_fallback_preserves_primary_chunks_and_resumes_mixed_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1223,7 +1398,7 @@ def test_packet_fallback_preserves_primary_chunks_and_resumes_mixed_provenance(
     write_ocr_page(ocr_path, _dense_packet_page(0, 45))
     output_dir = tmp_path / "translation"
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         calls: list[tuple[str, int]] = []
 
         def __init__(self, *, model: str, **_: object) -> None:
@@ -1244,7 +1419,10 @@ def test_packet_fallback_preserves_primary_chunks_and_resumes_mixed_provenance(
                 self.model == DEFAULT_OPENROUTER_MODEL
                 and request.items[0].region_id >= "p0001-r0041"
             ):
-                raise TranslationSchemaError("structured response is invalid")
+                raise TranslationRouteUnavailableError(
+                    404,
+                    "No endpoints found that can handle the requested parameters",
+                )
             if self.model == DEFAULT_CORRECTIVE_FALLBACK_MODEL:
                 return _batch(
                     request,
@@ -1271,7 +1449,10 @@ def test_packet_fallback_preserves_primary_chunks_and_resumes_mixed_provenance(
             )
 
     monkeypatch.setattr(translation_workflow, "OpenRouterTranslator", FakeTranslator)
-    with pytest.raises(TranslationSchemaError, match="invalid"):
+    with pytest.raises(
+        TranslationRouteUnavailableError,
+        match="No endpoints found that can handle the requested parameters",
+    ):
         translate_ocr_packet(
             [ocr_path],
             output_dir=output_dir,
@@ -1371,7 +1552,7 @@ def test_packet_chunk_size_change_invalidates_only_changed_partition(
         ocr_paths.append(path)
     output_dir = tmp_path / "translation"
 
-    class FakeTranslator:
+    class FakeTranslator(_NoBilledTranslationCalls):
         calls: list[tuple[int, int]] = []
 
         def __init__(self, **_: object) -> None:

@@ -45,8 +45,11 @@ from .book_workflow import (
     BOOK_REVIEW_MANIFEST_NAME,
     BOOK_TRANSLATION_MANIFEST_NAME,
     BookBatchManifest,
-    book_page_paths,
+    BookCallReceipt,
+    BookStageReceiptTotals,
+    ReceiptTotals,
     book_review_dir,
+    book_run_receipts,
     book_translation_dir,
 )
 from .full_book import (
@@ -86,9 +89,6 @@ from .run_request import (
     run_request_path,
     write_run_request,
 )
-from .translation.models import UsageMetadata
-from .translation.review import read_translation_review_artifact
-from .translation.workflow import read_translation_artifact
 
 JOB_ARTIFACT_NAME = "full-book/run.job.json"
 RETRY_ARTIFACT_NAME = "full-book/run.retry.json"
@@ -748,26 +748,32 @@ class PageState(StrictModel):
 
 
 class RunUsage(StrictModel):
-    """Persisted usage evidence plus wall time for the current invocation.
+    """Receipt-backed usage evidence plus wall time for the selected run.
 
-    A field is `None` when no artifact records it. Token and cost values are
-    never estimated. Only an actively running or stopping job advances elapsed
-    wall time from its persisted start using the projection's clock.
+    Every request, token, and cost total is summed over the canonical
+    deduplicated receipt set reconstructed from persisted chunk evidence, so a
+    partial, stopped, or resumed run reports each paid response exactly once and
+    never an estimated one. `receipts` is a bounded, dearest-first sample of the
+    same set; `totals.receipts` always counts every receipt behind the sums.
+    Only an actively running or stopping job advances elapsed wall time from its
+    persisted start using the projection's clock.
     """
 
     reused_stages: Annotated[int, Field(ge=0)] = 0
     executed_attempts: Annotated[int, Field(ge=0)] = 0
-    #: Attempts beyond the first, summed over every persisted ledger entry.
+    #: Attempts beyond the first. Current manifest-backed whole-book translation
+    #: and review batches project their maximum page high-water mark once;
+    #: independent or unmatched ledger entries retain their per-page sum.
     retries: Annotated[int, Field(ge=0)] = 0
-    #: Successfully settled provider responses represented by persisted usage.
-    requests: Annotated[int, Field(ge=0)] | None = None
-    prompt_tokens: Annotated[int, Field(ge=0)] | None = None
-    completion_tokens: Annotated[int, Field(ge=0)] | None = None
-    reasoning_tokens: Annotated[int, Field(ge=0)] | None = None
-    total_tokens: Annotated[int, Field(ge=0)] | None = None
     cache_hits: Annotated[int, Field(ge=0)] | None = None
+    #: The pre-dispatch estimate the persisted batch manifests recorded.
     estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
-    actual_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    #: Cumulative receipt-backed accounting for every network stage.
+    totals: ReceiptTotals = ReceiptTotals()
+    #: The same accounting, split by the stage that paid for it.
+    stage_totals: tuple[BookStageReceiptTotals, ...] = ()
+    #: Bounded per-call evidence, most expensive first, then document order.
+    receipts: tuple[BookCallReceipt, ...] = ()
     started_at: datetime | None = None
     updated_at: datetime | None = None
     elapsed_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
@@ -947,49 +953,80 @@ def _page_states(
     states: list[PageState] = []
     for page_index in selected:
         page = pages[page_index]
-        vision = _entry_for(page, BookStage.VISION_CORRECT)
-        vision_completed = vision is not None and vision.state is StageState.COMPLETE
+        corrective = _entry_for(page, BookStage.VISION_CORRECT)
         states.append(
             _page_state(
-                page, label=job.labels_page(page_index), vision=vision_completed
+                page,
+                label=job.labels_page(page_index),
+                corrective_owned=(
+                    corrective is not None
+                    and corrective.state is not StageState.PENDING
+                ),
             )
         )
     return tuple(states)
 
 
+#: A page reports the most severe outcome it still owes, so a failed later stage
+#: is never projected as a milder earlier review.
+_UNSETTLED_SEVERITY: dict[StageState, int] = {
+    StageState.PENDING: 0,
+    StageState.RUNNING: 1,
+    StageState.NEEDS_REVIEW: 2,
+    StageState.FAILED: 3,
+}
+
+_PAGE_STATE_NAMES: dict[StageState, str] = {
+    StageState.PENDING: "pending",
+    StageState.RUNNING: "running",
+    StageState.NEEDS_REVIEW: "needs_review",
+    StageState.FAILED: "failed",
+}
+
+
 def _page_state(
-    page: PageLedger, *, label: Literal["requested", "prerequisite"], vision: bool
+    page: PageLedger,
+    *,
+    label: Literal["requested", "prerequisite"],
+    corrective_owned: bool,
 ) -> PageState:
-    last = page.stages[-1]
-    for entry in page.stages:
-        if entry.state is StageState.COMPLETE:
-            continue
-        if (
-            entry.stage is BookStage.REVISE
+    """Project one page as the most severe outcome it still owes.
+
+    Corrective vision is dispatched to settle exactly the review the revise
+    stage could not, so once it has run, its own outcome — a completion, a
+    failure, or a degraded review — is the reason a reviewer must read, and the
+    revise review it replaced is no longer the page's state. Among the remaining
+    unsettled stages the most severe outcome wins, so a corrective failure is
+    never reported as the milder earlier review that provoked it. Equally severe
+    outcomes keep canonical pipeline order.
+    """
+
+    unsettled = [
+        entry
+        for entry in page.stages
+        if entry.state is not StageState.COMPLETE
+        and not (
+            corrective_owned
+            and entry.stage is BookStage.REVISE
             and entry.state is StageState.NEEDS_REVIEW
-            and vision
-        ):
-            continue
-        state = {
-            StageState.PENDING: "pending",
-            StageState.RUNNING: "running",
-            StageState.NEEDS_REVIEW: "needs_review",
-            StageState.FAILED: "failed",
-        }[entry.state]
+        )
+    ]
+    if not unsettled:
         return PageState(
             page_index=page.page_index,
             label=label,
-            state=state,  # type: ignore[arg-type]
-            stage=entry.stage,
-            detail=entry.detail,
-            output_artifact=entry.output_artifact,
+            state="complete",
+            stage=None,
+            output_artifact=page.stages[-1].output_artifact,
         )
+    entry = max(unsettled, key=lambda candidate: _UNSETTLED_SEVERITY[candidate.state])
     return PageState(
         page_index=page.page_index,
         label=label,
-        state="complete",
-        stage=None,
-        output_artifact=last.output_artifact,
+        state=_PAGE_STATE_NAMES[entry.state],  # type: ignore[arg-type]
+        stage=entry.stage,
+        detail=entry.detail,
+        output_artifact=entry.output_artifact,
     )
 
 
@@ -1115,91 +1152,44 @@ def _batch_manifests(
     )
 
 
-def _persisted_usage(
-    root: Path, manifests: Sequence[BookBatchManifest | None]
-) -> tuple[int | None, int | None, int | None, int | None, int | None]:
-    usages: list[UsageMetadata | None] = []
-    for manifest in manifests:
-        if manifest is None:
+def _projected_retries(
+    ledger: FullBookLedger,
+    manifests: tuple[BookBatchManifest | None, BookBatchManifest | None],
+) -> int:
+    """Project shared batch retry epochs without changing persisted attempts."""
+
+    shared: dict[BookStage, int] = {}
+    for stage, manifest in zip(
+        (BookStage.TRANSLATE, BookStage.REVISE), manifests, strict=True
+    ):
+        if manifest is None or manifest.stage is not stage:
             continue
-        for page in manifest.pages:
-            usage: UsageMetadata | None = None
-            try:
-                if manifest.stage == BookStage.TRANSLATE:
-                    relative = _run_relative_existing_file(root, page.artifact)
-                    if relative is None:
-                        usages.append(None)
-                        continue
-                    artifact_path = root.joinpath(*PurePosixPath(relative).parts)
-                    if _digest_of(artifact_path) != page.artifact_sha256:
-                        usages.append(None)
-                        continue
-                    artifact = read_translation_artifact(artifact_path)
-                    if (
-                        artifact.page_index == page.page_index
-                        and artifact.model == manifest.model
-                        and artifact.prompt_version == manifest.prompt_version
-                        and artifact.zdr == manifest.zdr
-                        and (
-                            page.request_sha256 is None
-                            or artifact.request_sha256 == page.request_sha256
-                        )
-                    ):
-                        usage = artifact.result.usage
-                elif manifest.stage == BookStage.REVISE:
-                    reviewed_relative = _run_relative_existing_file(root, page.artifact)
-                    if reviewed_relative is None:
-                        usages.append(None)
-                        continue
-                    reviewed_path = root.joinpath(
-                        *PurePosixPath(reviewed_relative).parts
-                    )
-                    if _digest_of(reviewed_path) != page.artifact_sha256:
-                        usages.append(None)
-                        continue
-                    reviewed = read_translation_artifact(reviewed_path)
-                    review_path = book_page_paths(root, page.page_index).review_json
-                    relative = _run_relative_existing_file(
-                        root, str(review_path.resolve())
-                    )
-                    if relative is None:
-                        usages.append(None)
-                        continue
-                    artifact = read_translation_review_artifact(
-                        root.joinpath(*PurePosixPath(relative).parts)
-                    )
-                    if (
-                        artifact.page_index == page.page_index
-                        and artifact.model == manifest.model
-                        and artifact.prompt_version == manifest.prompt_version
-                        and artifact.zdr == manifest.zdr
-                        and reviewed.page_index == page.page_index
-                        and artifact.source_request_sha256 == reviewed.request_sha256
-                        and (
-                            page.recovered
-                            or page.request_sha256 is None
-                            or artifact.review_request_sha256 == page.request_sha256
-                        )
-                    ):
-                        usage = artifact.result.usage
-            except (OSError, ValueError):
-                usage = None
-            usages.append(usage)
+        try:
+            configuration = ledger.spec.stage_configuration(stage)
+        except ValueError:
+            continue
+        current_identity = stage_config_identity(ledger.spec, stage)
+        entries = [
+            entry for page in ledger.pages for entry in page.stages if entry.stage is stage
+        ]
+        if (
+            manifest.document_id != ledger.spec.document_id
+            or manifest.config_sha256 != configuration.config_sha256
+            or any(
+                entry.attempts > 0 and entry.config_identity != current_identity
+                for entry in entries
+            )
+        ):
+            continue
+        shared[stage] = max(
+            (max(entry.attempts - 1, 0) for entry in entries), default=0
+        )
 
-    def total(field: str) -> int | None:
-        if not usages:
-            return None
-        values = [None if usage is None else getattr(usage, field) for usage in usages]
-        if any(value is None for value in values):
-            return None
-        return sum(value for value in values if value is not None)
-
-    return (
-        total("requests"),
-        total("prompt_tokens"),
-        total("completion_tokens"),
-        total("reasoning_tokens"),
-        total("total_tokens"),
+    return sum(shared.values()) + sum(
+        max(entry.attempts - 1, 0)
+        for page in ledger.pages
+        for entry in page.stages
+        if entry.stage not in shared
     )
 
 
@@ -1214,23 +1204,19 @@ def _usage(
     manifests = _batch_manifests(root)
     cache_hits: int | None = None
     estimated: float | None = None
-    actual: float | None = None
     for manifest in manifests:
         if manifest is None:
             continue
         cache_hits = (cache_hits or 0) + manifest.cache_hits
         if manifest.estimated_cost is not None:
             estimated = (estimated or 0.0) + manifest.estimated_cost
-        if manifest.actual_cost is not None:
-            actual = (actual or 0.0) + manifest.actual_cost
-    requests, prompt, completion, reasoning, total_tokens = _persisted_usage(
-        root, manifests
+    # One canonical receipt set answers every count: a page that settled
+    # contributes its own chunk evidence, a partial or stopped page contributes
+    # its standalone chunks, and no request digest is ever counted twice.
+    receipts = book_run_receipts(
+        root, document_id=job.document_id, manifests=manifests
     )
-    retries = 0
-    if ledger is not None:
-        retries = sum(
-            max(entry.attempts - 1, 0) for page in ledger.pages for entry in page.stages
-        )
+    retries = 0 if ledger is None else _projected_retries(ledger, manifests)
     started_at = None
     updated_at = None
     elapsed = None
@@ -1263,13 +1249,10 @@ def _usage(
         executed_attempts=0 if report is None else report.executed_attempts,
         retries=retries,
         cache_hits=cache_hits,
-        requests=requests,
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        reasoning_tokens=reasoning,
-        total_tokens=total_tokens,
+        totals=receipts.totals(),
+        stage_totals=receipts.stage_totals(),
+        receipts=receipts.most_expensive_first(),
         estimated_cost=None if estimated is None else round(estimated, 12),
-        actual_cost=None if actual is None else round(actual, 12),
         started_at=started_at,
         updated_at=updated_at,
         elapsed_seconds=elapsed,

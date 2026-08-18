@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 
 from pydantic import Field, field_validator, model_validator
@@ -72,6 +72,7 @@ from .translation.corrective_vision import (
     run_vision_corrective_stage,
 )
 from .translation.glossary import GlossaryArtifact
+from .translation.models import UsageMetadata
 from .translation.openrouter import (
     DEFAULT_CORRECTIVE_FALLBACK_MODEL,
     DEFAULT_MAX_OUTPUT_TOKENS,
@@ -86,19 +87,31 @@ from .translation.openrouter import (
     ModelPricePolicy,
     ReasoningConfig,
     TranslationHTTPError,
-    TranslationLengthError,
+    TranslationRouteUnavailableError,
     TranslationSchemaError,
-    TranslationTransportError,
+    TranslationTransientProviderError,
     resolve_model_price_policy,
     schema_response_reserve_tokens,
 )
-from .translation.review import DEFAULT_MAX_REGIONS_PER_REVIEW_REQUEST
+from .translation.receipts import (
+    FAILED_CALL_GLOB,
+    read_failed_call_artifact,
+)
+from .translation.review import (
+    DEFAULT_MAX_REGIONS_PER_REVIEW_REQUEST,
+    TranslationReviewArtifact,
+    read_translation_review_artifact,
+    read_translation_review_chunk_artifact,
+)
 from .translation.workflow import (
     DEFAULT_MAX_REGIONS_PER_REQUEST,
     MAX_API_CONCURRENCY,
     TranslationArtifact,
+    TranslationFallbackError,
     TranslationPacketError,
     TranslationPacketManifest,
+    read_translation_artifact,
+    read_translation_chunk_artifact,
     translate_ocr_packet,
 )
 
@@ -124,9 +137,15 @@ BOOK_PAGE_EVIDENCE_NAME = "page.evidence.json"
 BOOK_PROOF_PDF_NAME = "proof.pdf"
 BOOK_PAGE_AUDIT_NAME = "audit.json"
 BOOK_VISION_CORRECTIVE_STAGE_NAME = "stage.json"
-VISION_CORRECTIVE_STAGE_POLICY_VERSION = "corrective-semantic-rereview-v3"
+#: ``v4`` records the corrective stage's disposition policy for a rejected
+#: re-review response: an exhausted strict-schema failure is persisted as a
+#: review blocker bound to the retained reviewed artifacts instead of as a
+#: failure with no output. The bump also restarts entries that a prior policy
+#: left exhausted; their settled artifacts re-derive from the crop-vision and
+#: page-review caches, so accepted billable work is not paid for twice.
+VISION_CORRECTIVE_STAGE_POLICY_VERSION = "corrective-semantic-rereview-v4"
 REVISION_APPLICATION_POLICY_VERSION = "needs-review-effective-english-v7"
-TRANSLATION_EXECUTION_POLICY_VERSION = "recoverable-http-fallback-v5"
+TRANSLATION_EXECUTION_POLICY_VERSION = "transient-provider-finish-retry-v9"
 
 #: The reviewed terminology pages. Their translations and the accepted glossary
 #: derived from them are a prerequisite for translating the rest of the book.
@@ -137,7 +156,6 @@ _RENDER_PACKAGES: tuple[str, ...] = ("pypdfium2", "pypdf", "pillow")
 #: Packages whose version can change recognized text.
 _OCR_PACKAGES: tuple[str, ...] = ("yomitoku", "torch", "onnxruntime")
 
-_RETRYABLE_HTTP_STATUS = frozenset({408, 429})
 
 RelativePath = Annotated[str, Field(min_length=1)]
 
@@ -325,7 +343,7 @@ class BookWorkflowConfig(StrictModel):
 
     max_api_concurrency: Annotated[int, Field(ge=1, le=MAX_API_CONCURRENCY)] = 1
     max_page_workers: Annotated[int, Field(ge=1, le=MAX_STAGE_WORKERS)] = 1
-    max_attempts: Annotated[int, Field(ge=1, le=MAX_STAGE_ATTEMPTS)] = 1
+    max_attempts: Annotated[int, Field(ge=1, le=MAX_STAGE_ATTEMPTS)] = 3
 
     @model_validator(mode="after")
     def reference_pages_are_strict(self) -> BookWorkflowConfig:
@@ -444,7 +462,14 @@ def _price_payload(policy: ModelPricePolicy) -> dict[str, object]:
 
 
 def _provider_payload(policy: ModelPricePolicy, *, zdr: bool) -> dict[str, object]:
-    """Mirror the exact OpenRouter provider routing block a request carries."""
+    """Record the routing and pricing this stage is configured against.
+
+    ``max_price`` here is the resolved pricing identity -- the explicit ceiling
+    when one is configured, otherwise the project's pinned pricing. It is not a
+    claim about the wire: a request only carries ``provider.max_price`` when an
+    explicit ceiling was configured. Keeping the resolved pricing in this digest
+    keeps a re-priced model out of an already-cached stage result.
+    """
 
     return {
         "max_price": {
@@ -862,6 +887,233 @@ def build_full_book_spec(
 # --------------------------------------------------------------------------- #
 
 
+#: Receipts a single projection may carry. Totals stay exact when the list is
+#: truncated, so a large book still reports its complete measured spend.
+MAX_PROJECTED_RECEIPTS = 200
+
+
+class BookCallReceipt(StrictModel):
+    """One persisted billed provider response for one exact chunk request.
+
+    A settled receipt is one persisted chunk response, not necessarily one
+    provider call: a bisected chunk settles as one artifact whose
+    `usage.requests` counts every response that was billed for it. A failed
+    receipt is one response the provider billed and strict validation then
+    rejected; it carries no model content. `measured_cost` is only ever what
+    the provider reported, and `estimated_cost` is only ever a pre-dispatch
+    estimate that was actually persisted.
+
+    Schema 2 added `outcome`, `response_id`, `attempt`, and the `failed_call`
+    source. Schema 1 receipts persisted in an older batch manifest still read,
+    and project as settled responses with no reported response identity.
+    """
+
+    schema_version: Literal[1, 2] = 2
+    stage: BookStage
+    page_index: Annotated[int, Field(ge=0)]
+    chunk_index: Annotated[int, Field(ge=0)]
+    chunk_count: Annotated[int, Field(ge=1)]
+    request_sha256: Sha256
+    #: `page_evidence` is a settled page artifact's own chunk evidence;
+    #: `chunk_artifact` is a standalone chunk a partial or stopped page left;
+    #: `failed_call` is a billed response strict validation rejected.
+    source: Literal["page_evidence", "chunk_artifact", "failed_call"]
+    #: `failed` marks spend that bought no usable content. It is still spend.
+    outcome: Literal["settled", "failed"] = "settled"
+    #: The provider's own response ID, when it reported one. It is the exact
+    #: way to tell repeated billed responses to one request digest apart.
+    response_id: str | None = None
+    #: The persisted ordinal a failed call was filed under. It distinguishes
+    #: repeated billed responses when the provider reported no response ID.
+    attempt: Annotated[int, Field(ge=1)] | None = None
+    usage: UsageMetadata | None = None
+    measured_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+
+    @model_validator(mode="after")
+    def chunk_belongs_to_its_count(self) -> BookCallReceipt:
+        if self.chunk_index >= self.chunk_count:
+            raise ValueError("a receipt chunk index must be below its chunk count")
+        if (self.source == "failed_call") != (self.outcome == "failed"):
+            raise ValueError("only a failed call receipt records a failed outcome")
+        return self
+
+    @property
+    def identity(self) -> tuple[BookStage, str, str | None]:
+        """Return the exact dedupe key for one billed response.
+
+        One request digest can be answered, and billed, more than once. The
+        provider's response ID separates those answers; without one, a failed
+        call falls back to its persisted ordinal. A settled response reports
+        neither, which is exactly what makes a complete page and its own chunk
+        copy of that single response count once.
+        """
+
+        if self.response_id:
+            return (self.stage, self.request_sha256, f"id:{self.response_id}")
+        if self.attempt is not None:
+            return (self.stage, self.request_sha256, f"attempt:{self.attempt}")
+        return (self.stage, self.request_sha256, None)
+
+    def contradicts(self, other: BookCallReceipt) -> bool:
+        """Report whether two copies of one identity disagree on the facts.
+
+        `source` and `attempt` are where a candidate was found and how it was
+        filed, not what the provider did, so they never make a duplicate of one
+        response look like a conflicting one.
+        """
+
+        excluded = {"source", "attempt"}
+        return self.model_dump(exclude=excluded) != other.model_dump(exclude=excluded)
+
+
+class ReceiptTotals(StrictModel):
+    """Accounting summed over one canonical, deduplicated receipt set.
+
+    Every sum counts only what a persisted receipt actually recorded. A receipt
+    the provider never priced or metered is counted in its own counter instead
+    of being guessed at, so a visible total is never a partly invented one.
+
+    Schema 2 added `failed_receipts` and `failed_cost`. A billed response that
+    strict validation rejected is counted in every cumulative sum, because the
+    money left regardless, and is also reported on its own so a reader can see
+    how much of the spend bought nothing usable.
+    """
+
+    schema_version: Literal[2] = 2
+    #: Persisted receipts counted exactly once.
+    receipts: Annotated[int, Field(ge=0)] = 0
+    #: Billed provider responses those receipts represent.
+    requests: Annotated[int, Field(ge=0)] = 0
+    prompt_tokens: Annotated[int, Field(ge=0)] = 0
+    completion_tokens: Annotated[int, Field(ge=0)] = 0
+    reasoning_tokens: Annotated[int, Field(ge=0)] = 0
+    total_tokens: Annotated[int, Field(ge=0)] = 0
+    #: Provider-reported cost only. It is never estimated or extrapolated.
+    measured_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] = 0.0
+    #: Sum of the pre-dispatch estimates that were actually persisted.
+    estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] = 0.0
+    #: The most expensive single receipt, for a per-call comparison.
+    max_receipt_cost: (
+        Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None
+    ) = None
+    #: Receipts whose spend the provider never reported.
+    unpriced_receipts: Annotated[int, Field(ge=0)] = 0
+    #: Receipts with no provider usage metadata at all.
+    unmetered_receipts: Annotated[int, Field(ge=0)] = 0
+    #: Receipts persisted without a pre-dispatch estimate.
+    unestimated_receipts: Annotated[int, Field(ge=0)] = 0
+    #: Receipt candidates that were unreadable or contradicted a counted one.
+    rejected_receipts: Annotated[int, Field(ge=0)] = 0
+    #: Receipts for billed responses strict validation rejected.
+    failed_receipts: Annotated[int, Field(ge=0)] = 0
+    #: The measured spend inside `measured_cost` those failed receipts carry.
+    failed_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] = 0.0
+
+    @classmethod
+    def of(
+        cls, receipts: Iterable[BookCallReceipt], *, rejected: int = 0
+    ) -> ReceiptTotals:
+        """Sum one deduplicated receipt set without inventing a missing value."""
+
+        counted = requests = prompt = completion = reasoning = total = 0
+        unpriced = unmetered = unestimated = failed = 0
+        measured = estimated = failed_measured = 0.0
+        dearest: float | None = None
+        for receipt in receipts:
+            counted += 1
+            if receipt.outcome == "failed":
+                failed += 1
+                failed_measured += receipt.measured_cost or 0.0
+            usage = receipt.usage
+            if usage is None or usage.requests is None:
+                unmetered += 1
+            if usage is not None:
+                requests += usage.requests or 0
+                prompt += usage.prompt_tokens or 0
+                completion += usage.completion_tokens or 0
+                reasoning += usage.reasoning_tokens or 0
+                total += usage.total_tokens or 0
+            if receipt.measured_cost is None:
+                unpriced += 1
+            else:
+                measured += receipt.measured_cost
+                dearest = max(receipt.measured_cost, dearest or 0.0)
+            if receipt.estimated_cost is None:
+                unestimated += 1
+            else:
+                estimated += receipt.estimated_cost
+        return cls(
+            receipts=counted,
+            requests=requests,
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            reasoning_tokens=reasoning,
+            total_tokens=total,
+            measured_cost=round(measured, 12),
+            estimated_cost=round(estimated, 12),
+            max_receipt_cost=dearest,
+            unpriced_receipts=unpriced,
+            unmetered_receipts=unmetered,
+            unestimated_receipts=unestimated,
+            rejected_receipts=rejected,
+            failed_receipts=failed,
+            failed_cost=round(failed_measured, 12),
+        )
+
+
+class BookStageReceiptTotals(StrictModel):
+    """One network stage's receipt-backed subtotal."""
+
+    stage: BookStage
+    totals: ReceiptTotals
+
+
+@dataclass(frozen=True, slots=True)
+class BookReceipts:
+    """One run's canonical receipt set, deduplicated by stage and request."""
+
+    receipts: tuple[BookCallReceipt, ...] = ()
+    #: Candidates that were unreadable, misfiled, or contradicted a counted one.
+    rejected: int = 0
+
+    def totals(self) -> ReceiptTotals:
+        """Return the cumulative accounting for every counted receipt."""
+
+        return ReceiptTotals.of(self.receipts, rejected=self.rejected)
+
+    def stage_totals(self) -> tuple[BookStageReceiptTotals, ...]:
+        """Return one subtotal per stage that recorded a receipt."""
+
+        return tuple(
+            BookStageReceiptTotals(
+                stage=stage,
+                totals=ReceiptTotals.of(
+                    receipt for receipt in self.receipts if receipt.stage is stage
+                ),
+            )
+            for stage in RECEIPT_STAGES
+            if any(receipt.stage is stage for receipt in self.receipts)
+        )
+
+    def most_expensive_first(
+        self, limit: int = MAX_PROJECTED_RECEIPTS
+    ) -> tuple[BookCallReceipt, ...]:
+        """Return a bounded receipt list, dearest first, then document order."""
+
+        order = {stage: index for index, stage in enumerate(RECEIPT_STAGES)}
+        ranked = sorted(
+            self.receipts,
+            key=lambda receipt: (
+                -(receipt.measured_cost or 0.0),
+                order.get(receipt.stage, len(order)),
+                receipt.page_index,
+                receipt.chunk_index,
+            ),
+        )
+        return tuple(ranked[:limit])
+
+
 class BookBatchPage(StrictModel):
     """One page's outcome inside a whole-book batch call."""
 
@@ -909,6 +1161,10 @@ class BookBatchManifest(StrictModel):
     needs_review: Annotated[int, Field(ge=0)] = 0
     estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
     actual_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    #: Every paid response this batch could prove from persisted evidence for
+    #: its requested pages. A failed batch settles no page yet may still have
+    #: paid for standalone chunks, so this may be non-empty while `pages` is not.
+    receipts: tuple[BookCallReceipt, ...] = ()
     failures: tuple[BookBatchFailure, ...] = ()
 
     @model_validator(mode="after")
@@ -959,6 +1215,395 @@ class BookVisionCorrectiveStageArtifact(StrictModel):
     @classmethod
     def artifact_paths_are_relative(cls, value: str) -> str:
         return normalize_relative_path(value)
+
+
+# --------------------------------------------------------------------------- #
+# Canonical receipt reconstruction
+# --------------------------------------------------------------------------- #
+
+#: Every stage that can pay OpenRouter, in dispatch order.
+RECEIPT_STAGES: tuple[BookStage, ...] = (
+    BookStage.TRANSLATE,
+    BookStage.REVISE,
+    BookStage.VISION_CORRECT,
+)
+
+BOOK_CHUNK_DIRNAME = ".chunks"
+_PAGE_DIR_GLOB = "p[0-9][0-9][0-9][0-9]"
+_CHUNK_GLOB = "c[0-9][0-9][0-9][0-9]"
+_TRANSLATION_PAGE_SUFFIX = ".translation.json"
+_TRANSLATION_CHUNK_SUFFIX = ".translation-chunk.json"
+_REVIEW_PAGE_SUFFIX = ".review.json"
+_REVIEW_CHUNK_SUFFIX = ".review.json"
+
+
+def book_receipt_roots(
+    run_root: str | Path, stage: BookStage
+) -> tuple[tuple[Path, bool], ...]:
+    """Return each directory that can hold one stage's receipts.
+
+    The flag reports whether the directory holds review-shaped artifacts. A
+    corrective-vision run keeps one semantic-review directory per page, plus one
+    per verification round, and each is a receipt root of its own.
+    """
+
+    root = Path(run_root)
+    if stage is BookStage.TRANSLATE:
+        return ((book_translation_dir(root), False),)
+    if stage is BookStage.REVISE:
+        return ((book_review_dir(root), True),)
+    if stage is not BookStage.VISION_CORRECT:
+        return ()
+    corrective = root / BOOK_ROOT_DIRNAME / BOOK_VISION_CORRECTIVE_DIRNAME
+    roots: list[tuple[Path, bool]] = []
+    for page_dir in sorted(corrective.glob("page-[0-9][0-9][0-9][0-9]")):
+        semantic = page_dir / "semantic-review"
+        if not semantic.is_dir():
+            continue
+        roots.append((semantic, True))
+        roots.extend(
+            (verification, True)
+            for verification in sorted(semantic.glob("verification-*"))
+            if verification.is_dir()
+        )
+    return tuple(roots)
+
+
+def book_stage_receipts(
+    run_root: str | Path,
+    *,
+    stage: BookStage,
+    document_id: str,
+    manifest: BookBatchManifest | None = None,
+    pages: Sequence[int] | None = None,
+) -> BookReceipts:
+    """Reconstruct one stage's canonical receipts from persisted evidence.
+
+    Each page contributes settled evidence from exactly one source: a page
+    artifact that verifies against this run contributes its own chunk evidence,
+    and a page without one contributes its standalone chunk artifacts. A page
+    is never counted from both, so a resumed run cannot bill the same response
+    twice.
+
+    Failed-call receipts are always read. A billed response that strict
+    validation rejected is spend that a later successful retry never refunds,
+    so a settled page must not hide it.
+    """
+
+    wanted = None if pages is None else set(pages)
+    digests = {} if manifest is None else _manifest_page_digests(run_root, manifest)
+    collected: dict[tuple[BookStage, str, str | None], BookCallReceipt] = {}
+    rejected = 0
+    for directory, review_shaped in book_receipt_roots(run_root, stage):
+        page_suffix = _REVIEW_PAGE_SUFFIX if review_shaped else _TRANSLATION_PAGE_SUFFIX
+        for page_index in _receipt_page_indexes(directory, page_suffix):
+            if wanted is not None and page_index not in wanted:
+                continue
+            label = f"p{page_index + 1:04d}"
+            chunk_dir = directory / BOOK_CHUNK_DIRNAME / label
+            page_receipts = _page_evidence_receipts(
+                directory / f"{label}{page_suffix}",
+                stage=stage,
+                page_index=page_index,
+                document_id=document_id,
+                review_shaped=review_shaped,
+                expected_sha256=digests.get(page_index),
+            )
+            if page_receipts is None:
+                page_receipts, misfiled = _chunk_artifact_receipts(
+                    chunk_dir,
+                    stage=stage,
+                    page_index=page_index,
+                    document_id=document_id,
+                    review_shaped=review_shaped,
+                )
+                rejected += misfiled
+            failed, misfiled = _failed_call_receipts(
+                chunk_dir,
+                stage=stage,
+                page_index=page_index,
+                document_id=document_id,
+                review_shaped=review_shaped,
+            )
+            rejected += misfiled
+            for receipt in (*page_receipts, *failed):
+                counted = collected.get(receipt.identity)
+                if counted is None:
+                    collected[receipt.identity] = receipt
+                elif counted.contradicts(receipt):
+                    rejected += 1
+    return BookReceipts(
+        receipts=tuple(
+            sorted(
+                collected.values(),
+                key=lambda receipt: (
+                    receipt.page_index,
+                    receipt.chunk_index,
+                    receipt.outcome == "failed",
+                    receipt.attempt or 0,
+                    receipt.response_id or "",
+                ),
+            )
+        ),
+        rejected=rejected,
+    )
+
+
+def book_run_receipts(
+    run_root: str | Path,
+    *,
+    document_id: str,
+    manifests: Sequence[BookBatchManifest | None] = (),
+) -> BookReceipts:
+    """Reconstruct every stage's receipts as one canonical, deduplicated set.
+
+    `manifests` are optional verification evidence: when a batch manifest
+    records a page's artifact digest, only that exact artifact may contribute
+    page evidence. Missing manifests never hide a paid response, because the
+    persisted chunk artifacts remain the fallback source.
+    """
+
+    by_stage = {
+        manifest.stage: manifest for manifest in manifests if manifest is not None
+    }
+    receipts: list[BookCallReceipt] = []
+    rejected = 0
+    for stage in RECEIPT_STAGES:
+        stage_receipts = book_stage_receipts(
+            run_root,
+            stage=stage,
+            document_id=document_id,
+            manifest=by_stage.get(stage),
+        )
+        receipts.extend(stage_receipts.receipts)
+        rejected += stage_receipts.rejected
+    return BookReceipts(receipts=tuple(receipts), rejected=rejected)
+
+
+def _manifest_page_digests(
+    run_root: str | Path, manifest: BookBatchManifest
+) -> dict[int, str]:
+    """Return the artifact digest a manifest requires for each settled page."""
+
+    root = Path(run_root)
+    digests: dict[int, str] = {}
+    for page in manifest.pages:
+        candidate = root.joinpath(*PurePosixPath(page.artifact).parts)
+        label = f"p{page.page_index + 1:04d}"
+        if candidate.name.startswith(label):
+            digests[page.page_index] = page.artifact_sha256
+    return digests
+
+
+def _receipt_page_indexes(directory: Path, page_suffix: str) -> list[int]:
+    """Return every page a directory holds a page artifact or chunk dir for."""
+
+    indexes: set[int] = set()
+    if directory.is_dir():
+        for path in directory.glob(f"{_PAGE_DIR_GLOB}{page_suffix}"):
+            index = _page_label_index(path.name)
+            if index is not None:
+                indexes.add(index)
+    chunk_root = directory / BOOK_CHUNK_DIRNAME
+    if chunk_root.is_dir():
+        for path in chunk_root.glob(_PAGE_DIR_GLOB):
+            index = _page_label_index(path.name)
+            if index is not None and path.is_dir():
+                indexes.add(index)
+    return sorted(indexes)
+
+
+def _page_label_index(name: str) -> int | None:
+    """Return the zero-based page index a `pNNNN` label names."""
+
+    digits = name[1:5]
+    if not name.startswith("p") or not digits.isdigit() or int(digits) < 1:
+        return None
+    return int(digits) - 1
+
+
+def _page_evidence_receipts(
+    path: Path,
+    *,
+    stage: BookStage,
+    page_index: int,
+    document_id: str,
+    review_shaped: bool,
+    expected_sha256: str | None,
+) -> list[BookCallReceipt] | None:
+    """Return one settled page artifact's receipts, or None when unverified."""
+
+    if not path.is_file():
+        return None
+    try:
+        if expected_sha256 is not None and sha256_file(path) != expected_sha256:
+            return None
+        artifact: TranslationReviewArtifact | TranslationArtifact = (
+            read_translation_review_artifact(path)
+            if review_shaped
+            else read_translation_artifact(path)
+        )
+    except (OSError, ValueError):
+        return None
+    if artifact.document_id != document_id or artifact.page_index != page_index:
+        return None
+    if isinstance(artifact, TranslationReviewArtifact):
+        return [
+            BookCallReceipt(
+                stage=stage,
+                page_index=page_index,
+                chunk_index=chunk.chunk_index,
+                chunk_count=chunk.chunk_count,
+                request_sha256=chunk.chunk_request_sha256,
+                source="page_evidence",
+                response_id=chunk.response_id,
+                usage=chunk.usage,
+                measured_cost=chunk.cost,
+                estimated_cost=chunk.estimated_cost,
+            )
+            for chunk in artifact.chunks
+        ]
+    if artifact.chunk_evidence:
+        return [
+            BookCallReceipt(
+                stage=stage,
+                page_index=page_index,
+                chunk_index=chunk.chunk_index,
+                chunk_count=chunk.chunk_count,
+                request_sha256=chunk.request_sha256,
+                source="page_evidence",
+                response_id=chunk.response_id,
+                usage=chunk.usage,
+                measured_cost=chunk.cost,
+                estimated_cost=chunk.estimated_cost,
+            )
+            for chunk in artifact.chunk_evidence
+        ]
+    # A translation persisted before per-chunk evidence existed still proves one
+    # paid page request, keyed by the page request digest it recorded.
+    return [
+        BookCallReceipt(
+            stage=stage,
+            page_index=page_index,
+            chunk_index=0,
+            chunk_count=1,
+            request_sha256=artifact.request_sha256,
+            source="page_evidence",
+            response_id=artifact.result.response_id,
+            usage=artifact.result.usage,
+            measured_cost=artifact.result.cost,
+            estimated_cost=None,
+        )
+    ]
+
+
+def _chunk_artifact_receipts(
+    chunk_dir: Path,
+    *,
+    stage: BookStage,
+    page_index: int,
+    document_id: str,
+    review_shaped: bool,
+) -> tuple[list[BookCallReceipt], int]:
+    """Return one page's standalone chunk receipts and its rejected candidates."""
+
+    if not chunk_dir.is_dir():
+        return [], 0
+    suffix = _REVIEW_CHUNK_SUFFIX if review_shaped else _TRANSLATION_CHUNK_SUFFIX
+    receipts: list[BookCallReceipt] = []
+    rejected = 0
+    for path in sorted(chunk_dir.glob(f"{_CHUNK_GLOB}{suffix}")):
+        expected_index = int(path.name[1:5]) - 1
+        try:
+            if review_shaped:
+                chunk = read_translation_review_chunk_artifact(path)
+                request_sha256 = chunk.chunk_request_sha256
+                estimated_cost: float | None = chunk.estimated_cost
+            else:
+                chunk = read_translation_chunk_artifact(path)
+                request_sha256 = chunk.request_sha256
+                estimated_cost = chunk.estimated_cost
+        except (OSError, ValueError):
+            rejected += 1
+            continue
+        if (
+            chunk.document_id != document_id
+            or chunk.page_index != page_index
+            or chunk.chunk_index != expected_index
+        ):
+            rejected += 1
+            continue
+        receipts.append(
+            BookCallReceipt(
+                stage=stage,
+                page_index=page_index,
+                chunk_index=chunk.chunk_index,
+                chunk_count=chunk.chunk_count,
+                request_sha256=request_sha256,
+                source="chunk_artifact",
+                response_id=chunk.result.response_id,
+                usage=chunk.result.usage,
+                measured_cost=chunk.result.cost,
+                estimated_cost=estimated_cost,
+            )
+        )
+    return receipts, rejected
+
+
+def _failed_call_receipts(
+    chunk_dir: Path,
+    *,
+    stage: BookStage,
+    page_index: int,
+    document_id: str,
+    review_shaped: bool,
+) -> tuple[list[BookCallReceipt], int]:
+    """Return one page's billed-but-rejected receipts and its rejected candidates.
+
+    A failed call is filed by the dispatch that paid for it, so it belongs to
+    the receipt root it sits under. `kind` is checked against that root's
+    dispatch shape, which catches a misfiled artifact without asking the
+    adapter to know a pipeline stage it never sees.
+    """
+
+    if not chunk_dir.is_dir():
+        return [], 0
+    expected_kind = "review" if review_shaped else "translation"
+    receipts: list[BookCallReceipt] = []
+    rejected = 0
+    for path in sorted(chunk_dir.glob(FAILED_CALL_GLOB)):
+        expected_index = int(path.name[1:5]) - 1
+        try:
+            artifact = read_failed_call_artifact(path)
+        except (OSError, ValueError):
+            rejected += 1
+            continue
+        if (
+            artifact.kind != expected_kind
+            or artifact.document_id != document_id
+            or artifact.page_index != page_index
+            or artifact.chunk_index != expected_index
+        ):
+            rejected += 1
+            continue
+        billed = artifact.failure.billed
+        receipts.append(
+            BookCallReceipt(
+                stage=stage,
+                page_index=page_index,
+                chunk_index=artifact.chunk_index,
+                chunk_count=artifact.chunk_count,
+                request_sha256=artifact.request_sha256,
+                source="failed_call",
+                outcome="failed",
+                response_id=billed.response_id,
+                attempt=artifact.attempt,
+                usage=billed.usage,
+                measured_cost=billed.cost,
+                estimated_cost=billed.estimated_cost,
+            )
+        )
+    return receipts, rejected
 
 
 # --------------------------------------------------------------------------- #
@@ -1153,22 +1798,47 @@ class _BatchOutcome:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _BatchEpochOutcome:
+    """The shared result produced for one scheduler attempt epoch."""
+
+    attempt: int
+    outcome: _BatchOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class _CorrectiveReview:
+    """The exact semantic artifacts the corrective stage binds for one page."""
+
+    semantic_review: Path
+    revision: Path
+    reviewed_translation: Path
+    scorecard: Path
+    needs_review: int
+
+
 def _retryable_error(error: BaseException) -> bool:
-    """Report whether an adapter failure can change on the next model call."""
+    """Report whether a transient provider/model response merits another epoch."""
 
     if isinstance(error, TranslationPacketError):
         failures = error.page_failures
         return bool(failures) and all(
             _retryable_error(failure) for _, failure in failures
         )
-    if isinstance(error, TranslationLengthError):
+    if isinstance(error, TranslationFallbackError):
+        return _retryable_error(error.primary_error)
+    if isinstance(error, TranslationTransientProviderError):
         return True
     if isinstance(error, TranslationSchemaError):
         return error.model_response
+    if isinstance(error, TranslationRouteUnavailableError):
+        return True
     if isinstance(error, TranslationHTTPError):
-        status = error.status_code
-        return status in _RETRYABLE_HTTP_STATUS or 500 <= status < 600
-    return isinstance(error, TranslationTransportError)
+        return (
+            error.status_code in {408, 409, 425, 429}
+            or 500 <= error.status_code <= 599
+        )
+    return False
 
 
 def _detail(error: BaseException) -> str:
@@ -1250,9 +1920,9 @@ class BookStageWorker:
         self._backend: OCRBackend | None = None
         self._backend_lock = threading.Lock()
         self._render_lock = threading.Lock()
-        self._translation: _BatchOutcome | None = None
+        self._translation: _BatchEpochOutcome | None = None
         self._translation_lock = threading.Lock()
-        self._review: _BatchOutcome | None = None
+        self._review: _BatchEpochOutcome | None = None
         self._review_lock = threading.Lock()
 
     # -- dispatch ---------------------------------------------------------- #
@@ -1494,12 +2164,20 @@ class BookStageWorker:
 
     def _translate(self, task: StageTask) -> StageOutcome:
         with self._translation_lock:
-            if self._translation is None:
+            cached = self._translation
+            if cached is None or (
+                cached.outcome.retryable
+                and cached.attempt < task.attempt <= self._config.max_attempts
+            ):
                 # The stop signal is observed inside the batch lock, so a page
                 # waiting for the shared batch never starts a new one either.
                 self._raise_if_cancelled("the whole-book translation batch")
-                self._translation = self._run_translation_batch()
-        return self._translation.outcome_for(task.page_index, BookStage.TRANSLATE)
+                cached = _BatchEpochOutcome(
+                    attempt=task.attempt,
+                    outcome=self._run_translation_batch(),
+                )
+                self._translation = cached
+        return cached.outcome.outcome_for(task.page_index, BookStage.TRANSLATE)
 
     def _translation_targets(self) -> list[int]:
         """Return every selected page whose OCR is on disk, in source order."""
@@ -1568,10 +2246,17 @@ class BookStageWorker:
                 fallback_price_policy=self._config.fallback_price_policy,
                 cancellation=self._cancellation,
             )
-        except FullBookCancelled:
+        except FullBookCancelled as stop:
             # The inner dispatcher stopped between requests. Every settled page
             # artifact and chunk cache entry it already wrote stays on disk, so
-            # this batch is retried from that persisted evidence on resume.
+            # this batch is retried from that persisted evidence on resume, and
+            # the paid responses it already produced are recorded now.
+            self._write_batch_manifest(
+                stage=BookStage.TRANSLATE,
+                requested=targets,
+                pages=[record for record, _ in self._recover_translations(targets)],
+                failure=stop,
+            )
             raise
         except Exception as error:  # noqa: BLE001 - persist evidence, then report
             recovered = self._recover_translations(targets)
@@ -1701,10 +2386,18 @@ class BookStageWorker:
 
     def _revise(self, task: StageTask) -> StageOutcome:
         with self._review_lock:
-            if self._review is None:
+            cached = self._review
+            if cached is None or (
+                cached.outcome.retryable
+                and cached.attempt < task.attempt <= self._config.max_attempts
+            ):
                 self._raise_if_cancelled("the whole-book semantic review batch")
-                self._review = self._run_review_batch()
-        return self._review.outcome_for(task.page_index, BookStage.REVISE)
+                cached = _BatchEpochOutcome(
+                    attempt=task.attempt,
+                    outcome=self._run_review_batch(),
+                )
+                self._review = cached
+        return cached.outcome.outcome_for(task.page_index, BookStage.REVISE)
 
     def _review_targets(self) -> list[int]:
         targets: list[int] = []
@@ -1766,8 +2459,15 @@ class BookStageWorker:
                 price_policy=self._config.review_price_policy,
                 cancellation=self._cancellation,
             )
-        except FullBookCancelled:
-            # Reviewed pages and cached chunks already persisted stay reusable.
+        except FullBookCancelled as stop:
+            # Reviewed pages and cached chunks already persisted stay reusable,
+            # and the review responses already paid for are recorded now.
+            self._write_batch_manifest(
+                stage=BookStage.REVISE,
+                requested=targets,
+                pages=[record for record, _ in self._recover_reviews(targets)],
+                failure=stop,
+            )
             raise
         except Exception as error:  # noqa: BLE001 - persist evidence, then report
             recovered = self._recover_reviews(targets)
@@ -1881,6 +2581,15 @@ class BookStageWorker:
     # -- opt-in crop-vision correction --------------------------------------- #
 
     def _vision_correct(self, task: StageTask) -> StageOutcome:
+        """Correct one page's review-blocked ambiguity from bounded crop vision.
+
+        The corrective re-review is a page-local model call. When its response
+        exhausts this stage's bounded attempts against strict validation, the
+        page becomes a persisted review blocker that retains the reviewed
+        artifacts it started from and names the exact rejection, rather than a
+        failure that discards a whole book run's other settled pages.
+        """
+
         config = self._config.vision_corrective
         if config is None:
             raise BookWorkflowError(
@@ -1939,9 +2648,18 @@ class BookStageWorker:
             if report.requested_region_ids
             else {}
         )
+        # The semantic review that blocked this page stays authoritative until a
+        # validated re-review supersedes it, so a rejected corrective response
+        # never discards reviewed source text.
+        settled = _CorrectiveReview(
+            semantic_review=paths.review_json,
+            revision=paths.revision_json,
+            reviewed_translation=paths.reviewed_translation_json,
+            scorecard=paths.scorecard_json,
+            needs_review=len(unresolved),
+        )
+        rejected: str | None = None
         translation_input = paths.reviewed_translation_json
-        page = None
-        final_output_dir = paths.vision_semantic_dir
         for attempt in range(2):
             output_dir = (
                 paths.vision_semantic_dir
@@ -1952,64 +2670,83 @@ class BookStageWorker:
                 f"page {task.page_index + 1} corrective semantic re-review "
                 f"attempt {attempt + 1}"
             )
-            reviewed = self._review_with_vision(
-                [paths.ocr_json],
-                [translation_input],
-                output_dir=output_dir,
-                glossary=self._bound_glossary,
-                model=self._config.review_model,
-                context_ocr_paths=self._review_context([task.page_index]),
-                prompt_version=self._config.review_prompt_version,
-                zdr=self._config.zdr,
-                max_output_tokens=self._config.effective_review_max_output_tokens,
-                reasoning=self._config.review_reasoning,
-                request_context_limit_tokens=(
-                    self._config.review_request_context_limit_tokens
-                ),
-                max_api_concurrency=self._config.max_api_concurrency,
-                max_regions_per_review_request=(
-                    self._config.max_regions_per_review_request
-                ),
-                allow_unpriced_model=self._config.allow_unpriced_model,
-                price_policy=self._config.review_price_policy,
-                vision_evidence_paths=vision_evidence_paths,
-                cancellation=self._cancellation,
-            )
+            try:
+                reviewed = self._review_with_vision(
+                    [paths.ocr_json],
+                    [translation_input],
+                    output_dir=output_dir,
+                    glossary=self._bound_glossary,
+                    model=self._config.review_model,
+                    context_ocr_paths=self._review_context([task.page_index]),
+                    prompt_version=self._config.review_prompt_version,
+                    zdr=self._config.zdr,
+                    max_output_tokens=self._config.effective_review_max_output_tokens,
+                    reasoning=self._config.review_reasoning,
+                    request_context_limit_tokens=(
+                        self._config.review_request_context_limit_tokens
+                    ),
+                    max_api_concurrency=self._config.max_api_concurrency,
+                    max_regions_per_review_request=(
+                        self._config.max_regions_per_review_request
+                    ),
+                    allow_unpriced_model=self._config.allow_unpriced_model,
+                    price_policy=self._config.review_price_policy,
+                    vision_evidence_paths=vision_evidence_paths,
+                    cancellation=self._cancellation,
+                )
+            except TranslationSchemaError as error:
+                if not error.model_response or task.attempt < task.spec.max_attempts:
+                    # A bounded attempt remains, or the rejection is an invariant
+                    # over already-persisted evidence rather than one provider
+                    # response. Neither is this page's editorial blocker.
+                    raise
+                rejected = _detail(error)
+                break
             page = next(
                 (item for item in reviewed.pages if item.page_index == task.page_index),
                 None,
             )
-            final_output_dir = output_dir
             if page is None:
                 raise BookWorkflowError(
                     "corrective semantic review produced no page artifact"
                 )
+            settled = _CorrectiveReview(
+                semantic_review=output_dir / page.review_path,
+                revision=output_dir / page.revision_path,
+                reviewed_translation=output_dir / page.reviewed_translation_path,
+                scorecard=output_dir / page.scorecard_path,
+                needs_review=page.needs_review,
+            )
             if page.needs_review == 0:
                 break
-            translation_input = output_dir / page.reviewed_translation_path
-        if page is None:
-            raise BookWorkflowError(
-                "corrective semantic review produced no page artifact"
-            )
-        review_path = final_output_dir / page.review_path
-        revision_path = final_output_dir / page.revision_path
-        reviewed_translation_path = final_output_dir / page.reviewed_translation_path
-        scorecard_path = final_output_dir / page.scorecard_path
+            translation_input = settled.reviewed_translation
         artifact = self._write_vision_stage_evidence(
             paths,
             task.page_index,
-            semantic_review=review_path,
-            revision=revision_path,
-            reviewed_translation=reviewed_translation_path,
-            scorecard=scorecard_path,
-            needs_review=page.needs_review,
+            semantic_review=settled.semantic_review,
+            revision=settled.revision,
+            reviewed_translation=settled.reviewed_translation,
+            scorecard=settled.scorecard,
+            needs_review=settled.needs_review,
         )
-        if page.needs_review:
+        if rejected is not None:
             return StageOutcome(
                 status=StageOutcomeStatus.NEEDS_REVIEW,
                 output_artifact=artifact,
                 detail=(
-                    f"{page.needs_review} region(s) remain unresolved after "
+                    "corrective semantic re-review exhausted "
+                    f"{task.attempt} bounded attempt(s) without a valid model "
+                    f"response; {settled.needs_review} region(s) remain "
+                    "unresolved in the retained semantic review: "
+                    f"{rejected}"
+                ),
+            )
+        if settled.needs_review:
+            return StageOutcome(
+                status=StageOutcomeStatus.NEEDS_REVIEW,
+                output_artifact=artifact,
+                detail=(
+                    f"{settled.needs_review} region(s) remain unresolved after "
                     + (
                         "vision-informed semantic review"
                         if report.requested_region_ids
@@ -2212,7 +2949,14 @@ class BookStageWorker:
         actual_cost: float | None = None,
         failure: BaseException | None = None,
     ) -> Path:
-        """Persist one batch's aggregate cost and disposition evidence."""
+        """Persist one batch's aggregate cost, receipts, and disposition.
+
+        Every write reconstructs the receipts the requested pages can prove, so
+        a failed or cooperatively stopped batch persists the paid responses it
+        already produced instead of leaving them invisible. A batch that could
+        not report its own aggregate cost adopts the receipt-backed sums, which
+        include any request an earlier attempt of the same batch paid for.
+        """
 
         if stage is BookStage.TRANSLATE:
             directory = book_translation_dir(self._root)
@@ -2230,6 +2974,13 @@ class BookStageWorker:
         else:
             status = "partial" if pages else "failed"
             failures = _batch_failures(failure)
+        receipts = book_stage_receipts(
+            self._root,
+            stage=stage,
+            document_id=self._spec.document_id,
+            pages=requested,
+        )
+        totals = receipts.totals()
         manifest = BookBatchManifest(
             stage=stage,
             status=status,
@@ -2248,8 +2999,23 @@ class BookStageWorker:
                 else sum(1 for page in pages if page.cache_hit)
             ),
             needs_review=sum(page.needs_review or 0 for page in pages),
-            estimated_cost=estimated_cost,
-            actual_cost=actual_cost,
+            estimated_cost=(
+                estimated_cost
+                if estimated_cost is not None
+                else _recorded_cost(
+                    totals.estimated_cost,
+                    totals.receipts - totals.unestimated_receipts,
+                )
+            ),
+            actual_cost=(
+                actual_cost
+                if actual_cost is not None
+                else _recorded_cost(
+                    totals.measured_cost,
+                    totals.receipts - totals.unpriced_receipts,
+                )
+            ),
+            receipts=receipts.receipts,
             failures=failures,
         )
         path = directory / name
@@ -2257,7 +3023,27 @@ class BookStageWorker:
         return path
 
 
+def _recorded_cost(total: float, counted: int) -> float | None:
+    """Return a receipt-backed cost, or None when nothing recorded one."""
+
+    return None if counted <= 0 else total
+
+
+def _stop_failure(stop: FullBookCancelled) -> BookBatchFailure:
+    """Describe why a stopped batch is incomplete without calling it a failure."""
+
+    return BookBatchFailure(
+        error_type=type(stop).__name__,
+        detail=_detail(stop),
+        # A cooperative stop is resumed, not repaired: the persisted chunk
+        # evidence below is exactly what the next attempt reuses.
+        retryable=True,
+    )
+
+
 def _batch_failures(error: BaseException) -> tuple[BookBatchFailure, ...]:
+    if isinstance(error, FullBookCancelled):
+        return (_stop_failure(error),)
     if isinstance(error, TranslationPacketError) and error.page_failures:
         return tuple(
             BookBatchFailure(

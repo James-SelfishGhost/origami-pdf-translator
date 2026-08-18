@@ -73,6 +73,11 @@ REVIEWER = TranslatorProvenance(
 )
 
 
+class _NoBilledReviewCalls:
+    def drain_billed_failures(self) -> tuple[object, ...]:
+        return ()
+
+
 def _ocr_page(page_index: int, texts: Sequence[str]) -> OCRPage:
     return OCRPage(
         document_id=DOCUMENT_ID,
@@ -300,7 +305,7 @@ def _install_reviewer(
 ) -> _Recorder:
     recorder = _Recorder()
 
-    class FakeReviewer:
+    class FakeReviewer(_NoBilledReviewCalls):
         def __init__(self, **_: object) -> None:
             with recorder.lock:
                 recorder.instances += 1
@@ -1225,7 +1230,7 @@ def test_review_chunks_nineteen_regions_with_full_context_and_exact_evidence(
     following_ocr, _ = _write_page(tmp_path, 2, ("次の手順",))
     requests: list[TranslationReviewRequest] = []
 
-    class ChunkReviewer:
+    class ChunkReviewer(_NoBilledReviewCalls):
         def __init__(self, **_: object) -> None:
             pass
 
@@ -1328,7 +1333,7 @@ def test_review_persists_completed_chunks_and_resumes_only_the_missing_chunk(
     reviewed_first_ids: list[str] = []
     fail_last_chunk = True
 
-    class LateFailureReviewer:
+    class LateFailureReviewer(_NoBilledReviewCalls):
         def __init__(self, **_: object) -> None:
             pass
 
@@ -1404,7 +1409,7 @@ def test_review_rejects_missing_or_duplicate_chunk_outcomes(
         tmp_path, 0, ("一つ目を折る", "二つ目を折る")
     )
 
-    class MalformedReviewer:
+    class MalformedReviewer(_NoBilledReviewCalls):
         def __init__(self, **_: object) -> None:
             pass
 

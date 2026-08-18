@@ -5,6 +5,8 @@ const asArray = (value) => Array.isArray(value) ? value : [];
 const clone = (value) => value == null ? value : JSON.parse(JSON.stringify(value));
 const POLL_MS = 2000;
 const MAX_RECONNECT_MS = 10000;
+// The persisted page states Run attention must explain, most urgent first.
+const ATTENTION_ISSUE_STATES = ['failed', 'needs_review'];
 
 const state = {
   app: null,
@@ -23,7 +25,8 @@ const state = {
   updatingForm: false,
   stageDraft: null,
   announcedWarnings: new Set(),
-  attentionFailureSignature: null,
+  attentionIssueSignature: null,
+  receiptSignature: null,
 };
 
 const stageFields = {
@@ -44,6 +47,14 @@ const stageFields = {
     context: ['workflow.translation_request_context_limit_tokens'],
     output: ['workflow.translation_max_output_tokens'],
     reasoning: ['workflow.translation_reasoning'],
+  },
+};
+
+const projectModelProfiles = {
+  'deepseek/deepseek-v4-flash-0731': {
+    maxOutputTokens: 8192,
+    reasoning: { mode: 'effort', effort: 'low', max_tokens: null },
+    note: 'Project compatibility profile: selecting this model sets 8,192 output tokens and low reasoning; saved settings are not changed on load.',
   },
 };
 
@@ -124,8 +135,12 @@ function formatNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? new Intl.NumberFormat().format(value) : 'Unknown';
 }
 
-function formatCost(value) {
-  return typeof value === 'number' && Number.isFinite(value) ? `$${value.toFixed(value < 1 ? 4 : 2)}` : 'Unknown';
+function formatExactCost(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'Unknown';
+  if (value === 0) return '$0';
+  // Measured OpenRouter cost is compared against a per-call spending rule, so
+  // it is shown at full persisted precision instead of a rounded headline.
+  return `$${value.toFixed(9).replace(/0+$/, '').replace(/\.$/, '')}`;
 }
 
 function formatElapsed(value) {
@@ -499,32 +514,71 @@ function currentProgressWork(progress, entries, documents) {
   return runningStage ? runningStage.label || humanize(runningStage.stage || runningStage.name) : 'None';
 }
 
-function pageFailureGroups(progress) {
+function pageIssueGroups(progress) {
   const grouped = new Map();
   asArray(progress.pages).forEach((page, fallback) => {
-    if (pageState(page) !== 'failed') return;
-    const detail = typeof page.detail === 'string' && page.detail
-      ? page.detail
-      : 'No failure detail was recorded.';
-    if (!grouped.has(detail)) grouped.set(detail, { detail, pages: new Set(), stages: new Set() });
-    const group = grouped.get(detail);
+    const status = pageState(page);
+    if (!ATTENTION_ISSUE_STATES.includes(status)) return;
+    const recorded = typeof page.detail === 'string' ? page.detail.trim() : '';
+    const detail = recorded
+      || (status === 'failed' ? 'No failure detail was recorded.' : 'No review detail was recorded.');
+    const key = `${status}\u0000${detail}`;
+    if (!grouped.has(key)) grouped.set(key, { state: status, detail, pages: new Set(), stages: new Set(), labels: new Set() });
+    const group = grouped.get(key);
     const index = pageIndex(page, fallback);
     if (Number.isSafeInteger(index)) group.pages.add(index);
     if (page.stage) group.stages.add(page.stage);
+    if (page.label) group.labels.add(page.label);
   });
-  return [...grouped.values()].map((group) => ({
-    detail: group.detail,
-    pages: [...group.pages].sort((left, right) => left - right),
-    stages: [...group.stages],
-  }));
+  return [...grouped.values()]
+    .map((group) => ({
+      state: group.state,
+      detail: group.detail,
+      pages: [...group.pages].sort((left, right) => left - right),
+      stages: [...group.stages],
+      labels: [...group.labels].sort(),
+    }))
+    .sort((left, right) => ATTENTION_ISSUE_STATES.indexOf(left.state) - ATTENTION_ISSUE_STATES.indexOf(right.state)
+      || left.pages[0] - right.pages[0]);
+}
+
+function attentionIssuePageCount(groups, issueState) {
+  return groups.reduce((total, group) => total + (group.state === issueState ? group.pages.length : 0), 0);
+}
+
+function attentionIssueSummary(failed, reviews, active) {
+  const parts = [];
+  if (failed) parts.push(`${failed} ${active ? 'prior ' : ''}page failure${failed === 1 ? '' : 's'}`);
+  if (reviews) parts.push(`${reviews} page${reviews === 1 ? '' : 's'} needing review`);
+  return parts.join(' · ');
+}
+
+function attentionIssueRow(group, entries, documents) {
+  const item = document.createElement('li');
+  const affected = document.createElement('p');
+  const detail = document.createElement('p');
+  const stages = [...new Set(group.stages.map((stage) => progressStageLabel(stage, entries, documents)))];
+  const scope = group.labels.length === 1 && group.labels[0] === 'prerequisite' ? ' · prerequisite' : '';
+  item.dataset.state = group.state;
+  affected.className = 'attention-issue-pages';
+  detail.className = 'attention-issue-detail';
+  text(
+    affected,
+    `${group.state === 'failed' ? 'Failed' : 'Needs review'} · ${group.pages.length === 1 ? 'page' : 'pages'} `
+    + `${formatPageRanges(group.pages)}${stages.length ? ` · ${stages.join(', ')}` : ''}${scope}`,
+  );
+  text(detail, group.detail);
+  item.append(affected, detail);
+  return item;
 }
 
 function renderRunAttention(progress, entries, documents, overall) {
   const job = progress.job || {};
   const jobState = String(job.state || overall || 'unknown');
   const active = ['starting', 'running', 'stopping'].includes(jobState);
-  const failureGroups = pageFailureGroups(progress);
-  const failedPageCount = failureGroups.reduce((total, group) => total + group.pages.length, 0);
+  const issueGroups = pageIssueGroups(progress);
+  const failedPageCount = attentionIssuePageCount(issueGroups, 'failed');
+  const reviewPageCount = attentionIssuePageCount(issueGroups, 'needs_review');
   const hasFailures = failedPageCount > 0;
   const attention = $('run-attention');
   const attentionState = active && hasFailures ? 'running-with-failures' : jobState;
@@ -536,9 +590,10 @@ function renderRunAttention(progress, entries, documents, overall) {
   if (active && hasFailures) title = 'Active work with prior failures';
   else if (active) title = 'Active work';
   else if (hasFailures) title = 'Page failures need attention';
+  else if (jobState.startsWith('blocked')) title = 'Run blocked';
+  else if (reviewPageCount) title = 'Pages need review';
   else if (['complete', 'accepted'].includes(jobState)) title = 'Run complete';
   else if (jobState === 'stopped') title = 'Run paused';
-  else if (jobState.startsWith('blocked')) title = 'Run blocked';
   else if (jobState === 'ready') title = 'Ready to start';
   textIfChanged($('attention-title'), title);
   textIfChanged($('attention-message'), job.message || 'No job message recorded.');
@@ -551,35 +606,24 @@ function renderRunAttention(progress, entries, documents, overall) {
   const parsedUpdatedAt = new Date(updatedAt);
   updated.dateTime = updatedAt && Number.isFinite(parsedUpdatedAt.getTime()) ? parsedUpdatedAt.toISOString() : '';
 
-  const failureHost = $('attention-failures');
-  const failureList = $('attention-failure-list');
-  show(failureHost, hasFailures);
-  if (!hasFailures) {
-    if (state.attentionFailureSignature !== null) failureList.replaceChildren();
-    state.attentionFailureSignature = null;
+  const issueHost = $('attention-issues');
+  const issueList = $('attention-issue-list');
+  show(issueHost, issueGroups.length > 0);
+  if (!issueGroups.length) {
+    if (state.attentionIssueSignature !== null) issueList.replaceChildren();
+    state.attentionIssueSignature = null;
     return;
   }
 
   textIfChanged(
-    $('attention-failures-title'),
-    `${failedPageCount} ${active ? 'prior ' : ''}page failure${failedPageCount === 1 ? '' : 's'}`,
+    $('attention-issues-title'),
+    attentionIssueSummary(failedPageCount, reviewPageCount, active),
   );
-  const signature = JSON.stringify(failureGroups);
-  if (state.attentionFailureSignature === signature) return;
-  failureList.replaceChildren();
-  failureGroups.forEach((group) => {
-    const item = document.createElement('li');
-    const affected = document.createElement('p');
-    const detail = document.createElement('p');
-    const stages = [...new Set(group.stages.map((stage) => progressStageLabel(stage, entries, documents)))];
-    affected.className = 'attention-failure-pages';
-    detail.className = 'attention-failure-detail';
-    text(affected, `Affected ${group.pages.length === 1 ? 'page' : 'pages'} ${formatPageRanges(group.pages)}${stages.length ? ` · ${stages.join(', ')}` : ''}`);
-    text(detail, group.detail);
-    item.append(affected, detail);
-    failureList.append(item);
-  });
-  state.attentionFailureSignature = signature;
+  const signature = JSON.stringify(issueGroups);
+  if (state.attentionIssueSignature === signature) return;
+  issueList.replaceChildren();
+  issueGroups.forEach((group) => issueList.append(attentionIssueRow(group, entries, documents)));
+  state.attentionIssueSignature = signature;
 }
 
 function renderProgress() {
@@ -608,20 +652,132 @@ function renderProgress() {
 
   renderRunAttention(progress, entries, documents, overall);
 
-  const metrics = progress.metrics || progress.summary || progress.totals || {};
-  const usage = progress.usage || metrics.usage || {};
+  const usage = progress.usage || {};
+  const totals = usage.totals || {};
   const activePage = asArray(progress.pages).find((page) => page.state === 'running');
-  const currentWork = progress.current_work || progress.current || activePage && `${activePage.stage || 'work'} · page ${activePage.page_index + 1}` || progress.job && progress.job.message || 'None';
+  const currentWork = progress.current_work || activePage && `${activePage.stage || 'work'} · page ${activePage.page_index + 1}` || progress.job && progress.job.message || 'None';
   text($('metric-current'), currentWork);
-  text($('metric-elapsed'), formatElapsed(usage.elapsed_seconds ?? progress.elapsed_seconds ?? metrics.elapsed_seconds ?? progress.elapsed));
-  text($('metric-retries'), formatNumber(usage.retries ?? metrics.retries ?? progress.retries));
-  text($('metric-cache'), formatNumber(usage.cache_hits ?? metrics.cache_hits ?? progress.cache_hits));
-  text($('metric-requests'), formatNumber(metrics.requests ?? usage.requests ?? progress.request_count));
-  const totalTokens = usage.total_tokens ?? metrics.total_tokens ?? progress.total_tokens;
-  text($('metric-tokens'), formatNumber(totalTokens));
-  const cost = usage.actual_cost ?? usage.measured_cost_usd ?? metrics.measured_cost_usd ?? progress.measured_cost_usd ?? usage.estimated_cost;
-  text($('metric-cost'), cost == null ? 'Unknown' : `${formatCost(cost)}${usage.actual_cost == null && usage.estimated_cost != null ? ' estimated' : ''}`);
+  text($('metric-elapsed'), formatElapsed(usage.elapsed_seconds));
+  text($('metric-retries'), formatNumber(usage.retries));
+  text($('metric-cache'), formatNumber(usage.cache_hits));
+  text($('metric-requests'), `${formatNumber(totals.requests)}${totals.unmetered_receipts ? ` · ${formatNumber(totals.unmetered_receipts)} unmetered` : ''}`);
+  text($('metric-receipts'), `${formatNumber(totals.receipts)}${totals.failed_receipts ? ` · ${formatNumber(totals.failed_receipts)} failed` : ''}${totals.rejected_receipts ? ` · ${formatNumber(totals.rejected_receipts)} rejected` : ''}`);
+  text($('metric-prompt-tokens'), formatNumber(totals.prompt_tokens));
+  text($('metric-completion-tokens'), formatNumber(totals.completion_tokens));
+  text($('metric-reasoning-tokens'), formatNumber(totals.reasoning_tokens));
+  text($('metric-tokens'), formatNumber(totals.total_tokens));
+  text($('metric-cost'), measuredCostText(totals));
+  text($('metric-max-call'), totals.max_receipt_cost == null ? 'None recorded' : formatExactCost(totals.max_receipt_cost));
+  text($('metric-max-price'), maxPriceText());
+  renderReceipts(usage, totals);
   text($('poll-status'), `Updated ${new Date().toLocaleTimeString()} · ${statusText(overall)}`);
+}
+
+function measuredCostText(totals) {
+  if (totals.receipts == null || totals.receipts === 0) return 'No paid call recorded';
+  const unpriced = totals.unpriced_receipts || 0;
+  const parts = [formatExactCost(totals.measured_cost)];
+  if (totals.failed_receipts) parts.push(`${formatExactCost(totals.failed_cost)} on ${formatNumber(totals.failed_receipts)} failed call(s)`);
+  if (unpriced) parts.push(`${formatNumber(unpriced)} call(s) unpriced`);
+  return parts.join(' · ');
+}
+
+function maxPriceText() {
+  if (!state.request) return 'Unknown until the saved request loads';
+  const configured = pricePolicies
+    .map(([label, path]) => {
+      const policy = getPath(state.request, path);
+      if (!policy) return null;
+      return `${label} prompt=${policy.input_usd_per_million_tokens}/M, completion=${policy.output_usd_per_million_tokens}/M`;
+    })
+    .filter(Boolean);
+  return configured.length ? configured.join(' · ') : 'not sent';
+}
+
+function receiptStageLabel(stage) {
+  const labels = { translate: 'Translate', revise: 'Review', vision_correct: 'Correct' };
+  return labels[stage] || humanize(stage);
+}
+
+function receiptSourceLabel(source) {
+  if (source === 'page_evidence') return 'Settled page';
+  if (source === 'failed_call') return 'Invalid response';
+  return 'Partial chunk';
+}
+
+function renderReceipts(usage, totals) {
+  const receipts = asArray(usage.receipts);
+  const table = $('receipts-table');
+  const body = $('receipts-body');
+  const foot = $('receipts-foot');
+  const counted = totals.receipts || 0;
+  show($('receipts-empty'), receipts.length === 0);
+  show(table, receipts.length > 0);
+  const stages = asArray(usage.stage_totals);
+  const note = receipts.length === 0
+    ? 'No paid response recorded yet.'
+    : `${formatNumber(counted)} paid call${counted === 1 ? '' : 's'} · ${formatNumber(totals.requests)} billed response${totals.requests === 1 ? '' : 's'} · ${measuredCostText(totals)}`;
+  textIfChanged($('receipts-note'), note);
+  textIfChanged(
+    $('receipts-caption'),
+    receipts.length < counted
+      ? `Persisted paid calls, most expensive first. Showing ${formatNumber(receipts.length)} of ${formatNumber(counted)}; every total above counts all of them.`
+      : 'Persisted paid calls, most expensive first. Every recorded call is listed.',
+  );
+  const signature = JSON.stringify([receipts, stages]);
+  if (state.receiptSignature === signature) return;
+  state.receiptSignature = signature;
+  body.replaceChildren();
+  receipts.forEach((receipt) => {
+    const row = document.createElement('tr');
+    const tokens = receipt.usage || {};
+    const cells = [
+      receiptStageLabel(receipt.stage),
+      formatNumber(receipt.page_index + 1),
+      receipt.chunk_count > 1 ? `${receipt.chunk_index + 1} of ${receipt.chunk_count}` : '1',
+      formatNumber(tokens.requests),
+      formatNumber(tokens.prompt_tokens),
+      formatNumber(tokens.completion_tokens),
+      formatNumber(tokens.reasoning_tokens),
+      receipt.measured_cost == null ? 'Not reported' : formatExactCost(receipt.measured_cost),
+      receipt.estimated_cost == null ? 'Not recorded' : formatExactCost(receipt.estimated_cost),
+      receiptSourceLabel(receipt.source),
+    ];
+    cells.forEach((value, column) => {
+      const cell = document.createElement(column === 0 ? 'th' : 'td');
+      if (column === 0) cell.scope = 'row';
+      text(cell, value);
+      row.append(cell);
+    });
+    row.dataset.stage = receipt.stage;
+    row.dataset.outcome = receipt.outcome || 'settled';
+    body.append(row);
+  });
+  foot.replaceChildren();
+  stages.forEach((entry) => {
+    const stageTotals = entry.totals || {};
+    const row = document.createElement('tr');
+    const header = document.createElement('th');
+    header.scope = 'row';
+    text(header, `${receiptStageLabel(entry.stage)} subtotal`);
+    row.append(header);
+    [
+      '',
+      '',
+      formatNumber(stageTotals.requests),
+      formatNumber(stageTotals.prompt_tokens),
+      formatNumber(stageTotals.completion_tokens),
+      formatNumber(stageTotals.reasoning_tokens),
+      formatExactCost(stageTotals.measured_cost),
+      stageTotals.unestimated_receipts === stageTotals.receipts ? 'Not recorded' : formatExactCost(stageTotals.estimated_cost),
+      `${formatNumber(stageTotals.receipts)} call(s)`,
+    ].forEach((value) => {
+      const cell = document.createElement('td');
+      text(cell, value);
+      row.append(cell);
+    });
+    foot.append(row);
+  });
 }
 
 function requestedSet() {
@@ -911,6 +1067,24 @@ function saveVisibleStageControls() {
   }
 }
 
+function projectModelProfile(stage) {
+  const config = ['translation', 'review'].includes(stage) ? stageFields[stage] : null;
+  if (!config || !state.request) return null;
+  const modelPath = firstExistingPath(state.request, config.model);
+  return modelPath ? projectModelProfiles[getPath(state.request, modelPath)] || null : null;
+}
+
+function applyProjectModelProfile(stage) {
+  const profile = projectModelProfile(stage);
+  if (!profile) return false;
+  const config = stageFields[stage];
+  const outputPath = firstExistingPath(state.request, config.output);
+  const reasoningPath = firstExistingPath(state.request, config.reasoning);
+  if (outputPath) setPath(state.request, outputPath, profile.maxOutputTokens);
+  if (reasoningPath) setPath(state.request, reasoningPath, { ...profile.reasoning });
+  return true;
+}
+
 function defaultVerifiedReasoning(capability) {
   if (!capability.available) return { mode: 'unavailable', effort: null, max_tokens: null };
   if (!capability.required && capability.defaultEnabled === false) return { mode: 'disabled', effort: null, max_tokens: null };
@@ -967,6 +1141,7 @@ function renderStageControls(stage = $('limit-stage').value) {
   const outputPath = firstExistingPath(state.request, config.output);
   const reasoningPath = firstExistingPath(state.request, config.reasoning);
   const metadata = modelMetadata(stage);
+  const profile = projectModelProfile(stage);
   const observedContext = metadata && metadata.capability_verified === true && Number(metadata.context_length_tokens);
   let adjustment = null;
 
@@ -1034,7 +1209,7 @@ function renderStageControls(stage = $('limit-stage').value) {
         : capability.required
           ? 'Model metadata requires reasoning; disabled mode is unavailable.'
           : 'Reasoning is sent only in the persisted stage request.');
-  text($('reasoning-note'), `${stage === 'fallback' ? 'Fallback shares translation limits and reasoning. ' : ''}${reasoningNote}`);
+  text($('reasoning-note'), `${stage === 'fallback' ? 'Fallback shares translation limits and reasoning. ' : ''}${profile ? `${profile.note} ` : ''}${reasoningNote}`);
 }
 
 function renderModelNotes() {
@@ -1311,8 +1486,7 @@ function applyJson() {
   }
 }
 
-async function saveRequest() {
-  if (!currentRunId()) return false;
+async function persistRequest() {
   clearError();
   try {
     const request = collectRequest();
@@ -1334,6 +1508,18 @@ async function saveRequest() {
   }
 }
 
+async function saveRequest() {
+  if (!currentRunId() || state.actionBusy) return false;
+  state.actionBusy = true;
+  renderRunHeader();
+  try {
+    return await persistRequest();
+  } finally {
+    state.actionBusy = false;
+    renderRunHeader();
+  }
+}
+
 async function runAction(action) {
   if (!currentRunId() || state.actionBusy) return;
   clearError();
@@ -1341,7 +1527,7 @@ async function runAction(action) {
   renderRunHeader();
   try {
     if (action === 'start' && state.requestDirty) {
-      const saved = await saveRequest();
+      const saved = await persistRequest();
       if (!saved) return;
     }
     const payload = await api(runApi(currentRunId(), `/${action}`), { method: 'POST' });
@@ -1474,6 +1660,10 @@ function bindEvents() {
     if (!path || (path !== 'workflow.zdr' && !path.endsWith('_model'))) return;
     saveVisibleStageControls();
     setPath(state.request, path, formValue(event.target, getPath(state.request, path)));
+    const stage = ['translation', 'review'].find((candidate) => stageFields[candidate].model.includes(path));
+    if (stage && applyProjectModelProfile(stage)) {
+      $('limit-stage').value = stage;
+    }
     renderModelNotes();
     renderStageControls();
   });

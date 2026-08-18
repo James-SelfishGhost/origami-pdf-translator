@@ -1632,9 +1632,9 @@ def run_book_command(
             "--max-attempts",
             min=1,
             max=MAX_STAGE_ATTEMPTS,
-            help="Bounded attempts per page-stage; defaults to one.",
+            help="Bounded attempts per page-stage; defaults to three.",
         ),
-    ] = 1,
+    ] = 3,
     allow_unpriced_model: Annotated[
         bool,
         typer.Option(

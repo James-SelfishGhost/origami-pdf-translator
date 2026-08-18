@@ -123,9 +123,10 @@ document-bound default automatically. An existing run-local glossary is never
 overwritten.
 
 The **Run attention** panel shows the active invocation, current stage and page,
-live elapsed time, and deduplicated persisted failure details. Restarting after
-a settings change resets only work classified as retryable or invalidated
-before dispatch, so old failures do not remain presented as current work.
+live elapsed time, and deduplicated persisted failure and needs-review details
+with the human page numbers each one affects. Restarting after a settings change
+resets only work classified as retryable or invalidated before dispatch, so old
+failures do not remain presented as current work.
 Context-fit failures name the exact output-token ceiling that can fit the
 configured model window.
 
@@ -142,12 +143,12 @@ printf 'OPENROUTER_API_KEY=replace-me\n' \
 ```
 
 Replace `replace-me` locally. The installer never logs or sends the key.
-Every translation, semantic-review, and fallback request sends a hard
-`provider.max_price` routing ceiling. The workbench exposes the exact
-USD-per-million input/output values under **Advanced settings → OpenRouter
-request price ceilings**. Project defaults are materialized into the persisted
-request instead of remaining hidden, and an explicit reviewed policy can
-override a pinned default.
+OpenRouter requests do not send an endpoint-price filter by default. The
+workbench exposes optional reviewed USD-per-million ceilings under **Advanced
+settings → Optional OpenRouter price ceilings**; enabling one sends
+`provider.max_price`, while disabling it leaves provider selection unfiltered.
+Pinned pricing still supports informational estimates, and measured response
+cost is recorded when OpenRouter reports it.
 
 ### Updates
 

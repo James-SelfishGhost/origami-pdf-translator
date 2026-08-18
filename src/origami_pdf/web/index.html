@@ -75,9 +75,9 @@
               <div><dt>Last updated</dt><dd><time id="attention-updated">Unknown</time></dd></div>
               <div><dt>Current stage / page</dt><dd id="attention-current">None</dd></div>
             </dl>
-            <div id="attention-failures" class="attention-failures" hidden>
-              <h4 id="attention-failures-title">Page failures</h4>
-              <ol id="attention-failure-list" role="list" aria-labelledby="attention-failures-title"></ol>
+            <div id="attention-issues" class="attention-issues" hidden>
+              <h4 id="attention-issues-title">Pages needing attention</h4>
+              <ol id="attention-issue-list" role="list" aria-labelledby="attention-issues-title"></ol>
             </div>
           </section>
           <ol id="stage-rail" class="fold-rail">
@@ -94,9 +94,29 @@
           <dl id="run-metrics" class="run-metrics">
             <div><dt>Current work</dt><dd id="metric-current">None</dd></div><div><dt>Elapsed</dt><dd id="metric-elapsed">—</dd></div>
             <div><dt>Retries</dt><dd id="metric-retries">0</dd></div><div><dt>Cache hits</dt><dd id="metric-cache">0</dd></div>
-            <div><dt>Requests</dt><dd id="metric-requests">0</dd></div><div><dt>Tokens</dt><dd id="metric-tokens">Unknown</dd></div>
-            <div><dt>Recorded cost</dt><dd id="metric-cost">Unknown</dd></div>
+            <div><dt>Billed responses</dt><dd id="metric-requests">0</dd></div><div><dt>Paid calls recorded</dt><dd id="metric-receipts">0</dd></div>
+            <div><dt>Prompt tokens</dt><dd id="metric-prompt-tokens">0</dd></div><div><dt>Completion tokens</dt><dd id="metric-completion-tokens">0</dd></div>
+            <div><dt>Reasoning tokens</dt><dd id="metric-reasoning-tokens">0</dd></div><div><dt>Total tokens</dt><dd id="metric-tokens">0</dd></div>
+            <div><dt>Measured cost</dt><dd id="metric-cost">$0</dd></div><div><dt>Dearest single call</dt><dd id="metric-max-call">None</dd></div>
+            <div><dt><code>provider.max_price</code></dt><dd id="metric-max-price">Unknown</dd></div>
           </dl>
+        </section>
+
+        <section class="receipts-section" aria-labelledby="receipts-title">
+          <div class="section-heading">
+            <div><p class="eyebrow">Measured OpenRouter spend</p><h3 id="receipts-title">Paid calls</h3></div>
+            <p id="receipts-note" class="utility-text" aria-live="polite">No paid response recorded yet.</p>
+          </div>
+          <p class="field-note">Every row is one persisted response artifact read back from this run, including pages a stop or failure left partial, and responses OpenRouter billed whose content failed strict validation. Measured cost is exactly what OpenRouter reported; an estimate is shown only when one was persisted before dispatch. No dollar ceiling stops a run.</p>
+          <div id="receipts-empty" class="empty-state" hidden><strong>No paid call recorded</strong><span>Persisted response receipts appear here as soon as a request settles.</span></div>
+          <div class="receipts-scroll">
+            <table id="receipts-table" class="receipts-table" hidden>
+              <caption id="receipts-caption" class="utility-text">Persisted paid calls, most expensive first.</caption>
+              <thead><tr><th scope="col">Stage</th><th scope="col">Page</th><th scope="col">Chunk</th><th scope="col">Billed responses</th><th scope="col">Prompt</th><th scope="col">Completion</th><th scope="col">Reasoning</th><th scope="col">Measured cost</th><th scope="col">Pre-dispatch estimate</th><th scope="col">Evidence</th></tr></thead>
+              <tbody id="receipts-body"></tbody>
+              <tfoot id="receipts-foot"></tfoot>
+            </table>
+          </div>
         </section>
 
         <section class="page-workbench" aria-labelledby="preview-title">
@@ -151,7 +171,7 @@
               <label class="field"><span>Translation prompt version</span><input type="text" data-path="workflow.translation_prompt_version" spellcheck="false"></label><label class="field"><span>Review prompt version</span><input type="text" data-path="workflow.review_prompt_version" spellcheck="false"></label><label class="field"><span>Reference pages</span><input id="reference-pages" type="text" inputmode="numeric" placeholder="1, 9, 10"></label>
               <div class="field-grid halves"><label class="field"><span>Translation regions / request</span><input type="number" data-path="workflow.max_regions_per_request" min="1" step="1"></label><label class="field"><span>Review regions / request</span><input type="number" data-path="workflow.max_regions_per_review_request" min="1" step="1"></label></div><label class="field"><span>Attempts per stage</span><input type="number" data-path="workflow.max_attempts" min="1" step="1"></label>
             </section>
-            <section class="field-group"><h4>OpenRouter request price ceilings</h4><p class="field-note">These USD-per-million limits are sent on every request as <code>provider.max_price</code>. Project defaults are materialized here so no routing cap is hidden. Enable a policy to override it deliberately; disabling a known-model policy restores the pinned default.</p><div id="price-policies"></div></section>
+            <section class="field-group"><h4>Optional OpenRouter price ceilings</h4><p class="field-note">Enable a reviewed USD-per-million ceiling only when OpenRouter should receive <code>provider.max_price</code>. Disabled means no endpoint-price filter is sent. Recorded usage and measured cost remain visible either way.</p><div id="price-policies"></div></section>
             <section id="vision-settings" class="field-group" hidden><h4>Corrective vision route</h4><p class="field-note">Every route, output, timeout, pricing, and crop-accounting field below is persisted. Availability comes from model metadata.</p><div id="vision-fields" class="generated-fields"></div></section>
             <section class="field-group"><h4>Cleanup and proof render</h4><div id="proof-fields" class="generated-fields"></div></section>
             <section class="field-group"><h4>Final audit</h4><p class="field-note">Server validation enforces fixed acceptance floors. Lower values cannot weaken the audit.</p><div id="finalizer-fields" class="generated-fields"></div></section>

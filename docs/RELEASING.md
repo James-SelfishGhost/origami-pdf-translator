@@ -4,7 +4,7 @@ This repository publishes source-based GitHub releases. The installer resolves
 the latest GitHub tag and downloads that tag's source archive; release assets
 are not required.
 
-Last verified with `v0.1.4`.
+Last verified with `v0.1.5`.
 
 ## Prerequisites
 

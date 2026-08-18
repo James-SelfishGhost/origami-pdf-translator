@@ -51,6 +51,7 @@ from .openrouter import (
     resolve_model_price_policy,
     review_context_tokens,
 )
+from .receipts import persist_failed_calls
 from .revisions import (
     TranslationRevisionEntry,
     TranslationRevisionFile,
@@ -713,7 +714,19 @@ def review_translation_packet(
                     page_index, chunk_index = work
                     request = chunk_requests[page_index][chunk_index]
                     try:
-                        result = _review_with_bisection(worker, request)
+                        try:
+                            result = _review_with_bisection(worker, request)
+                        finally:
+                            # A paid response stays accountable even when the
+                            # chunk it paid for never settles.
+                            _file_billed_failures(
+                                chunk_paths[page_index][chunk_index],
+                                page=pages[page_index],
+                                chunk_index=chunk_index,
+                                chunk_count=len(chunk_requests[page_index]),
+                                request_sha256=chunk_hashes[page_index][chunk_index],
+                                reviewer=worker,
+                            )
                         chunk_artifact = _review_chunk_artifact(
                             pages[page_index],
                             artifacts_in[page_index],
@@ -1122,6 +1135,34 @@ def _review_chunk_path(destination: Path, page_index: int, chunk_index: int) -> 
             f"review chunk path escapes the output directory: {candidate}"
         )
     return candidate
+
+
+def _file_billed_failures(
+    chunk_path: Path,
+    *,
+    page: OCRPage,
+    chunk_index: int,
+    chunk_count: int,
+    request_sha256: str,
+    reviewer: OpenRouterSemanticReviewer,
+) -> None:
+    """File a receipt for every billed response this reviewer rejected.
+
+    The reviewer is drained per chunk, in dispatch order, so a response a
+    narrower retry absorbed is still counted against the exact chunk request
+    that paid for it.
+    """
+
+    persist_failed_calls(
+        chunk_path,
+        kind="review",
+        document_id=page.document_id,
+        page_index=page.page_index,
+        chunk_index=chunk_index,
+        chunk_count=chunk_count,
+        request_sha256=request_sha256,
+        failures=reviewer.drain_billed_failures(),
+    )
 
 
 def _review_request_sha256(

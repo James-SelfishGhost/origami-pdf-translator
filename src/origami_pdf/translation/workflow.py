@@ -46,10 +46,13 @@ from .openrouter import (
     TranslationError,
     TranslationHTTPError,
     TranslationLengthError,
+    TranslationRouteUnavailableError,
     TranslationSchemaError,
+    TranslationTransientProviderError,
     resolve_model_price_policy,
     translation_context_tokens,
 )
+from .receipts import persist_failed_calls
 
 _IMAGE_MEDIA_TYPES = {
     ".gif": "image/gif",
@@ -84,6 +87,31 @@ _MAX_TRANSLATION_CHUNK_ARTIFACT_BYTES = 16 * 1024 * 1024
 TRANSLATION_PACKET_MANIFEST_NAME = "packet.translation-manifest.json"
 
 
+class TranslationFallbackError(TranslationError):
+    """Both the primary and configured fallback models failed one request."""
+
+    def __init__(
+        self,
+        *,
+        primary_model: str,
+        primary_error: TranslationError,
+        fallback_model: str,
+        fallback_error: TranslationError,
+    ) -> None:
+        self.primary_model = primary_model
+        self.primary_error = primary_error
+        self.fallback_model = fallback_model
+        self.fallback_error = fallback_error
+        primary_detail = str(primary_error).strip() or type(primary_error).__name__
+        fallback_detail = str(fallback_error).strip() or type(fallback_error).__name__
+        super().__init__(
+            f"primary model {primary_model!r} failed with "
+            f"{type(primary_error).__name__}: {primary_detail}; "
+            f"fallback model {fallback_model!r} failed with "
+            f"{type(fallback_error).__name__}: {fallback_detail}"
+        )
+
+
 class TranslationPacketError(TranslationError):
     """Deterministic aggregate error for a packet run with several failed pages."""
 
@@ -108,6 +136,9 @@ class TranslationChunkEvidence(StrictModel):
     response_id: str | None = None
     created: int | None = None
     usage: UsageMetadata | None = None
+    #: The pre-dispatch estimate this exact chunk request was dispatched under.
+    #: `None` means no estimate was persisted, never that the estimate was zero.
+    estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
     cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
     latency_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
 
@@ -130,6 +161,9 @@ class TranslationChunkArtifact(StrictModel):
     source_region_ids: Annotated[
         list[Annotated[str, Field(min_length=1)]], Field(min_length=1)
     ]
+    #: The estimate computed immediately before this chunk was dispatched.
+    #: Chunks persisted before this field existed keep it `None`.
+    estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
     result: TranslationBatchResult
 
     @model_validator(mode="after")
@@ -156,6 +190,7 @@ class TranslationChunkArtifact(StrictModel):
             response_id=self.result.response_id,
             created=self.result.created,
             usage=self.result.usage,
+            estimated_cost=self.estimated_cost,
             cost=self.result.cost,
             latency_seconds=self.result.latency_seconds,
         )
@@ -325,6 +360,20 @@ def read_translation_artifact(path: Path) -> TranslationArtifact:
     return TranslationArtifact.model_validate_json(payload)
 
 
+def read_translation_chunk_artifact(path: Path) -> TranslationChunkArtifact:
+    """Read one bounded, strictly validated persisted translation chunk."""
+
+    chunk_path = Path(path)
+    with chunk_path.open("rb") as stream:
+        payload = stream.read(_MAX_TRANSLATION_CHUNK_ARTIFACT_BYTES + 1)
+    if len(payload) > _MAX_TRANSLATION_CHUNK_ARTIFACT_BYTES:
+        raise ValueError(
+            f"translation chunk exceeds {_MAX_TRANSLATION_CHUNK_ARTIFACT_BYTES} "
+            f"bytes: {path}"
+        )
+    return TranslationChunkArtifact.model_validate_json(payload)
+
+
 def build_translation_request(
     page: OCRPage,
     *,
@@ -410,15 +459,36 @@ def _translate_with_fallback(
 ) -> TranslationBatchResult:
     try:
         return primary.translate(request)
-    except (TranslationSchemaError, TranslationLengthError):
+    except TranslationSchemaError as exc:
+        if fallback is None or not exc.model_response:
+            raise
+        primary_failure: TranslationError = exc
+    except TranslationLengthError as exc:
         if fallback is None:
             raise
+        primary_failure = exc
+    except TranslationTransientProviderError as exc:
+        if fallback is None:
+            raise
+        primary_failure = exc
     except TranslationHTTPError as exc:
         if fallback is None or not (
-            exc.status_code in {404, 408, 409, 425, 429} or exc.status_code >= 500
+            isinstance(exc, TranslationRouteUnavailableError)
+            or exc.status_code in {408, 409, 425, 429}
+            or 500 <= exc.status_code <= 599
         ):
             raise
-    return fallback.translate(request)
+        primary_failure = exc
+
+    try:
+        return fallback.translate(request)
+    except TranslationError as fallback_failure:
+        raise TranslationFallbackError(
+            primary_model=primary.model,
+            primary_error=primary_failure,
+            fallback_model=fallback.model,
+            fallback_error=fallback_failure,
+        ) from fallback_failure
 
 
 def _translate_with_bisection(
@@ -428,16 +498,21 @@ def _translate_with_bisection(
 ) -> TranslationBatchResult:
     try:
         return _translate_with_fallback(primary, fallback, request)
-    except TranslationLengthError:
-        if len(request.items) == 1:
-            raise
-    except TranslationContextError:
-        # An eligible provider rejected the exact request for context length
-        # before generating anything. Rechunk more narrowly; never truncate.
-        if len(request.items) == 1:
-            raise
-    except TranslationSchemaError as exc:
-        if len(request.items) == 1 or not exc.model_response:
+    except TranslationError as exc:
+        bisectable_failure = (
+            exc.primary_error if isinstance(exc, TranslationFallbackError) else exc
+        )
+        if (
+            len(request.items) == 1
+            or not isinstance(
+                bisectable_failure,
+                (TranslationLengthError, TranslationContextError, TranslationSchemaError),
+            )
+            or (
+                isinstance(bisectable_failure, TranslationSchemaError)
+                and not bisectable_failure.model_response
+            )
+        ):
             raise
 
     split_at = len(request.items) // 2
@@ -625,9 +700,31 @@ def translate_ocr_page(
                 else None
             )
             for chunk_index in missing:
-                result = _translate_with_bisection(
-                    translator, fallback, chunk_requests[chunk_index]
+                # The estimate is computed before the request leaves, so a
+                # persisted chunk always records what it was dispatched under.
+                estimated_cost = translator.estimate_request_cost(
+                    chunk_requests[chunk_index]
+                ) + (
+                    fallback.estimate_request_cost(chunk_requests[chunk_index])
+                    if fallback is not None
+                    else 0.0
                 )
+                chunk_path = _chunk_artifact_path(destination, page, chunk_index)
+                try:
+                    result = _translate_with_bisection(
+                        translator, fallback, chunk_requests[chunk_index]
+                    )
+                finally:
+                    # A paid response stays accountable even when the chunk it
+                    # was dispatched for never settles.
+                    _file_billed_failures(
+                        chunk_path,
+                        page=page,
+                        chunk_index=chunk_index,
+                        chunk_count=len(chunk_requests),
+                        request_sha256=chunk_hashes[chunk_index],
+                        translators=(translator, fallback),
+                    )
                 chunk = _translation_chunk_artifact(
                     page,
                     chunk_requests[chunk_index],
@@ -641,11 +738,10 @@ def translate_ocr_page(
                     max_regions_per_request=(
                         max_regions_per_request if len(chunk_requests) > 1 else None
                     ),
+                    estimated_cost=estimated_cost,
                     result=result,
                 )
-                atomic_write_json(
-                    _chunk_artifact_path(destination, page, chunk_index), chunk
-                )
+                atomic_write_json(chunk_path, chunk)
                 chunks[chunk_index] = chunk
 
     artifact = _merge_translation_chunks(
@@ -926,16 +1022,18 @@ def translate_ocr_packet(
                 if fallback_model is not None
                 else None
             )
+            # Every dispatched chunk keeps its own pre-dispatch estimate, so a
+            # partial page still shows what each paid request was estimated at.
+            chunk_estimates: dict[tuple[int, int], float] = {}
             for index in pages_to_call:
+                for chunk_index in missing_chunks[index]:
+                    planned = chunk_requests[index][chunk_index]
+                    estimate = estimator.estimate_request_cost(planned)
+                    if fallback_estimator is not None:
+                        estimate += fallback_estimator.estimate_request_cost(planned)
+                    chunk_estimates[(index, chunk_index)] = estimate
                 estimates[index] = sum(
-                    estimator.estimate_request_cost(chunk_requests[index][chunk_index])
-                    + (
-                        fallback_estimator.estimate_request_cost(
-                            chunk_requests[index][chunk_index]
-                        )
-                        if fallback_estimator is not None
-                        else 0.0
-                    )
+                    chunk_estimates[(index, chunk_index)]
                     for chunk_index in missing_chunks[index]
                 )
             translators = [estimator]
@@ -988,11 +1086,26 @@ def translate_ocr_packet(
                                     cancelled = True
                                     blocked = True
                                 return
-                            result = _translate_with_bisection(
-                                worker,
-                                fallback_worker,
-                                chunk_requests[index][chunk_index],
+                            chunk_path = _chunk_artifact_path(
+                                output_paths[index], pages[index], chunk_index
                             )
+                            try:
+                                result = _translate_with_bisection(
+                                    worker,
+                                    fallback_worker,
+                                    chunk_requests[index][chunk_index],
+                                )
+                            finally:
+                                # A paid response stays accountable even when
+                                # the chunk it paid for never settles.
+                                _file_billed_failures(
+                                    chunk_path,
+                                    page=pages[index],
+                                    chunk_index=chunk_index,
+                                    chunk_count=len(chunk_requests[index]),
+                                    request_sha256=chunk_hashes[index][chunk_index],
+                                    translators=(worker, fallback_worker),
+                                )
                             chunk = _translation_chunk_artifact(
                                 pages[index],
                                 chunk_requests[index][chunk_index],
@@ -1008,14 +1121,10 @@ def translate_ocr_packet(
                                     if len(chunk_requests[index]) > 1
                                     else None
                                 ),
+                                estimated_cost=chunk_estimates[(index, chunk_index)],
                                 result=result,
                             )
-                            atomic_write_json(
-                                _chunk_artifact_path(
-                                    output_paths[index], pages[index], chunk_index
-                                ),
-                                chunk,
-                            )
+                            atomic_write_json(chunk_path, chunk)
                             cached_chunks[index][chunk_index] = chunk
                             if result.cost is None:
                                 if all(
@@ -1424,6 +1533,39 @@ def _chunk_artifact_path(
     return candidate
 
 
+def _file_billed_failures(
+    chunk_path: Path,
+    *,
+    page: OCRPage,
+    chunk_index: int,
+    chunk_count: int,
+    request_sha256: str,
+    translators: Sequence[OpenRouterTranslator | None],
+) -> None:
+    """File a receipt for every billed response these adapters rejected.
+
+    The adapters are drained per chunk, in dispatch order, so a response a
+    fallback route or a narrower retry absorbed is still counted against the
+    exact chunk request that paid for it.
+    """
+
+    persist_failed_calls(
+        chunk_path,
+        kind="translation",
+        document_id=page.document_id,
+        page_index=page.page_index,
+        chunk_index=chunk_index,
+        chunk_count=chunk_count,
+        request_sha256=request_sha256,
+        failures=tuple(
+            failure
+            for translator in translators
+            if translator is not None
+            for failure in translator.drain_billed_failures()
+        ),
+    )
+
+
 def _cached_chunk_artifact(
     path: Path,
     *,
@@ -1467,6 +1609,7 @@ def _translation_chunk_artifact(
     chunk_index: int,
     chunk_count: int,
     max_regions_per_request: int | None,
+    estimated_cost: float | None,
     result: TranslationBatchResult,
 ) -> TranslationChunkArtifact:
     return TranslationChunkArtifact(
@@ -1482,6 +1625,7 @@ def _translation_chunk_artifact(
         chunk_count=chunk_count,
         max_regions_per_request=max_regions_per_request,
         source_region_ids=[item.region_id for item in request.items],
+        estimated_cost=estimated_cost,
         result=result,
     )
 

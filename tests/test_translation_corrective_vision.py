@@ -56,6 +56,11 @@ PROVENANCE = TranslatorProvenance(
 )
 
 
+class _NoBilledReviewCalls:
+    def drain_billed_failures(self) -> tuple[object, ...]:
+        return ()
+
+
 def candidate() -> VisionCandidate:
     return VisionCandidate(
         model="google/gemini-3.1-flash-lite",
@@ -501,7 +506,7 @@ def test_vision_finding_is_re_scored_by_page_consistent_semantic_review(
     )
     captured = []
 
-    class FakeReviewer:
+    class FakeReviewer(_NoBilledReviewCalls):
         def __init__(self, **_: object) -> None:
             pass
 

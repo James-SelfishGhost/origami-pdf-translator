@@ -262,7 +262,15 @@ def _ensure_default_glossary(run_dir: Path, manifest: DocumentManifest) -> bool:
 def _ensure_view_request(
     run_dir: Path, manifest: DocumentManifest
 ) -> tuple[RunRequest, bool]:
-    """Expose and persist every default that affects an outbound request."""
+    """Project this run's request, seeding one only when none is persisted yet.
+
+    A persisted request is authoritative and is never rewritten here. Read-only
+    projection used to re-persist a canonicalized request, which silently moved
+    the artifact's digest away from the one a READY job had already pinned, so a
+    save followed by any page refresh made start fail with a spurious "the
+    persisted run request changed" conflict. Only a pre-6.5 run with no request
+    at all is seeded, and that seeding is reported as a migration.
+    """
 
     def load() -> RunRequest:
         return run_request_for_run(
@@ -272,15 +280,19 @@ def _ensure_view_request(
             page_count=manifest.page_count,
         )
 
-    request = load()
+    path = run_request_path(run_dir)
+    if path.is_file():
+        return load(), False
     try:
-        with run_mutation_lock(run_dir, operation="materialize-run-request"):
-            request = load()
-            return request, write_run_request(run_request_path(run_dir), request)
+        with run_mutation_lock(run_dir, operation="seed-run-request"):
+            if path.is_file():
+                return load(), False
+            seeded = load()
+            return seeded, write_run_request(path, seeded)
     except RunMutationBusy:
-        # An active owner already bound its request. Project the same effective
-        # defaults now and persist them at the next idle read or save.
-        return request, False
+        # An active owner is binding this run's request right now. Project the
+        # same runnable default and leave persistence to that owner.
+        return load(), False
 
 
 def _job_state(

@@ -16,6 +16,7 @@ from origami_pdf.translation import (
     MAX_OUTPUT_TOKENS,
     MAX_REQUEST_ITEMS,
     PINNED_MODEL_PRICING,
+    BilledResponse,
     GlossaryEntry,
     GlossarySource,
     ModelPricePolicy,
@@ -30,7 +31,19 @@ from origami_pdf.translation import (
     TranslationRequest,
     TranslationReviewItem,
     TranslationReviewRequest,
+    TranslationRouteUnavailableError,
     TranslationSchemaError,
+    TranslationTransientProviderError,
+    TranslationTransportError,
+    TranslatorProvenance,
+    translation_cache_key,
+)
+
+PROVENANCE_FIXTURE = TranslatorProvenance(
+    requested_model="fixture/model",
+    resolved_model="fixture/model",
+    provider="fixture-provider",
+    prompt_version=DEFAULT_PROMPT_VERSION,
 )
 
 MODEL = DEFAULT_OPENROUTER_MODEL
@@ -63,6 +76,26 @@ def test_explicit_policy_overrides_the_project_default(
     translator = OpenRouterTranslator(model=MODEL, price_policy=policy)
 
     assert translator.price_policy is policy
+    assert translator.price_ceiling is policy
+
+
+def test_absent_policy_prices_estimates_without_becoming_a_routing_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disabled ceiling is disabled: pinned pricing stays informational only.
+
+    The project pins prices so cost estimates and unmetered-response accounting
+    have a basis. That basis must never leak onto the wire as a
+    ``provider.max_price`` the operator never asked for, because an implicit
+    ceiling silently removes every provider above it from routing.
+    """
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    translator = OpenRouterTranslator(model=MODEL)
+
+    assert translator.price_ceiling is None
+    assert translator.price_policy is PINNED_MODEL_PRICING[MODEL]
 
 
 def test_default_prompt_version_tracks_milestone_two_contract() -> None:
@@ -108,10 +141,12 @@ def test_corrective_fallback_has_immutable_dated_price_identity() -> None:
     assert policy.source.endswith("/openai/gpt-5.6-terra/endpoints")
 
 
-def make_request(*, two_items: bool = False, image: bool = False) -> TranslationRequest:
+def make_request(
+    *, two_items: bool = False, image: bool = False, region_prefix: str = "p001"
+) -> TranslationRequest:
     items = [
         TranslationItem(
-            region_id="p001-r0001",
+            region_id=f"{region_prefix}-r0001",
             source_text="Aを谷折りする",
             preserve_tokens=["A"],
             reading_order=1,
@@ -121,7 +156,7 @@ def make_request(*, two_items: bool = False, image: bool = False) -> Translation
     if two_items:
         items.append(
             TranslationItem(
-                region_id="p001-r0002",
+                region_id=f"{region_prefix}-r0002",
                 source_text="裏返す",
                 preserve_tokens=[],
                 reading_order=2,
@@ -233,7 +268,6 @@ def test_request_enforces_zdr_strict_schema_and_local_images(
         "zdr": True,
         "require_parameters": True,
         "sort": "throughput",
-        "max_price": {"prompt": 2.31, "completion": 7.26},
     }
     assert payload["temperature"] == 0.0
     assert payload["stream"] is False
@@ -269,6 +303,133 @@ def test_request_enforces_zdr_strict_schema_and_local_images(
     assert "source_text" not in result_schema["properties"]
     assert "preserve_tokens" not in result_schema["properties"]
     assert "Echo source_text" not in payload["messages"][0]["content"]
+
+
+def test_translation_schema_binds_region_ids_to_the_exact_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A strict provider must not be able to answer with a neighbour's region IDs.
+
+    Neighbouring page context is deliberately supplied, so a generic
+    ``region_id: string`` lets a provider answer page 3 with page 2's IDs --
+    deterministically, on every epoch of a shared batch, after billing each one.
+    The dispatched schema therefore admits exactly the requested IDs and exactly
+    as many results as regions were asked for.
+    """
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["raw"] = request.content
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=openrouter_response(
+                [model_result(), model_result(region_id="p001-r0002")]
+            ),
+        )
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    translator.translate(make_request(two_items=True))
+
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    schema = payload["response_format"]["json_schema"]["schema"]
+    results_schema = schema["properties"]["results"]
+    assert results_schema["minItems"] == 2
+    assert results_schema["maxItems"] == 2
+    result_schema = schema["$defs"]["_ModelResult"]
+    region_id_schema = result_schema["properties"]["region_id"]
+    assert region_id_schema["type"] == "string"
+    assert region_id_schema["enum"] == ["p001-r0001", "p001-r0002"]
+    for neighbour in ("p000-r0004", "p002-r0001", "p001-r0003"):
+        assert neighbour not in region_id_schema["enum"]
+    assert "id" not in result_schema["properties"]
+    assert schema["additionalProperties"] is False
+    assert result_schema["additionalProperties"] is False
+    assert set(result_schema["required"]) == set(result_schema["properties"])
+    assert schema["required"] == ["results"]
+    # Compact prompt glossaries keep accepted terminology but omit review-only
+    # source-region provenance; the response schema still excludes neighbour IDs.
+    assert "谷折り".encode() in captured["raw"]  # type: ignore[operator]
+    assert b"p000-r0004" not in captured["raw"]  # type: ignore[operator]
+
+
+def test_translation_schema_avoids_keywords_strict_providers_reject(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exactness must never cost routability.
+
+    Ordered ``prefixItems`` with a per-position ``const`` would also pin order,
+    but it is outside the strict structured-output subset, and a strict
+    validator rejects the entire request on an unsupported keyword. The
+    remaining freedom -- a permutation or a duplicate drawn from the requested
+    set -- is what the runtime one-to-one gate exists to reject.
+    """
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["raw"] = request.content
+        return httpx.Response(200, json=openrouter_response([model_result()]))
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    translator.translate(make_request())
+
+    raw = captured["raw"]
+    assert isinstance(raw, bytes)
+    for unsupported in (b"prefixItems", b"allOf", b"uniqueItems", b"contains"):
+        assert unsupported not in raw
+
+
+def test_requested_region_ids_change_payload_and_cache_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bound schema is part of the request, so it must move both identities."""
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    payloads: dict[str, bytes] = {}
+
+    def dispatch(label: str, request: TranslationRequest) -> None:
+        def handler(http_request: httpx.Request) -> httpx.Response:
+            payloads[label] = http_request.content
+            return httpx.Response(
+                200,
+                json=openrouter_response(
+                    [model_result(region_id=item.region_id) for item in request.items]
+                ),
+            )
+
+        OpenRouterTranslator(
+            model=MODEL,
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+        ).translate(request)
+
+    page_one = make_request()
+    page_three = make_request(region_prefix="p003")
+    dispatch("p001", page_one)
+    dispatch("p003", page_three)
+
+    assert payloads["p001"] != payloads["p003"]
+    assert {
+        label: json.loads(content)["response_format"]["json_schema"]["schema"]["$defs"][
+            "_ModelResult"
+        ]["properties"]["region_id"]["enum"]
+        for label, content in payloads.items()
+    } == {"p001": ["p001-r0001"], "p003": ["p003-r0001"]}
+    assert translation_cache_key(
+        page_one, model=MODEL, prompt_version=DEFAULT_PROMPT_VERSION
+    ) != translation_cache_key(
+        page_three, model=MODEL, prompt_version=DEFAULT_PROMPT_VERSION
+    )
 
 
 def test_image_request_requires_explicit_benchmark_approval(
@@ -313,8 +474,81 @@ def test_request_can_disable_zdr(monkeypatch: pytest.MonkeyPatch) -> None:
         "zdr": False,
         "require_parameters": True,
         "sort": "throughput",
-        "max_price": {"prompt": 2.31, "completion": 7.26},
     }
+
+
+def test_only_an_explicit_ceiling_reaches_the_wire_as_provider_max_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(200, json=openrouter_response([model_result()]))
+
+    def dispatched(price_policy: ModelPricePolicy | None) -> dict[str, Any]:
+        translator = OpenRouterTranslator(
+            model=MODEL,
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            price_policy=price_policy,
+        )
+        translator.translate(make_request())
+        payload = captured["payload"]
+        assert isinstance(payload, dict)
+        provider = payload["provider"]
+        assert isinstance(provider, dict)
+        return provider
+
+    default_provider = dispatched(None)
+    assert "max_price" not in default_provider
+    assert default_provider["require_parameters"] is True
+
+    ceiling = dispatched(
+        ModelPricePolicy(
+            input_usd_per_million_tokens=4.0,
+            output_usd_per_million_tokens=12.0,
+            source="operator-reviewed",
+            as_of="2026-08-18",
+        )
+    )
+    # The operator's numbers, not the project's pinned ones.
+    assert ceiling["max_price"] == {"prompt": 4.0, "completion": 12.0}
+
+
+def test_measured_cost_wins_and_pinned_pricing_backs_an_unmetered_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing the routing ceiling must not remove cost accounting."""
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    metered = openrouter_response([model_result()])
+    unmetered = openrouter_response([model_result()])
+    del unmetered["cost"]
+    usage = unmetered["usage"]
+    assert isinstance(usage, dict)
+    del usage["cost"]
+    bodies = iter((metered, unmetered))
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(bodies))
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    assert translator.price_ceiling is None
+    assert translator.translate(make_request()).cost == 0.0013
+
+    policy = PINNED_MODEL_PRICING[MODEL]
+    assert translator.translate(make_request()).cost == pytest.approx(
+        (
+            101 * policy.input_usd_per_million_tokens
+            + 37 * policy.output_usd_per_million_tokens
+        )
+        / 1_000_000
+    )
 
 
 def test_success_retains_allowlisted_provenance_usage_and_cost(
@@ -586,7 +820,45 @@ def test_http_error_is_precise_and_redacts_secret_and_image(
     assert "<redacted-image-data>" in message
 
 
-def test_max_price_route_failure_names_the_hidden_request_controls(
+@pytest.mark.parametrize(
+    ("detail", "route_unavailable"),
+    [
+        ("No endpoints found that can handle the requested parameters", True),
+        ("No endpoints found that can handle the requested parameters.", False),
+        ("No endpoints found that satisfy the max price for this request", False),
+        ("No endpoints found for this model", False),
+    ],
+)
+def test_only_the_exact_route_failure_detail_is_transient(
+    monkeypatch: pytest.MonkeyPatch,
+    detail: str,
+    route_unavailable: bool,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={"error": {"code": 404, "message": detail}},
+        )
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(TranslationHTTPError) as caught:
+        translator.translate(make_request())
+
+    expected_type = (
+        TranslationRouteUnavailableError
+        if route_unavailable
+        else TranslationHTTPError
+    )
+    assert type(caught.value) is expected_type
+    assert caught.value.status_code == 404
+
+
+def test_max_price_route_failure_names_the_ceiling_that_was_actually_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
@@ -602,19 +874,33 @@ def test_max_price_route_failure_names_the_hidden_request_controls(
             },
         )
 
-    translator = OpenRouterTranslator(
-        model=MODEL,
-        client=httpx.Client(transport=httpx.MockTransport(handler)),
-        zdr=True,
+    def route_failure(price_policy: ModelPricePolicy | None) -> str:
+        translator = OpenRouterTranslator(
+            model=MODEL,
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            zdr=True,
+            price_policy=price_policy,
+        )
+        with pytest.raises(TranslationHTTPError) as caught:
+            translator.translate(make_request())
+        return str(caught.value)
+
+    explicit = route_failure(
+        ModelPricePolicy(
+            input_usd_per_million_tokens=2.31,
+            output_usd_per_million_tokens=7.26,
+        )
     )
+    assert "provider.max_price prompt=2.31 and completion=7.26" in explicit
+    assert "provider.zdr=true" in explicit
+    assert "Advanced settings" in explicit
 
-    with pytest.raises(TranslationHTTPError) as caught:
-        translator.translate(make_request())
-
-    message = str(caught.value)
-    assert "provider.max_price prompt=2.31 and completion=7.26" in message
-    assert "provider.zdr=true" in message
-    assert "Advanced settings" in message
+    # No ceiling was configured, so the guidance must not invent one the
+    # operator could go looking for in the request they actually sent.
+    without_ceiling = route_failure(None)
+    assert "The request sent no provider.max_price ceiling" in without_ceiling
+    assert "prompt=2.31" not in without_ceiling
+    assert "provider.zdr=true" in without_ceiling
 
 
 def test_absent_api_key_and_model_fail_before_network(
@@ -649,6 +935,7 @@ def test_remote_image_urls_are_rejected_without_echoing_input() -> None:
     ("finish_reason", "error_type"),
     [
         ("length", TranslationLengthError),
+        ("error", TranslationTransientProviderError),
         ("content_filter", TranslationProviderError),
     ],
 )
@@ -671,6 +958,39 @@ def test_non_success_finish_reason_is_rejected_before_parsing(
     )
     with pytest.raises(error_type, match=finish_reason):
         translator.translate(make_request())
+
+    drained = translator.drain_billed_failures()
+    assert len(drained) == 1
+    assert drained[0].billed.response_id == "gen-123"
+    assert drained[0].billed.usage is not None
+    assert drained[0].billed.usage.total_tokens == 138
+    assert drained[0].billed.cost == 0.0013
+    assert f"finish_reason={finish_reason}" in drained[0].reason
+
+
+def test_model_refusal_is_billed_but_not_transient(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        body = openrouter_response([model_result()])
+        body["choices"][0]["message"]["refusal"] = "request refused by policy"
+        return httpx.Response(200, json=body)
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(TranslationProviderError, match="refused") as raised:
+        translator.translate(make_request())
+
+    assert not isinstance(raised.value, TranslationTransientProviderError)
+    drained = translator.drain_billed_failures()
+    assert len(drained) == 1
+    assert drained[0].billed.response_id == "gen-123"
+    assert drained[0].billed.cost == 0.0013
+    assert "request refused by policy" in drained[0].reason
 
 
 def test_oversized_requests_make_no_http_call_and_costly_requests_dispatch(
@@ -879,7 +1199,6 @@ def test_review_request_is_text_only_zdr_and_strictly_schemad(
         "zdr": True,
         "require_parameters": True,
         "sort": "throughput",
-        "max_price": {"prompt": 2.31, "completion": 7.26},
     }
     assert payload["temperature"] == 0.0
     assert payload["stream"] is False
@@ -935,6 +1254,54 @@ def test_review_request_is_text_only_zdr_and_strictly_schemad(
     assert result.usage is not None
     assert result.usage.total_tokens == 138
     assert result.latency_seconds == 0.5
+
+
+def test_review_schema_binds_region_id_field_to_the_exact_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review answers are bound to the same IDs under the same field name.
+
+    ``region_id`` is the field every persisted review format keys on, so a
+    reviewer that renames it to ``id`` or answers about a neighbouring page is
+    just as unusable as a bad translation -- and just as billable.
+    """
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=openrouter_review_response(
+                [review_outcome(), review_outcome(region_id="p001-r0002")]
+            ),
+        )
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    reviewer.review(make_review_request(two_items=True))
+
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    schema = payload["response_format"]["json_schema"]["schema"]
+    regions_schema = schema["properties"]["regions"]
+    assert regions_schema["minItems"] == 2
+    assert regions_schema["maxItems"] == 2
+    outcome_schema = schema["$defs"]["RegionReviewOutcome"]
+    assert "region_id" in outcome_schema["properties"]
+    assert "id" not in outcome_schema["properties"]
+    region_id_schema = outcome_schema["properties"]["region_id"]
+    assert region_id_schema["type"] == "string"
+    assert region_id_schema["enum"] == ["p001-r0001", "p001-r0002"]
+    for neighbour in ("p000-r0004", "p002-r0001"):
+        assert neighbour not in region_id_schema["enum"]
+    assert outcome_schema["additionalProperties"] is False
+    assert set(outcome_schema["required"]) == set(outcome_schema["properties"])
+    assert schema["required"] == ["regions"]
+    assert schema["additionalProperties"] is False
 
 
 def test_review_can_disable_zdr(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1151,3 +1518,156 @@ def test_review_estimate_matches_the_dispatched_payload_and_never_blocks(
         / 1_000_000
     )
     assert estimate > 0.1
+
+
+def test_invalid_translation_content_still_reports_the_billed_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected response is still a paid response, with its metering intact.
+
+    Identity, provenance, usage, measured cost, latency, and the pre-dispatch
+    estimate are read before strict content validation, so the exact failure
+    that hid the clean-room page-3 spend now carries its own receipt.
+    """
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    clock = iter((1.0, 1.75))
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=openrouter_response([model_result(), model_result()]),
+        )
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        monotonic=lambda: next(clock),
+    )
+    request = make_request()
+    estimate = translator.estimate_request_cost(request)
+
+    with pytest.raises(TranslationSchemaError, match="duplicate region IDs") as raised:
+        translator.translate(request)
+
+    billed = raised.value.billed
+    assert billed is not None
+    assert billed.response_id == "gen-123"
+    assert billed.created == 1786838400
+    assert billed.provenance.resolved_model == "example/resolved-model-2026-08"
+    assert billed.provenance.provider == "ExampleProvider"
+    assert billed.usage is not None
+    assert billed.usage.prompt_tokens == 101
+    assert billed.usage.completion_tokens == 37
+    assert billed.cost == 0.0013
+    assert billed.estimated_cost == pytest.approx(estimate)
+    assert billed.latency_seconds == 0.75
+
+    drained = translator.drain_billed_failures()
+    assert [failure.billed for failure in drained] == [billed]
+    assert "duplicate region IDs" in drained[0].reason
+    assert translator.drain_billed_failures() == ()
+
+
+def test_invalid_review_content_still_reports_the_billed_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review schema failure that hid clean-room spend now bills itself."""
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        outcome = review_outcome()
+        outcome["id"] = outcome.pop("region_id")
+        return httpx.Response(200, json=openrouter_review_response([outcome]))
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(TranslationSchemaError, match="schema validation") as raised:
+        reviewer.review(make_review_request())
+
+    billed = raised.value.billed
+    assert billed is not None
+    assert billed.response_id == "gen-123"
+    assert billed.cost == 0.0013
+    assert billed.estimated_cost is not None and billed.estimated_cost > 0.0
+    drained = reviewer.drain_billed_failures()
+    assert len(drained) == 1
+    assert drained[0].billed == billed
+    assert "region_id" in drained[0].reason
+
+def test_transient_review_finish_still_reports_the_billed_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        body = openrouter_review_response([review_outcome()])
+        body["choices"][0]["finish_reason"] = "error"
+        return httpx.Response(200, json=body)
+
+    reviewer = OpenRouterSemanticReviewer(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(TranslationTransientProviderError, match="finish_reason=error"):
+        reviewer.review(make_review_request())
+
+    drained = reviewer.drain_billed_failures()
+    assert len(drained) == 1
+    assert drained[0].billed.response_id == "gen-123"
+    assert drained[0].billed.cost == 0.0013
+    assert "finish_reason=error" in drained[0].reason
+
+
+def test_a_failure_without_a_provider_envelope_reports_no_billed_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No envelope, no receipt: an unanswered request must not invent spend."""
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def transport_handler(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(transport_handler)),
+    )
+    with pytest.raises(TranslationTransportError):
+        translator.translate(make_request())
+    assert translator.drain_billed_failures() == ()
+
+    def unroutable_handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "message": (
+                        "No endpoints found that can handle the requested parameters"
+                    )
+                }
+            },
+        )
+
+    unroutable = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(unroutable_handler)),
+    )
+    with pytest.raises(TranslationRouteUnavailableError):
+        unroutable.translate(make_request())
+    assert unroutable.drain_billed_failures() == ()
+
+
+def test_a_persisted_evidence_failure_never_claims_a_billed_response() -> None:
+    """Only a model response can be billed, so only it may carry a receipt."""
+
+    internal = TranslationSchemaError("chunks are incomplete", model_response=False)
+    internal.attach_billed_response(
+        BilledResponse(provenance=PROVENANCE_FIXTURE, cost=1.0)
+    )
+
+    assert internal.billed is None

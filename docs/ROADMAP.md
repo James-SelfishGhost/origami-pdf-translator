@@ -487,8 +487,8 @@ Advanced settings expose every remaining supported run control:
 - separate model limits when translation and review should differ;
 - reasoning disabled, model-supported effort, or a direct thinking-token
   budget;
-- explicit input/output price ceilings for every OpenRouter-backed stage,
-  including the materialized project default and reviewed overrides;
+- optional reviewed input/output price ceilings for every OpenRouter-backed
+  stage; disabled ceilings send no `provider.max_price`;
 - corrective-vision route, output-token, timeout, and crop settings;
 - cleanup and typesetting controls with validated ranges: font choice,
   font-size/scale, leading/padding, expansion/relocation, feathering, and
@@ -729,11 +729,10 @@ secret back into browser state, persists it, or includes it in logs.
   completed local work, completed OCR for all seven selected pages, and
   settled at the expected reviewed-glossary gate before any translation call.
 - A controlled OpenRouter catalog refresh observed GLM 5.2's live context,
-  output ceiling, and supported reasoning efforts while preserving the
-  project's pinned price policy. The saved request contains only server-cached
-  observations for selected models; route/ZDR availability remains unknown
-  when the catalog does not prove it. Failed refreshes retain the explicit
-  unverified manual-ID path.
+  output ceiling, supported reasoning efforts, and pricing snapshot. The saved
+  request contains only server-cached observations for selected models;
+  route/ZDR availability stays unknown when the catalog does not prove it.
+  Failed refreshes retain the explicit unverified manual-ID path.
 - The strict review editor opened from that blocked state. The existing
   audited 114-page run reopened in the run library as accepted; confined HEAD
   requests returned the recorded review draft and accepted PDF without
@@ -750,6 +749,103 @@ secret back into browser state, persists it, or includes it in logs.
 - This closes the macOS M5 Pro browser/coordinator slice only. Linux x86_64,
   AMD/ROCm, additional browsers, and broader translation-quality claims remain
   later gates.
+
+## Milestone 6.75 — Clean-room browser workflow hardening
+
+**Status: complete on the current M5 Pro profile (2026-08-18).**
+
+Prove that the packaged application works for a new local user without CLI
+pipeline commands, manual run-artifact repair, or settings inherited from a
+development checkout. This milestone hardens the Milestone 6.5 browser workflow
+against the failures exposed by a real ten-page translation run; it does not
+change the production-model or cross-platform claims.
+
+### Verification protocol
+
+- Build and install the application into a temporary environment with an empty
+  run root. Copy the OpenRouter environment from the currently installed
+  application, not from the development checkout; never expose, persist, or log
+  the API key.
+- Drive import, configuration, execution, stop/resume, failure inspection,
+  review handoff, and artifact access only through the real Chromium UI. Server
+  startup and diagnostic inspection may use development tools, but no CLI
+  pipeline command or manual artifact edit may advance the run.
+- Import `Real Origami_ Art Paper - Fukui Hisao.pdf`, request PDF pages 1–10
+  inclusive, and use the packaged default glossary without supplying a custom
+  glossary file.
+- Use `deepseek/deepseek-v4-flash-0731` for the configured text stages, disable
+  ZDR routing, and enable the existing bounded-crop vision route. Do not send
+  `provider.max_price` or enforce a speculative total budget; persist and show
+  measured OpenRouter usage and cost after each response.
+- If one completed OpenRouter request costs more than $0.20, cooperatively stop
+  further dispatch, preserve accepted work, investigate the request shape and
+  routing evidence, fix the cause, and resume without replaying reusable paid
+  results.
+- Reproduce the first failure before changing its implementation. Apply
+  source-level fixes, reinstall into another empty temporary environment, and
+  repeat the complete browser workflow until it passes.
+
+### Acceptance
+
+- A fresh packaged install opens the run library, imports the real sample,
+  reports 114 source pages, and saves a request for PDF pages 1–10 plus any
+  visibly identified prerequisites.
+- The saved request automatically binds the packaged default glossary. No
+  copied glossary path, development-tree asset, prior run artifact, or manual
+  record repair is required.
+- Browser-visible defaults form a runnable request after the operator supplies
+  only the API key and source PDF. The selected model, ZDR state, bounded-crop
+  permission, reasoning/output limits, and routing settings reach OpenRouter
+  exactly as shown in the UI.
+- Pages 1–10 advance through render, OCR, translation, semantic review, and
+  available proof generation. A review-blocked page remains inspectable and
+  does not turn unrelated pages into opaque failures.
+- Every failed or blocked stage shows its exact page, stage, retry disposition,
+  and actionable provider or local error in the workbench. A stage rail count
+  without the underlying reason is not sufficient.
+- Refresh, server restart, cooperative stop, and resume reconstruct state from
+  disk and reuse completed local stages and accepted billable responses.
+- The workbench reports request counts, token usage, measured cost, cache reuse,
+  and downloadable or reviewable page-subset artifacts that agree with the
+  persisted manifests.
+- A second clean installation repeats the pages 1–10 workflow without manual
+  intervention. Chromium evidence and the generated run artifacts are the
+  acceptance proof; unit tests alone do not close this milestone.
+
+### Verification record — 2026-08-18
+
+- The final wheel was installed into a new Python 3.12 environment with an
+  empty run root. Chromium imported the real 114-page sample and saved PDF pages
+  1–10 plus visible prerequisites 13, 74, 81, and 112. The request used the
+  packaged `glossary/accepted.json`; no custom glossary or prior run artifact
+  was supplied.
+- The persisted request used `deepseek/deepseek-v4-flash-0731` for translation
+  and semantic review, disabled ZDR, allowed bounded crop uploads, enabled the
+  reviewed OpenAI/Google corrective-vision route, and kept all three
+  `workflow.*_price_policy` values null. No `provider.max_price` was sent.
+- The clean run terminated as `needs_review`, not `failed`. Render, OCR, and
+  translation completed for all 14 selected and prerequisite pages. Nine of ten
+  requested pages produced persisted page proofs; page 8 retained its working
+  preview and exact corrective-review blocker after three bounded invalid model
+  responses. Pages 1–7 and 9–10 completed despite that blocker.
+- The workbench reported every remaining review page with its exact stage and
+  persisted reason: corrective review on pages 8, 13, and 112, and minimum
+  6-point/protected-geometry proof-fit blockers on prerequisite pages 74 and 81.
+  No stage remained failed or running.
+- OpenRouter evidence records 121 requests across 107 persisted response
+  receipts, including 22 billed responses rejected by strict validation.
+  Measured spend was `$0.422566201`; the largest single response was
+  `$0.01328668`, below the `$0.20` stop threshold. The workbench also reported
+  744,582 total tokens, six bounded retries, and two cache hits.
+- Chromium visual checks compared source and English surfaces for pages 1, 8,
+  and 10. Diagram geometry remained aligned; page 8 showed the source and
+  working English preview side by side with dashed review boxes. The review
+  report exposed nine rendered proofs and the blocked-page handoff.
+- The clean run used only browser controls for import, request editing, save,
+  start, progress/cost inspection, review navigation, and artifact inspection.
+  No CLI pipeline command or manual run-artifact edit advanced it. This closes
+  the clean-room macOS M5 Pro slice; Linux/AMD, broader document quality, and
+  production-model claims remain later gates.
 
 ## Milestone 7 — Linux x86_64 hardware portability gate
 

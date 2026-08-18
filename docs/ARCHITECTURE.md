@@ -151,12 +151,12 @@ per-request guard is 16,384 tokens for bounded page chunks. Length-limited
 structured responses are split into smaller exact-region requests instead of
 granting the model a book-scale completion.
 
-Route by throughput within explicit dated endpoint-price ceilings and include
-those prices in cache identity. Every text request sends the persisted ceiling
-as `provider.max_price`; the workbench materializes project defaults and permits
-a reviewed per-run override. Record the conservative estimate plus measured
-response cost for every call. No total dollar ceiling rejects a request or
-halts a run.
+Route eligible providers by throughput. An operator-reviewed dated endpoint
+price ceiling is optional and enters request/cache identity; only an enabled
+ceiling is sent as `provider.max_price`. Pinned model pricing supports
+informational estimates and fallback cost accounting without silently becoming
+a routing filter. Record the conservative estimate plus measured response cost
+for every call. No total dollar ceiling rejects a request or halts a run.
 
 Dense pages are split into source-ordered requests of at most 20 regions. Every
 chunk retains the full page, neighboring-page, glossary, and preserve-token
@@ -200,6 +200,16 @@ confined region crop plus one adjacent-diagram crop, persists strict provenance
 and alternatives, and caches successful calls independently. Vision output is
 evidence for a second normal semantic review; it cannot directly overwrite a
 revision or scorecard, and blocking visual uncertainty remains `needs_review`.
+
+When that second semantic review exhausts the stage's bounded attempts because
+the provider's response keeps failing strict validation, the page settles as
+`needs_review` instead of failing the run. Its persisted stage evidence stays
+bound to the reviewed translation, revision, and scorecard the corrective
+attempt started from, and its ledger detail names the spent attempts and the
+exact rejection, so the blocker is inspectable and the run's other pages
+continue. A rejection is never accepted: nothing malformed reaches a revision,
+and persisted-evidence invariants, transport, routing, and provider failures
+remain failures.
 
 Both paths estimate every uncached request and record measured response cost,
 but no dollar ceiling rejects a request or halts a run. Their identities cover
@@ -895,7 +905,14 @@ content-addressed run. `serve-run` remains the direct single-run recovery
 editor.
 The workbench projects a prominent run-attention region from the same persisted
 state: invocation generation, active stage/page, last update, live elapsed time,
-and deduplicated exact failure details with affected page numbers.
+and deduplicated exact page details with the page numbers they affect. Failed
+and needs-review pages are both projected, so an invocation that degrades one
+page to review rather than failing the job still explains every unsettled page
+instead of reducing the run to its generic job message.
+Each page projects the most severe outcome it still owes, and corrective vision
+supersedes the revise review it was dispatched to settle, so an exhausted
+corrective stage is reported with its own exact detail exactly once rather than
+behind the milder review that provoked it.
 
 ## 10. Configuration
 

@@ -18,6 +18,7 @@ from origami_pdf.book_workflow import (
     BookWorkflowConfig,
     BookWorkflowError,
     book_page_paths,
+    book_translation_dir,
     build_full_book_spec,
 )
 from origami_pdf.full_book import (
@@ -56,7 +57,10 @@ from origami_pdf.translation.openrouter import (
     TranslationConfigurationError,
     TranslationHTTPError,
     TranslationLengthError,
+    TranslationProviderError,
+    TranslationRouteUnavailableError,
     TranslationSchemaError,
+    TranslationTransientProviderError,
     TranslationTransportError,
 )
 from origami_pdf.translation.scorecard import (
@@ -68,6 +72,8 @@ from origami_pdf.translation.vision import VisionCandidate
 from origami_pdf.translation.workflow import (
     PacketTranslationPage,
     TranslationArtifact,
+    TranslationChunkArtifact,
+    TranslationFallbackError,
     TranslationPacketError,
     TranslationPacketManifest,
 )
@@ -235,14 +241,19 @@ class Run:
         return digests
 
     def task(
-        self, stage: BookStage, page_index: int, *, input_artifact=None
+        self,
+        stage: BookStage,
+        page_index: int,
+        *,
+        attempt: int = 1,
+        input_artifact=None,
     ) -> StageTask:
         return StageTask(
             spec=self.spec,
             run_root=self.root,
             page_index=page_index,
             stage=stage,
-            attempt=1,
+            attempt=attempt,
             input_identity="0" * 64 if input_artifact is None else input_artifact[1],
             config_identity=stage_config_identity(self.spec, stage),
             input_artifact=None if input_artifact is None else input_artifact[0],
@@ -603,7 +614,7 @@ def test_translation_refuses_non_reference_pages_before_the_reference_set(
     assert "reference pages 1, 3" in (outcome.detail or "")
 
 
-def test_translation_recovers_sibling_artifacts_after_a_schema_failure(
+def test_translation_recovers_sibling_artifacts_after_a_route_failure(
     run: Run,
 ) -> None:
     digests = run.prepare_pages([0, 1, 2])
@@ -619,8 +630,9 @@ def test_translation_recovers_sibling_artifacts_after_a_schema_failure(
             [
                 (
                     2,
-                    TranslationSchemaError(
-                        "Structured translation region IDs do not match request"
+                    TranslationRouteUnavailableError(
+                        404,
+                        "No endpoints found that can handle the requested parameters",
                     ),
                 ),
             ]
@@ -648,6 +660,75 @@ def test_translation_recovers_sibling_artifacts_after_a_schema_failure(
     assert manifest["failures"][0]["retryable"] is True
 
 
+def test_transient_primary_with_dead_fallback_retries_only_three_shared_epochs(
+    run: Run,
+) -> None:
+    digests = run.prepare_pages([0, 1, 2])
+    calls: list[list[Path]] = []
+    recovered_bytes: dict[int, bytes] = {}
+
+    def translate(ocr_paths, **kwargs):
+        calls.append(list(ocr_paths))
+        output_dir = kwargs["output_dir"]
+        if len(calls) == 1:
+            page_index = 0
+            path = output_dir / f"p{page_index + 1:04d}.translation.json"
+            atomic_write_json(
+                path, translation_artifact(page_index, digests[page_index])
+            )
+            recovered_bytes[page_index] = path.read_bytes()
+        else:
+            for page_index, expected in recovered_bytes.items():
+                path = output_dir / f"p{page_index + 1:04d}.translation.json"
+                assert path.read_bytes() == expected
+        raise TranslationPacketError(
+            [
+                (
+                    page_index,
+                    TranslationFallbackError(
+                        primary_model=MODEL,
+                        primary_error=TranslationTransientProviderError(
+                            "finish_reason=error"
+                        ),
+                        fallback_model=DEFAULT_CORRECTIVE_FALLBACK_MODEL,
+                        fallback_error=TranslationRouteUnavailableError(
+                            404,
+                            "No endpoints found that can handle the requested "
+                            "parameters",
+                        ),
+                    ),
+                )
+                for page_index in (1, 2)
+            ]
+        )
+
+    stage_worker = worker(run, translate_packet=translate)
+    for attempt in (1, 2, 3, 4):
+        for page_index in (1, 2):
+            failed = stage_worker(
+                run.task(BookStage.TRANSLATE, page_index, attempt=attempt)
+            )
+            assert failed.status is StageOutcomeStatus.FAILED
+            assert failed.retryable is True
+
+    assert len(calls) == 3
+    assert all(
+        call == [run.paths(index).ocr_json for index in (0, 1, 2)]
+        for call in calls
+    )
+    recovered = stage_worker(run.task(BookStage.TRANSLATE, 0, attempt=4))
+    assert recovered.status is StageOutcomeStatus.COMPLETE
+    assert recovered.output_artifact == "full-book/translation/p0001.translation.json"
+    for page_index, expected in recovered_bytes.items():
+        path = (
+            run.root
+            / "full-book"
+            / "translation"
+            / f"p{page_index + 1:04d}.translation.json"
+        )
+        assert path.read_bytes() == expected
+
+
 def test_translation_does_not_recover_an_artifact_from_another_configuration(
     run: Run,
 ) -> None:
@@ -665,7 +746,7 @@ def test_translation_does_not_recover_an_artifact_from_another_configuration(
     outcome = worker(run, translate_packet=translate)(run.task(BookStage.TRANSLATE, 0))
 
     assert outcome.status is StageOutcomeStatus.FAILED
-    assert outcome.retryable is True
+    assert outcome.retryable is False
     manifest = json.loads(
         (
             run.root / "full-book" / "translation" / "book.translation-manifest.json"
@@ -678,11 +759,30 @@ def test_translation_does_not_recover_an_artifact_from_another_configuration(
 @pytest.mark.parametrize(
     ("error", "retryable"),
     [
-        (TranslationTransportError("connection reset"), True),
+        (
+            TranslationRouteUnavailableError(
+                404,
+                "No endpoints found that can handle the requested parameters",
+            ),
+            True,
+        ),
+        (TranslationTransportError("connection reset"), False),
         (TranslationHTTPError(408, "timeout"), True),
+        (TranslationHTTPError(409, "request conflict"), True),
+        (TranslationHTTPError(425, "too early"), True),
         (TranslationHTTPError(429, "rate limited"), True),
         (TranslationHTTPError(503, "unavailable"), True),
-        (TranslationLengthError("finish_reason=length"), True),
+        (TranslationHTTPError(599, "upstream timeout"), True),
+        (TranslationHTTPError(600, "invalid status"), False),
+        (
+            TranslationHTTPError(
+                404, "No endpoints found that satisfy the max price for this request"
+            ),
+            False,
+        ),
+        (TranslationLengthError("finish_reason=length"), False),
+        (TranslationTransientProviderError("finish_reason=error"), True),
+        (TranslationProviderError("model refused the request"), False),
         (TranslationSchemaError("invalid model response"), True),
         (
             TranslationSchemaError("persisted chunk invariant", model_response=False),
@@ -694,7 +794,7 @@ def test_translation_does_not_recover_an_artifact_from_another_configuration(
         (OSError("disk full"), False),
     ],
 )
-def test_only_transient_model_and_transport_failures_are_retryable(
+def test_retry_classification_preserves_transient_and_final_boundaries(
     run: Run, error: Exception, retryable: bool
 ) -> None:
     run.prepare_pages([0])
@@ -706,6 +806,18 @@ def test_only_transient_model_and_transport_failures_are_retryable(
 
     assert outcome.status is StageOutcomeStatus.FAILED
     assert outcome.retryable is retryable
+
+
+def test_generic_deterministic_404_is_final(run: Run) -> None:
+    run.prepare_pages([0])
+
+    def translate(ocr_paths, **kwargs):
+        raise TranslationHTTPError(404, "stored evidence was not found")
+
+    outcome = worker(run, translate_packet=translate)(run.task(BookStage.TRANSLATE, 0))
+
+    assert outcome.status is StageOutcomeStatus.FAILED
+    assert outcome.retryable is False
 
 
 # --------------------------------------------------------------------------- #
@@ -886,7 +998,9 @@ def test_review_recovers_reviewed_pages_after_an_aggregate_failure(run: Run) -> 
 
     def review(ocr_paths, translation_paths, **kwargs):
         write_review_outputs(kwargs["output_dir"], [0], digests, {0})
-        raise TranslationHTTPError(500, "OpenRouter HTTP 500")
+        raise TranslationRouteUnavailableError(
+            404, "No endpoints found that can handle the requested parameters"
+        )
 
     stage_worker = worker(run, review_packet=review)
     first = stage_worker(run.task(BookStage.REVISE, 0))
@@ -903,6 +1017,36 @@ def test_review_recovers_reviewed_pages_after_an_aggregate_failure(run: Run) -> 
     )
     assert manifest["status"] == "partial"
     assert manifest["needs_review"] == 1
+
+
+def test_review_field_name_schema_retry_is_bounded_to_three_shared_epochs(
+    run: Run,
+) -> None:
+    digests = run.prepare_pages([0, 1])
+    for page_index in (0, 1):
+        atomic_write_json(
+            run.paths(page_index).translation_json,
+            translation_artifact(page_index, digests[page_index]),
+        )
+    calls = 0
+
+    def review(ocr_paths, translation_paths, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise TranslationSchemaError(
+            "schema validation: response used 'id' instead of 'region_id'"
+        )
+
+    stage_worker = worker(run, review_packet=review)
+    for attempt in (1, 2, 3, 4):
+        for page_index in (0, 1):
+            outcome = stage_worker(
+                run.task(BookStage.REVISE, page_index, attempt=attempt)
+            )
+            assert outcome.status is StageOutcomeStatus.FAILED
+            assert outcome.retryable is True
+
+    assert calls == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -1180,6 +1324,153 @@ def test_corrective_review_retries_once_to_verify_applied_correction(
     )
 
 
+#: The exact strict-schema rejection a corrective re-review can exhaust against.
+PRESERVE_TOKEN_REJECTION = (
+    "Structured review omitted preserve tokens for region p0001-r0001: ['IN']"
+)
+
+
+def test_exhausted_corrective_rejection_blocks_review_on_the_retained_source(
+    tmp_path: Path,
+) -> None:
+    prepared = corrective_run(tmp_path)
+    prepare_corrective_inputs(prepared, needs_review=True)
+    calls = 0
+
+    def review_correction(ocr_paths, translation_paths, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise TranslationSchemaError(PRESERVE_TOKEN_REJECTION)
+
+    attempts = prepared.spec.max_attempts
+    outcome = worker(
+        prepared,
+        correct_vision=fake_corrective_report(["p0001-r0001"]),
+        review_with_vision=review_correction,
+    )(prepared.task(BookStage.VISION_CORRECT, 0, attempt=attempts))
+
+    assert calls == 1
+    assert outcome.status is StageOutcomeStatus.NEEDS_REVIEW
+    assert outcome.retryable is False
+    assert outcome.output_artifact == "full-book/vision-corrective/page-0001/stage.json"
+    detail = outcome.detail or ""
+    assert f"exhausted {attempts} bounded attempt(s)" in detail
+    assert "1 region(s) remain unresolved in the retained semantic review" in detail
+    assert detail.endswith(f"TranslationSchemaError: {PRESERVE_TOKEN_REJECTION}")
+    stage = json.loads(
+        prepared.paths(0).vision_corrective_stage_json.read_text(encoding="utf-8")
+    )
+    assert stage["needs_review"] == 1
+    assert stage["semantic_review"] == "full-book/review/p0001.review.json"
+    assert stage["reviewed_translation"] == "full-book/review/p0001.reviewed.json"
+    assert (
+        stage["reviewed_translation_sha256"]
+        == hashlib.sha256(
+            prepared.paths(0).reviewed_translation_json.read_bytes()
+        ).hexdigest()
+    )
+
+
+def test_corrective_rejection_still_retries_while_an_attempt_remains(
+    tmp_path: Path,
+) -> None:
+    prepared = corrective_run(tmp_path)
+    prepare_corrective_inputs(prepared, needs_review=True)
+
+    def review_correction(ocr_paths, translation_paths, **kwargs):
+        raise TranslationSchemaError(PRESERVE_TOKEN_REJECTION)
+
+    assert prepared.spec.max_attempts > 1
+    outcome = worker(
+        prepared,
+        correct_vision=fake_corrective_report(["p0001-r0001"]),
+        review_with_vision=review_correction,
+    )(prepared.task(BookStage.VISION_CORRECT, 0, attempt=1))
+
+    assert outcome.status is StageOutcomeStatus.FAILED
+    assert outcome.retryable is True
+    assert PRESERVE_TOKEN_REJECTION in (outcome.detail or "")
+    assert not prepared.paths(0).vision_corrective_stage_json.exists()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TranslationSchemaError(
+            "merged review chunks do not match the page: missing=['p0001-r0001']",
+            model_response=False,
+        ),
+        TranslationLengthError("finish_reason=length"),
+        TranslationRouteUnavailableError(
+            404, "No endpoints found that can handle the requested parameters"
+        ),
+        TranslationTransportError("connection reset"),
+    ],
+)
+def test_only_a_rejected_model_response_becomes_a_corrective_review_blocker(
+    tmp_path: Path, error: Exception
+) -> None:
+    prepared = corrective_run(tmp_path)
+    prepare_corrective_inputs(prepared, needs_review=True)
+
+    def review_correction(ocr_paths, translation_paths, **kwargs):
+        raise error
+
+    outcome = worker(
+        prepared,
+        correct_vision=fake_corrective_report(["p0001-r0001"]),
+        review_with_vision=review_correction,
+    )(
+        prepared.task(
+            BookStage.VISION_CORRECT, 0, attempt=prepared.spec.max_attempts
+        )
+    )
+
+    assert outcome.status is StageOutcomeStatus.FAILED
+    assert outcome.detail == f"{type(error).__name__}: {error}"
+    assert not prepared.paths(0).vision_corrective_stage_json.exists()
+
+
+def test_exhausted_verification_retains_the_first_corrective_review(
+    tmp_path: Path,
+) -> None:
+    prepared = corrective_run(tmp_path)
+    image_sha256 = prepare_corrective_inputs(prepared, needs_review=True)
+    calls: list[Path] = []
+
+    def review_correction(ocr_paths, translation_paths, **kwargs):
+        calls.append(kwargs["output_dir"])
+        if len(calls) == 1:
+            return write_review_outputs(
+                kwargs["output_dir"], [0], {0: image_sha256}, {0}
+            )
+        raise TranslationSchemaError(PRESERVE_TOKEN_REJECTION)
+
+    outcome = worker(
+        prepared,
+        correct_vision=fake_corrective_report(["p0001-r0001"]),
+        review_with_vision=review_correction,
+    )(
+        prepared.task(
+            BookStage.VISION_CORRECT, 0, attempt=prepared.spec.max_attempts
+        )
+    )
+
+    assert len(calls) == 2
+    assert outcome.status is StageOutcomeStatus.NEEDS_REVIEW
+    detail = outcome.detail or ""
+    assert "1 region(s) remain unresolved in the retained semantic review" in detail
+    assert detail.endswith(f"TranslationSchemaError: {PRESERVE_TOKEN_REJECTION}")
+    stage = json.loads(
+        prepared.paths(0).vision_corrective_stage_json.read_text(encoding="utf-8")
+    )
+    assert stage["needs_review"] == 1
+    assert stage["reviewed_translation"].endswith(
+        "/semantic-review/p0001.reviewed.json"
+    )
+    assert stage["semantic_review"].endswith("/semantic-review/p0001.review.json")
+
+
 # --------------------------------------------------------------------------- #
 # Proof delegation
 # --------------------------------------------------------------------------- #
@@ -1341,6 +1632,7 @@ def test_reference_pages_default_to_the_reviewed_terminology_set() -> None:
     assert REFERENCE_PAGES == (0, 8, 9, 12, 73, 80, 111)
     assert BookWorkflowConfig().reference_pages == REFERENCE_PAGES
     assert BookWorkflowConfig().fallback_model == DEFAULT_CORRECTIVE_FALLBACK_MODEL
+    assert BookWorkflowConfig().max_attempts == 3
 
 
 @pytest.mark.parametrize(
@@ -1654,3 +1946,81 @@ def test_a_cancelled_stage_is_never_recorded_as_a_page_failure(run: Run) -> None
     # cooperative stop must propagate instead so the ledger entry stays pending.
     with pytest.raises(FullBookCancelled):
         stage_worker(run.task(BookStage.TRANSLATE, 0))
+
+
+def translation_chunk(
+    page_index: int,
+    image_sha256: str,
+    *,
+    cost: float,
+    estimated_cost: float | None,
+) -> TranslationChunkArtifact:
+    """Build one persisted chunk response for a page that never merged."""
+
+    artifact = translation_artifact(page_index, image_sha256)
+    return TranslationChunkArtifact(
+        document_id=artifact.document_id,
+        source_image_sha256=artifact.source_image_sha256,
+        page_request_sha256=artifact.request_sha256,
+        request_sha256=hashlib.sha256(f"chunk-{page_index}".encode()).hexdigest(),
+        zdr=artifact.zdr,
+        model=artifact.model,
+        prompt_version=artifact.prompt_version,
+        page_index=page_index,
+        chunk_index=0,
+        chunk_count=1,
+        source_region_ids=list(artifact.source_region_ids),
+        estimated_cost=estimated_cost,
+        result=artifact.result.model_copy(update={"cost": cost}),
+    )
+
+
+def test_a_cooperative_stop_persists_the_responses_it_already_paid_for(
+    run: Run,
+) -> None:
+    """A stop is not an excuse to lose a receipt.
+
+    The inner dispatcher persists each answered chunk before it observes the
+    stop signal. The batch manifest it leaves behind must record those paid
+    responses, so the browser can show the spend of a run that never settled a
+    single page.
+    """
+
+    digests = run.prepare_pages(list(range(PAGE_COUNT)))
+
+    def translate(ocr_paths, **kwargs):
+        output_dir = Path(kwargs["output_dir"])
+        chunk_path = output_dir / ".chunks" / "p0001" / "c0001.translation-chunk.json"
+        atomic_write_json(
+            chunk_path,
+            translation_chunk(0, digests[0], cost=0.0042, estimated_cost=0.0075),
+        )
+        raise FullBookCancelled("stopped between requests")
+
+    stage_worker = worker(run, translate_packet=translate)
+
+    with pytest.raises(FullBookCancelled):
+        stage_worker(run.task(BookStage.TRANSLATE, 0))
+
+    manifest_path = (
+        book_translation_dir(run.root) / book_workflow.BOOK_TRANSLATION_MANIFEST_NAME
+    )
+    manifest = book_workflow.BookBatchManifest.model_validate_json(
+        manifest_path.read_text(encoding="utf-8")
+    )
+
+    assert manifest.status == "failed"
+    assert manifest.pages == ()
+    assert [failure.error_type for failure in manifest.failures] == [
+        "FullBookCancelled"
+    ]
+    assert manifest.failures[0].retryable is True
+    assert len(manifest.receipts) == 1
+    receipt = manifest.receipts[0]
+    assert receipt.stage is BookStage.TRANSLATE
+    assert receipt.page_index == 0
+    assert receipt.source == "chunk_artifact"
+    assert receipt.measured_cost == pytest.approx(0.0042)
+    assert receipt.estimated_cost == pytest.approx(0.0075)
+    assert manifest.actual_cost == pytest.approx(0.0042)
+    assert manifest.estimated_cost == pytest.approx(0.0075)

@@ -32,7 +32,11 @@ from origami_pdf.run_coordinator import (
     run_job_path,
     write_run_job,
 )
-from origami_pdf.run_request import read_run_request, run_request_path
+from origami_pdf.run_request import (
+    read_run_request,
+    run_request_path,
+    write_run_request,
+)
 from origami_pdf.translation import read_glossary
 
 BLANK_PAGE_COUNT = 3
@@ -196,12 +200,9 @@ def test_streamed_upload_creates_and_reopens_one_content_addressed_run(
     assert created["run"]["page_count"] == BLANK_PAGE_COUNT
     assert created["run"]["filename"] == "Real Origami.pdf"
     assert created["request"]["document_id"] == document_id
-    assert created["request"]["workflow"]["translation_price_policy"] == {
-        "input_usd_per_million_tokens": 2.31,
-        "output_usd_per_million_tokens": 7.26,
-        "source": "https://openrouter.ai/api/v1/models/z-ai/glm-5.2/endpoints",
-        "as_of": "2026-08-15",
-    }
+    assert created["request"]["workflow"]["translation_price_policy"] is None
+    assert created["request"]["workflow"]["review_price_policy"] is None
+    assert created["request"]["workflow"]["fallback_price_policy"] is None
     assert reopened["run"]["document_id"] == document_id
 
     run_dir = run_root / document_id
@@ -210,43 +211,49 @@ def test_streamed_upload_creates_and_reopens_one_content_addressed_run(
     assert oct(source.stat().st_mode)[-3:] == "400"
     stored = read_run_request(run_request_path(run_dir))
     assert stored.page_count == BLANK_PAGE_COUNT
-    assert stored.workflow.translation_price_policy is not None
+    assert stored.workflow.translation_price_policy is None
     assert sorted(entry.name for entry in run_root.iterdir()) == [document_id]
 
 
-def test_opening_legacy_request_materializes_hidden_price_ceilings(
+def test_opening_a_request_with_disabled_ceilings_leaves_it_byte_identical(
     tmp_path: Path,
 ) -> None:
+    """A read-only projection is read-only, including for absent ceilings.
+
+    Projection used to materialize the project's pinned prices into every
+    absent ``*_price_policy`` and re-persist the result. That rewrote the
+    artifact behind an already-pinned READY job and hid a routing cap the
+    operator had deliberately disabled.
+    """
+
     run_root = tmp_path / "runs"
     payload = build_pdf()
     document_id = hashlib.sha256(payload).hexdigest()
     request_path = run_request_path(run_root / document_id)
 
     with running_server(run_root) as server:
-        upload(server, payload, "legacy-price-policy.pdf")
+        upload(server, payload, "disabled-price-ceilings.pdf")
         legacy = json.loads(request_path.read_text(encoding="utf-8"))
         legacy["workflow"]["translation_price_policy"] = None
         legacy["workflow"]["review_price_policy"] = None
         legacy["workflow"]["fallback_price_policy"] = None
         request_path.write_text(json.dumps(legacy), encoding="utf-8")
+        before = request_path.read_bytes()
 
         status, _, body = request(server, f"/api/runs/{document_id}/request")
+        view_status, _, _ = request(server, f"/api/runs/{document_id}")
 
     assert status == 200
+    assert view_status == 200
     projected = json.loads(body)["request"]["workflow"]
-    assert projected["translation_price_policy"][
-        "input_usd_per_million_tokens"
-    ] == pytest.approx(2.31)
-    assert projected["review_price_policy"]["output_usd_per_million_tokens"] == (
-        pytest.approx(7.26)
-    )
-    assert projected["fallback_price_policy"][
-        "output_usd_per_million_tokens"
-    ] == pytest.approx(6.0)
+    assert projected["translation_price_policy"] is None
+    assert projected["review_price_policy"] is None
+    assert projected["fallback_price_policy"] is None
+    assert request_path.read_bytes() == before
     stored = read_run_request(request_path)
-    assert stored.workflow.translation_price_policy is not None
-    assert stored.workflow.review_price_policy is not None
-    assert stored.workflow.fallback_price_policy is not None
+    assert stored.workflow.translation_price_policy is None
+    assert stored.workflow.review_price_policy is None
+    assert stored.workflow.fallback_price_policy is None
 
 
 def test_the_real_coordinator_projection_reaches_the_api(tmp_path: Path) -> None:
@@ -284,6 +291,132 @@ def test_the_real_coordinator_projection_reaches_the_api(tmp_path: Path) -> None
     assert derived[0] == 422
     assert json.loads(derived[2])["ok"] is False
     assert "ledger" in json.loads(derived[2])["error"]
+
+
+def test_progress_exposes_every_persisted_paid_call(tmp_path: Path) -> None:
+    """The browser must be able to compare each paid call against a spend rule.
+
+    The projection carries receipt-backed cumulative totals, one subtotal per
+    paying stage, and bounded per-call evidence, so a partial or stopped run is
+    never reported as unknown spend.
+    """
+
+    run_root = tmp_path / "runs"
+    payload = build_pdf(2)
+    document_id = hashlib.sha256(payload).hexdigest()
+
+    with running_server(run_root) as server:
+        upload(server, payload, "receipts.pdf")
+        write_paid_translation(
+            run_root / document_id,
+            document_id,
+            measured_cost=0.0031,
+            estimated_cost=0.004,
+        )
+        status, _, body = request(server, f"/api/runs/{document_id}/progress")
+
+    assert status == 200
+    usage = json.loads(body)["progress"]["usage"]
+    assert usage["totals"]["receipts"] == 1
+    assert usage["totals"]["requests"] == 2
+    assert usage["totals"]["prompt_tokens"] == 640
+    assert usage["totals"]["completion_tokens"] == 210
+    assert usage["totals"]["reasoning_tokens"] == 120
+    assert usage["totals"]["total_tokens"] == 850
+    assert usage["totals"]["measured_cost"] == pytest.approx(0.0031)
+    assert usage["totals"]["max_receipt_cost"] == pytest.approx(0.0031)
+    assert [entry["stage"] for entry in usage["stage_totals"]] == ["translate"]
+    receipt = usage["receipts"][0]
+    assert receipt["stage"] == "translate"
+    assert receipt["page_index"] == 0
+    assert receipt["source"] == "page_evidence"
+    assert receipt["measured_cost"] == pytest.approx(0.0031)
+    assert receipt["estimated_cost"] == pytest.approx(0.004)
+    assert receipt["usage"]["requests"] == 2
+
+
+def write_paid_translation(
+    run_dir: Path,
+    document_id: str,
+    *,
+    measured_cost: float,
+    estimated_cost: float,
+) -> None:
+    """Persist one settled translation whose chunk evidence proves its spend."""
+
+    from origami_pdf.book_workflow import book_translation_dir
+    from origami_pdf.manifest import atomic_write_json
+    from origami_pdf.translation.models import (
+        TranslationBatchResult,
+        TranslationResult,
+        TranslatorProvenance,
+        UsageMetadata,
+    )
+    from origami_pdf.translation.workflow import (
+        TranslationArtifact,
+        TranslationChunkEvidence,
+    )
+
+    region_id = "p0001-r0001"
+    provenance = TranslatorProvenance(
+        requested_model="fixture/model",
+        resolved_model="fixture/model",
+        provider="fixture-provider",
+        prompt_version="fixture-prompt-v1",
+    )
+    usage = UsageMetadata(
+        requests=2,
+        prompt_tokens=640,
+        completion_tokens=210,
+        reasoning_tokens=120,
+        total_tokens=850,
+    )
+    result = TranslationBatchResult(
+        requested_region_ids=[region_id],
+        results=[
+            TranslationResult(
+                region_id=region_id,
+                source_text="折る",
+                english="Fold.",
+                glossary_terms=[],
+                preserve_tokens=[],
+                confidence="high",
+                ambiguities=[],
+                needs_review=False,
+                review_reason=None,
+                translator=provenance,
+            )
+        ],
+        provenance=provenance,
+        usage=usage,
+        cost=measured_cost,
+    )
+    atomic_write_json(
+        book_translation_dir(run_dir) / "p0001.translation.json",
+        TranslationArtifact(
+            document_id=document_id,
+            source_image_sha256="c" * 64,
+            request_sha256="d" * 64,
+            zdr=True,
+            model="fixture/model",
+            prompt_version="fixture-prompt-v1",
+            page_index=0,
+            source_region_ids=[region_id],
+            chunk_evidence=[
+                TranslationChunkEvidence(
+                    chunk_index=0,
+                    chunk_count=1,
+                    request_sha256="e" * 64,
+                    source_region_ids=[region_id],
+                    provenance=provenance,
+                    usage=usage,
+                    estimated_cost=estimated_cost,
+                    cost=measured_cost,
+                )
+            ],
+            result=result,
+        ),
+    )
 
 
 def test_upload_rejects_bad_framing_and_oversized_declarations(tmp_path: Path) -> None:
@@ -912,6 +1045,78 @@ def test_request_save_returns_conflict_without_replacing_an_active_job(
     assert read_run_job(run_job_path(run_dir)) == running
 
 
+def test_saved_request_survives_read_only_views_and_still_matches_its_job(
+    tmp_path: Path,
+) -> None:
+    """Save, refresh the page, then start: the reproduced clean-room failure.
+
+    Saving pins ``run.job.json.request_sha256`` to the request that was written.
+    Any later GET that re-persisted a canonicalized request moved
+    ``run.request.json`` to a different digest, and start then refused with
+    "the persisted run request changed; reload it before start" even though the
+    operator had changed nothing.
+    """
+
+    run_root = tmp_path / "runs"
+    payload = build_pdf(1)
+    document_id = hashlib.sha256(payload).hexdigest()
+    run_dir = run_root / document_id
+    json_headers = {"Content-Type": "application/json"}
+
+    with running_server(run_root) as server:
+        upload(server, payload, "save-then-start.pdf")
+        edited = json.loads(request(server, f"/api/runs/{document_id}/request")[2])[
+            "request"
+        ]
+        edited["workflow"]["translation_price_policy"] = None
+        edited["workflow"]["review_price_policy"] = None
+        edited["workflow"]["fallback_price_policy"] = None
+        encoded = json.dumps(edited).encode("utf-8")
+        save_status, _, save_body = request(
+            server,
+            f"/api/runs/{document_id}/request",
+            method="PUT",
+            body=encoded,
+            headers={**json_headers, "Content-Length": str(len(encoded))},
+        )
+        saved_bytes = run_request_path(run_dir).read_bytes()
+
+        # Exactly what the browser does between Save and Start.
+        for path in (
+            f"/api/runs/{document_id}",
+            f"/api/runs/{document_id}/request",
+            f"/api/runs/{document_id}/progress",
+        ):
+            assert request(server, path)[0] == 200, path
+
+        assert run_request_path(run_dir).read_bytes() == saved_bytes
+
+        # This equality is exactly what RunCoordinator._launch checks before it
+        # will start: the job's pinned digest against the persisted request.
+        stored = read_run_request(run_request_path(run_dir))
+        pinned = read_run_job(run_job_path(run_dir))
+
+        # Negative control: a request that really did change still refuses, so
+        # the equality above is what separates a startable run from a stale one.
+        write_run_request(
+            run_request_path(run_dir),
+            stored.model_copy(update={"include_informational_queue_items": True}),
+        )
+        changed = request(server, f"/api/runs/{document_id}/start", method="POST")
+
+    saved = json.loads(save_body)
+    assert save_status == 200
+    assert stored.workflow.translation_price_policy is None
+    assert stored.workflow.review_price_policy is None
+    assert stored.workflow.fallback_price_policy is None
+    assert saved["job"]["request_sha256"] == stored.request_sha256()
+    assert pinned.state is JobState.READY
+    assert pinned.request_sha256 == stored.request_sha256()
+
+    assert changed[0] == 409
+    assert "persisted run request changed" in json.loads(changed[2])["error"]
+
+
 def test_source_previews_are_bounded_cached_and_range_checked(tmp_path: Path) -> None:
     run_root = tmp_path / "runs"
     payload = build_pdf()
@@ -1059,6 +1264,82 @@ def test_progress_failure_details_redact_the_run_root(tmp_path: Path) -> None:
     assert "pages/p0001/private.json" in decoded
 
 
+def test_progress_projects_needs_review_page_details_without_paths(
+    tmp_path: Path,
+) -> None:
+    """A degraded corrective run must hand Run attention exact page reasons.
+
+    Corrective review that exhausts its strict-schema retries settles its page
+    as ``needs_review`` with the final reviewer-facing reason instead of failing
+    the whole job, and the prerequisite pages it fed stay reviewable. Every
+    reason has to survive projection without disclosing where this machine
+    stores the run.
+    """
+
+    corrective_detail = (
+        "corrective review could not be accepted after 4 attempts: Structured "
+        "review omitted preserve tokens for region p0007-r0001: ['IN']"
+    )
+    proof_detail = "the proof carries an unreviewed revision"
+
+    class DegradedCoordinator(FakeCoordinator):
+        def progress(self, run_dir: Path) -> FakeProgress:
+            return FakeProgress(
+                job={
+                    "state": "needs_review",
+                    "message": "3 stage outcome(s) need review",
+                },
+                pages=[
+                    {
+                        "page_index": 2,
+                        "label": "prerequisite",
+                        "state": "needs_review",
+                        "stage": "proof",
+                        "detail": proof_detail,
+                    },
+                    {
+                        "page_index": 4,
+                        "label": "prerequisite",
+                        "state": "needs_review",
+                        "stage": "proof",
+                        "detail": proof_detail,
+                    },
+                    {
+                        "page_index": 7,
+                        "label": "requested",
+                        "state": "needs_review",
+                        "stage": "vision_correct",
+                        "detail": f"{corrective_detail} ({run_dir}/pages/p0008)",
+                    },
+                ],
+            )
+
+    run_root = tmp_path / "runs"
+    payload = build_pdf(9)
+    document_id = hashlib.sha256(payload).hexdigest()
+
+    with running_server(run_root, coordinator=DegradedCoordinator()) as server:
+        upload(server, payload, "nine.pdf")
+        progress = request(server, f"/api/runs/{document_id}/progress")
+
+    assert progress[0] == 200
+    decoded = progress[2].decode("utf-8")
+    assert str(run_root) not in decoded
+    assert str(Path.home()) not in decoded
+    pages = json.loads(decoded)["progress"]["pages"]
+    assert [page["state"] for page in pages] == ["needs_review"] * 3
+    assert [page["label"] for page in pages] == [
+        "prerequisite",
+        "prerequisite",
+        "requested",
+    ]
+    assert [page["detail"] for page in pages] == [
+        proof_detail,
+        proof_detail,
+        f"{corrective_detail} ({document_id}/pages/p0008)",
+    ]
+
+
 def test_review_queue_route_never_exposes_the_run_root(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -1171,6 +1452,80 @@ def test_static_workbench_resources_are_served_flat(tmp_path: Path) -> None:
     assert escape[0] == 404
 
 
+def test_workbench_serializes_request_saves_and_start(tmp_path: Path) -> None:
+    with running_server(tmp_path / "runs") as server:
+        script = request(server, "/app.js")[2].decode("utf-8")
+
+    save_action = script[
+        script.index("async function saveRequest()") :
+        script.index("async function runAction(action)")
+    ]
+    start_action = script[
+        script.index("async function runAction(action)") :
+        script.index("async function buildReviewDraft()")
+    ]
+
+    assert "if (!currentRunId() || state.actionBusy) return false;" in save_action
+    assert save_action.index("state.actionBusy = true;") < save_action.index(
+        "await persistRequest()"
+    )
+    assert save_action.index("await persistRequest()") < save_action.index(
+        "state.actionBusy = false;"
+    )
+    assert start_action.count("await persistRequest()") == 1
+    assert start_action.index("await persistRequest()") < start_action.index(
+        "method: 'POST'"
+    )
+
+
+def test_workbench_applies_deepseek_profile_only_on_model_selection(
+    tmp_path: Path,
+) -> None:
+    with running_server(tmp_path / "runs") as server:
+        script = request(server, "/app.js")[2].decode("utf-8")
+
+    profile_map = script[
+        script.index("const projectModelProfiles = {") :
+        script.index("const pricePolicies = [")
+    ]
+    profile_application = script[
+        script.index("function applyProjectModelProfile(stage)") :
+        script.index("function defaultVerifiedReasoning(capability)")
+    ]
+    model_change = script[
+        script.index("$('request-form').addEventListener('change', (event) => {") :
+        script.index("$('limit-stage').addEventListener('change', () => {")
+    ]
+    normal_render = script[
+        script.index("function renderRequest()") :
+        script.index("function markRequestDirty()")
+    ]
+
+    assert "'deepseek/deepseek-v4-flash-0731': {" in profile_map
+    assert "maxOutputTokens: 8192" in profile_map
+    assert "reasoning: { mode: 'effort', effort: 'low', max_tokens: null }" in profile_map
+    assert "Project compatibility profile" in profile_map
+    assert "provider-verified" not in profile_map.lower()
+    assert "['translation', 'review']" in model_change
+    assert "workflow.translation_model" in script
+    assert "workflow.review_model" in script
+    assert "if (!profile) return false;" in profile_application
+    assert script.count("applyProjectModelProfile(") == 2
+    assert "applyProjectModelProfile(" not in normal_render
+    assert script.index(
+        "$('request-form').addEventListener('change', markRequestDirty);"
+    ) < script.index("$('request-form').addEventListener('change', (event) => {")
+    assert model_change.index("saveVisibleStageControls();") < model_change.index(
+        "setPath(state.request, path"
+    )
+    assert model_change.index("setPath(state.request, path") < model_change.index(
+        "applyProjectModelProfile(stage)"
+    )
+    assert model_change.index("applyProjectModelProfile(stage)") < model_change.index(
+        "renderStageControls();"
+    )
+
+
 def test_workbench_progress_attention_is_accessible_and_deduplicated(
     tmp_path: Path,
 ) -> None:
@@ -1183,28 +1538,95 @@ def test_workbench_progress_attention_is_accessible_and_deduplicated(
     assert b'role="region"' in index
     assert b'aria-labelledby="attention-title"' in index
     assert b'aria-live="polite"' in index
-    assert b'id="attention-failure-list"' in index
+    assert b'id="attention-issue-list"' in index
     assert b"Active work with prior failures" in script
     assert b"const grouped = new Map();" in script
-    assert b"if (!grouped.has(detail))" in script
+    assert b"if (!grouped.has(key))" in script
     assert b"formatPageRanges(group.pages)" in script
     assert b"text(detail, group.detail);" in script
     assert b"element.textContent = value" in script
     assert b'.run-attention[data-state="running-with-failures"]' in styles
 
 
-def test_workbench_names_every_outbound_price_ceiling(tmp_path: Path) -> None:
+def test_workbench_attention_explains_needs_review_pages_and_their_reasons(
+    tmp_path: Path,
+) -> None:
+    """Run attention must explain every unsettled page, not just failed ones.
+
+    A corrective review that degrades to ``needs_review`` leaves no failed page,
+    so a failure-only projection would reduce the whole run to its generic job
+    message. Both persisted attention states are grouped by their exact detail,
+    named by human page number, and labelled so a reviewer can act.
+    """
+
+    with running_server(tmp_path / "runs") as server:
+        index = request(server, "/")[2]
+        styles = request(server, "/styles.css")[2]
+        script = request(server, "/app.js")[2]
+
+    assert b'id="attention-issues"' in index
+    assert b'aria-labelledby="attention-issues-title"' in index
+    assert b"const ATTENTION_ISSUE_STATES = ['failed', 'needs_review'];" in script
+    assert b"if (!ATTENTION_ISSUE_STATES.includes(status)) return;" in script
+    assert b"const key = `${status}\\u0000${detail}`;" in script
+    assert b"page${reviews === 1 ? '' : 's'} needing review" in script
+    assert b"group.state === 'failed' ? 'Failed' : 'Needs review'" in script
+    assert b"No review detail was recorded." in script
+    # An auto-included reference page is named as such, so an unrequested page
+    # in the list reads as a prerequisite rather than as a surprise.
+    assert b"group.labels[0] === 'prerequisite'" in script
+    assert b'.attention-issues li[data-state="needs_review"]' in styles
+    # The failure-only projection and its markup are gone, not shadowed.
+    for asset in (index, styles, script):
+        assert b"attention-failure" not in asset
+    assert b"pageFailureGroups" not in script
+    assert b"attentionFailureSignature" not in script
+
+
+def test_workbench_presents_price_ceilings_as_optional_and_off_by_default(
+    tmp_path: Path,
+) -> None:
     with running_server(tmp_path / "runs") as server:
         index = request(server, "/")[2]
         script = request(server, "/app.js")[2]
 
-    assert b"OpenRouter request price ceilings" in index
+    assert b"Optional OpenRouter price ceilings" in index
     assert b"provider.max_price" in index
-    assert b"no routing cap is hidden" in index
+    # The workbench must not promise a materialized default ceiling any more.
+    assert b"Disabled means no endpoint-price filter is sent" in index
+    assert b"no routing cap is hidden" not in index
+    assert b"restores the pinned default" not in index
     assert b"Use this explicit ceiling" in script
     assert b"workflow.translation_price_policy" in script
     assert b"workflow.review_price_policy" in script
     assert b"workflow.fallback_price_policy" in script
+
+
+def test_workbench_shows_measured_spend_per_call_without_a_dollar_gate(
+    tmp_path: Path,
+) -> None:
+    """An operator must be able to read each paid call and the running total."""
+
+    with running_server(tmp_path / "runs") as server:
+        index = request(server, "/")[2]
+        script = request(server, "/app.js")[2]
+        styles = request(server, "/styles.css")[2]
+
+    assert b'id="receipts-table"' in index
+    assert b'id="metric-prompt-tokens"' in index
+    assert b'id="metric-completion-tokens"' in index
+    assert b'id="metric-reasoning-tokens"' in index
+    assert b"Measured cost" in index
+    assert b"Dearest single call" in index
+    assert b'id="metric-max-price"' in index
+    assert b"No dollar ceiling stops a run" in index
+    assert b".receipts-table" in styles
+    assert b"function renderReceipts" in script
+    assert b"function formatExactCost" in script
+    assert b"'not sent'" in script
+    # Spend is reported, never enforced: no threshold may live in the browser.
+    assert b"0.20" not in script
+    assert b"0.20" not in index
 
 
 def test_upload_labels_are_reduced_to_safe_display_names() -> None:

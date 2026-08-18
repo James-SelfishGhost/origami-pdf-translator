@@ -22,6 +22,8 @@ from pydantic import (
 )
 
 from .models import (
+    BilledResponse,
+    FailedModelResponse,
     GlossaryEntry,
     NonEmptyString,
     StrictModel,
@@ -44,7 +46,7 @@ DEFAULT_PROMPT_VERSION = "origami-translation-v7"
 DEFAULT_REVIEW_PROMPT_VERSION = "origami-review-v3"
 DEFAULT_OPENROUTER_MODEL = "z-ai/glm-5.2"
 DEFAULT_CORRECTIVE_FALLBACK_MODEL = "openai/gpt-5.6-terra"
-DEFAULT_MAX_OUTPUT_TOKENS = 16_384
+DEFAULT_MAX_OUTPUT_TOKENS = 8_192
 MAX_OUTPUT_TOKENS = 128_000
 #: A generous upper bound on any model context window a run may plan against.
 #: It exists to keep a configured planning limit a sane integer, not to claim a
@@ -53,6 +55,9 @@ MAX_MODEL_CONTEXT_TOKENS = 20_000_000
 MAX_REQUEST_ITEMS = 128
 MAX_ITEM_TEXT_UTF8_BYTES = 16 * 1024
 MAX_REQUEST_TEXT_UTF8_BYTES = 256 * 1024
+_ROUTE_UNAVAILABLE_DETAIL = (
+    "No endpoints found that can handle the requested parameters"
+)
 
 
 class TranslationError(RuntimeError):
@@ -73,8 +78,15 @@ class TranslationHTTPError(TranslationError):
         super().__init__(message)
 
 
+class TranslationRouteUnavailableError(TranslationHTTPError):
+    """OpenRouter temporarily has no route for the exact request parameters."""
+
+
 class TranslationProviderError(TranslationError):
     pass
+
+class TranslationTransientProviderError(TranslationProviderError):
+    """The provider failed after accepting a request and may succeed on retry."""
 
 
 class TranslationLengthError(TranslationProviderError):
@@ -87,11 +99,24 @@ class TranslationSchemaError(TranslationError):
     ``model_response`` is false only when the same exception type reports an
     invariant in already-persisted internal evidence. Those deterministic
     failures must not become retryable merely because they share this type.
+
+    ``billed`` carries the provider envelope's sanitized identity, provenance,
+    metering, and pre-dispatch estimate when the failure rejected the content
+    of a response the provider had already answered with. It stays ``None``
+    when no provider envelope was received, or when the envelope metadata
+    itself was the thing that failed validation.
     """
 
     def __init__(self, message: str, *, model_response: bool = True) -> None:
         self.model_response = model_response
+        self.billed: BilledResponse | None = None
         super().__init__(message)
+
+    def attach_billed_response(self, billed: BilledResponse) -> None:
+        """Record the already-paid response this content failure came from."""
+
+        if self.model_response:
+            self.billed = billed
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,7 +200,17 @@ def resolve_model_price_policy(
     allow_unpriced_model: bool,
     price_policy: ModelPricePolicy | None,
 ) -> ModelPricePolicy:
-    """Resolve the explicit or project-default policy sent as a routing ceiling."""
+    """Resolve the pricing a model's cost estimates and identities are read from.
+
+    This is the accounting basis, never a routing ceiling. An explicit policy
+    wins; otherwise the project's pinned pricing for a known model is used. A
+    model the project does not price is refused unless it is explicitly allowed,
+    and an allowed unpriced model must still state the prices its cost
+    accounting will be computed from.
+
+    Only the caller-supplied ``price_policy`` ever becomes ``provider.max_price``
+    on the wire; see :meth:`OpenRouterTranslator._chat_payload`.
+    """
 
     if price_policy is not None:
         return price_policy
@@ -817,6 +852,60 @@ def _json_schema_format(name: str, schema: Mapping[str, object]) -> dict[str, ob
     }
 
 
+def _region_bound_batch_schema(
+    batch_model: type[BaseModel], *, container: str, region_ids: Sequence[str]
+) -> dict[str, object]:
+    """Return one batch schema bound to the exact region IDs this request asks for.
+
+    The generic schema only declares ``region_id`` a string, so a provider that
+    honours strict structured output can still answer a page-3 request with a
+    neighbouring page's IDs. That answer is deterministic for a given prompt, so
+    every epoch of a shared batch reproduces it and every epoch is billed.
+    Binding the permitted ID set and the exact item count to the ordered request
+    makes it unrepresentable before dispatch instead of after payment.
+
+    Only keywords inside the strict structured-output subset providers actually
+    accept are used: ``enum`` on ``region_id`` plus ``minItems`` and ``maxItems``
+    on the batch array. Ordered ``prefixItems`` with a per-position ``const``
+    would additionally pin order and forbid duplicates, but it is outside that
+    subset -- a strict validator rejects the whole request on an unsupported
+    keyword -- so a permutation or a duplicate drawn from the requested set
+    stays representable and the runtime one-to-one gate stays the second gate.
+    """
+
+    schema = batch_model.model_json_schema()
+    properties = schema["properties"]
+    container_schema = properties[container]
+    item_name = str(container_schema["items"]["$ref"]).rsplit("/", 1)[-1]
+    defs = schema["$defs"]
+    item_schema = defs[item_name]
+    item_properties = item_schema["properties"]
+    # At most MAX_REQUEST_ITEMS IDs, far inside every documented enum-size and
+    # schema-string budget, so exactness never costs routability.
+    exact_ids = list(region_ids)
+    return {
+        **schema,
+        "$defs": {
+            **defs,
+            item_name: {
+                **item_schema,
+                "properties": {
+                    **item_properties,
+                    "region_id": {**item_properties["region_id"], "enum": exact_ids},
+                },
+            },
+        },
+        "properties": {
+            **properties,
+            container: {
+                **container_schema,
+                "minItems": len(exact_ids),
+                "maxItems": len(exact_ids),
+            },
+        },
+    }
+
+
 def translation_context_payload(
     request: TranslationRequest, *, prompt_version: str, text: str | None = None
 ) -> dict[str, object]:
@@ -842,7 +931,12 @@ def translation_context_payload(
             {"role": "user", "content": user_content},
         ],
         "response_format": _json_schema_format(
-            "origami_translation_batch", _ModelBatch.model_json_schema()
+            "origami_translation_batch",
+            _region_bound_batch_schema(
+                _ModelBatch,
+                container="results",
+                region_ids=[item.region_id for item in request.items],
+            ),
         ),
     }
 
@@ -859,7 +953,12 @@ def review_context_payload(
             {"role": "user", "content": request_text},
         ],
         "response_format": _json_schema_format(
-            "origami_translation_review", _ModelReviewBatch.model_json_schema()
+            "origami_translation_review",
+            _region_bound_batch_schema(
+                _ModelReviewBatch,
+                container="regions",
+                region_ids=[item.region_id for item in request.items],
+            ),
         ),
     }
 
@@ -993,9 +1092,18 @@ class OpenRouterTranslator:
         self.reasoning = reasoning
         self.reasoning_capability = reasoning_capability
         self.request_context_limit_tokens = request_context_limit_tokens
+        #: What cost estimates and the unmetered-response fallback are priced
+        #: from: the explicit policy, else the project's pinned pricing.
         self.price_policy = resolved_price_policy
+        #: The only routing ceiling ever sent. ``None`` means the operator asked
+        #: for no ``provider.max_price``, so OpenRouter routes on its own terms.
+        self.price_ceiling = price_policy
         self._monotonic = monotonic or time.perf_counter
         self.allow_image_upload = allow_image_upload
+        #: Billed responses this adapter rejected on strict model content, in
+        #: dispatch order. One adapter instance serves exactly one worker, so a
+        #: caller drains it to attribute every paid response to its own chunk.
+        self._billed_failures: list[FailedModelResponse] = []
 
     def __enter__(self) -> Self:
         return self
@@ -1018,33 +1126,93 @@ class OpenRouterTranslator:
         _, estimated_cost = self._prepare_request(request)
         return estimated_cost
 
+    def drain_billed_failures(self) -> tuple[FailedModelResponse, ...]:
+        """Return and clear every billed response rejected since the last drain.
+
+        A caller drains after each dispatched chunk, so responses a fallback or
+        a narrower retry absorbed are still accounted for. The adapter owns no
+        page or stage identity, so only the caller can file these receipts.
+        """
+
+        drained = tuple(self._billed_failures)
+        self._billed_failures.clear()
+        return drained
+
     def translate(self, request: TranslationRequest) -> TranslationBatchResult:
         started_at = self._monotonic()
-        payload_bytes, _ = self._prepare_request(request)
+        payload_bytes, estimated_cost = self._prepare_request(request)
         body = self._post(payload_bytes)
-        model_batch = self._decode_model_json(
-            self._choice_content(body), _ModelBatch, "translation"
+        billed = self._billed_response(
+            body, started_at=started_at, estimated_cost=estimated_cost
         )
-        provenance = self._provenance(body)
-        results = self._validate_and_order_results(request, model_batch, provenance)
-        usage = self._usage(body)
-        cost = self._cost(body, usage)
-        latency_seconds = max(0.0, self._monotonic() - started_at)
         try:
-            return TranslationBatchResult(
-                requested_region_ids=[item.region_id for item in request.items],
-                results=results,
-                response_id=self._optional_str(body, "id"),
-                created=self._optional_int(body, "created"),
-                provenance=provenance,
-                usage=usage,
-                cost=cost,
-                latency_seconds=latency_seconds,
+            model_batch = self._decode_model_json(
+                self._choice_content(body), _ModelBatch, "translation"
             )
-        except ValidationError as exc:
-            raise TranslationSchemaError(
-                self._sanitize(f"OpenRouter response metadata failed validation: {exc}")
-            ) from None
+            results = self._validate_and_order_results(
+                request, model_batch, billed.provenance
+            )
+            try:
+                return TranslationBatchResult(
+                    requested_region_ids=[item.region_id for item in request.items],
+                    results=results,
+                    response_id=billed.response_id,
+                    created=billed.created,
+                    provenance=billed.provenance,
+                    usage=billed.usage,
+                    cost=billed.cost,
+                    latency_seconds=billed.latency_seconds,
+                )
+            except ValidationError as exc:
+                raise TranslationSchemaError(
+                    self._sanitize(
+                        f"OpenRouter response metadata failed validation: {exc}"
+                    )
+                ) from None
+        except (TranslationProviderError, TranslationSchemaError) as exc:
+            self._record_billed_failure(exc, billed)
+            raise
+
+    def _billed_response(
+        self,
+        body: Mapping[str, object],
+        *,
+        started_at: float,
+        estimated_cost: float | None,
+    ) -> BilledResponse:
+        """Read one answered envelope's sanitized identity, provenance, and cost.
+
+        This runs before any strict model-content validation, so the facts that
+        make a paid response accountable exist whether or not the content is
+        acceptable. A failure here is an envelope failure: nothing reliable was
+        parsed, so nothing is attributed.
+        """
+
+        usage = self._usage(body)
+        return BilledResponse(
+            response_id=self._optional_str(body, "id"),
+            created=self._optional_int(body, "created"),
+            provenance=self._provenance(body),
+            usage=usage,
+            cost=self._cost(body, usage),
+            estimated_cost=estimated_cost,
+            latency_seconds=max(0.0, self._monotonic() - started_at),
+        )
+
+    def _record_billed_failure(
+        self,
+        error: TranslationProviderError | TranslationSchemaError,
+        billed: BilledResponse,
+    ) -> None:
+        """Bind one rejected response to the envelope the provider billed for."""
+
+        if isinstance(error, TranslationSchemaError):
+            if not error.model_response:
+                return
+            error.attach_billed_response(billed)
+        self._billed_failures.append(
+            FailedModelResponse(billed=billed, reason=self._sanitize(str(error)))
+        )
 
     def _post(self, payload_bytes: bytes) -> dict[str, object]:
         """Dispatch one prepared payload and return its validated JSON envelope."""
@@ -1078,14 +1246,28 @@ class OpenRouterTranslator:
                 in provider_detail.lower()
             ):
                 message += (
-                    ". The request sent provider.max_price "
-                    f"prompt={self.price_policy.input_usd_per_million_tokens:g} "
-                    "and completion="
-                    f"{self.price_policy.output_usd_per_million_tokens:g} "
-                    "USD per million tokens, with "
+                    (
+                        ". The request sent provider.max_price "
+                        f"prompt={self.price_ceiling.input_usd_per_million_tokens:g}"
+                        " and completion="
+                        f"{self.price_ceiling.output_usd_per_million_tokens:g}"
+                        " USD per million tokens, with "
+                    )
+                    if self.price_ceiling is not None
+                    else ". The request sent no provider.max_price ceiling, with "
+                )
+                message += (
                     f"provider.zdr={str(self.zdr).lower()}. Edit Advanced settings "
                     "→ OpenRouter request price ceilings, or select a model with "
                     "an eligible ZDR route"
+                )
+            if (
+                response.status_code == 404
+                and self._provider_error_message(body)
+                == _ROUTE_UNAVAILABLE_DETAIL
+            ):
+                raise TranslationRouteUnavailableError(
+                    response.status_code, self._sanitize(message)
                 )
             if _is_context_length_rejection(response.status_code, provider_detail):
                 # The provider refused the exact request before generating
@@ -1105,20 +1287,28 @@ class OpenRouterTranslator:
         return body
 
     def _chat_payload(self, context: Mapping[str, object]) -> dict[str, object]:
-        """Wrap one context-bearing envelope in its routing and output settings."""
+        """Wrap one context-bearing envelope in its routing and output settings.
 
+        ``provider.max_price`` is sent only when the operator configured an
+        explicit ceiling. Without one, no price constraint is invented here: the
+        project's pinned pricing informs estimates and cost accounting, and
+        OpenRouter is left free to route within the model it was given.
+        """
+
+        provider: dict[str, object] = {
+            "zdr": self.zdr,
+            "require_parameters": True,
+            "sort": "throughput",
+        }
+        if self.price_ceiling is not None:
+            provider["max_price"] = {
+                "prompt": self.price_ceiling.input_usd_per_million_tokens,
+                "completion": self.price_ceiling.output_usd_per_million_tokens,
+            }
         payload: dict[str, object] = {
             "model": self.model,
             **context,
-            "provider": {
-                "zdr": self.zdr,
-                "require_parameters": True,
-                "sort": "throughput",
-                "max_price": {
-                    "prompt": self.price_policy.input_usd_per_million_tokens,
-                    "completion": self.price_policy.output_usd_per_million_tokens,
-                },
-            },
+            "provider": provider,
             "max_tokens": self.max_tokens,
             "temperature": 0.0,
             "stream": False,
@@ -1231,6 +1421,11 @@ class OpenRouterTranslator:
             finish_reason = choice["finish_reason"]
             if not isinstance(finish_reason, str):
                 raise TypeError("choices[0].finish_reason must be a string")
+            if finish_reason == "error":
+                raise TranslationTransientProviderError(
+                    "OpenRouter response did not finish successfully: "
+                    "finish_reason=error"
+                )
             if finish_reason == "length":
                 raise TranslationLengthError(
                     "OpenRouter response did not finish successfully: "
@@ -1435,6 +1630,18 @@ class OpenRouterTranslator:
             + usage.completion_tokens * self.price_policy.output_usd_per_million_tokens
         ) / 1_000_000
 
+    @staticmethod
+    def _provider_error_message(body: object) -> str | None:
+        if not isinstance(body, Mapping):
+            return None
+        error = body.get("error")
+        if isinstance(error, str):
+            return error
+        if not isinstance(error, Mapping):
+            return None
+        message = error.get("message")
+        return message if isinstance(message, str) else None
+
     def _provider_error_detail(self, body: object) -> str | None:
         if not isinstance(body, Mapping):
             return None
@@ -1556,31 +1763,36 @@ class OpenRouterSemanticReviewer(OpenRouterTranslator):
 
     def review(self, request: TranslationReviewRequest) -> TranslationReviewBatchResult:
         started_at = self._monotonic()
-        payload_bytes, _ = self._prepare_review_request(request)
+        payload_bytes, estimated_cost = self._prepare_review_request(request)
         body = self._post(payload_bytes)
-        model_batch = self._decode_model_json(
-            self._choice_content(body), _ModelReviewBatch, "review"
+        billed = self._billed_response(
+            body, started_at=started_at, estimated_cost=estimated_cost
         )
-        provenance = self._provenance(body)
-        outcomes = self._validate_and_order_outcomes(request, model_batch)
-        usage = self._usage(body)
-        cost = self._cost(body, usage)
-        latency_seconds = max(0.0, self._monotonic() - started_at)
         try:
-            return TranslationReviewBatchResult(
-                requested_region_ids=[item.region_id for item in request.items],
-                outcomes=outcomes,
-                response_id=self._optional_str(body, "id"),
-                created=self._optional_int(body, "created"),
-                provenance=provenance,
-                usage=usage,
-                cost=cost,
-                latency_seconds=latency_seconds,
+            model_batch = self._decode_model_json(
+                self._choice_content(body), _ModelReviewBatch, "review"
             )
-        except ValidationError as exc:
-            raise TranslationSchemaError(
-                self._sanitize(f"OpenRouter response metadata failed validation: {exc}")
-            ) from None
+            outcomes = self._validate_and_order_outcomes(request, model_batch)
+            try:
+                return TranslationReviewBatchResult(
+                    requested_region_ids=[item.region_id for item in request.items],
+                    outcomes=outcomes,
+                    response_id=billed.response_id,
+                    created=billed.created,
+                    provenance=billed.provenance,
+                    usage=billed.usage,
+                    cost=billed.cost,
+                    latency_seconds=billed.latency_seconds,
+                )
+            except ValidationError as exc:
+                raise TranslationSchemaError(
+                    self._sanitize(
+                        f"OpenRouter response metadata failed validation: {exc}"
+                    )
+                ) from None
+        except (TranslationProviderError, TranslationSchemaError) as exc:
+            self._record_billed_failure(exc, billed)
+            raise
 
     def _prepare_review_request(
         self, request: TranslationReviewRequest

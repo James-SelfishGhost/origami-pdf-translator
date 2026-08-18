@@ -158,16 +158,16 @@ output allowance, and no images or hidden reasoning tokens.
 
 Endpoint prices differ materially within one model slug. On 2026-08-15 the
 maximum listed input/output prices per million tokens were $0.28/$0.56 for Flash,
-$1.32/$3.96 for V4 Pro, and $2.31/$7.26 for GLM 5.2. The adapter now estimates
-against those maxima, asks OpenRouter to sort eligible providers by throughput,
-and sends the same maxima as `provider.max_price`. This favors usable latency
-without silently routing to a more expensive endpoint. Those pinned prices also
-drive the reported per-request estimate; no dollar ceiling rejects a request.
-As of v0.1.4 these routing ceilings are explicit persisted request fields and
-may be changed by the operator for a pinned model. A `No endpoints ... max
-price` response records both the exact `provider.max_price` values and the ZDR
-constraint because endpoint eligibility can disappear even when currently
-listed prices remain below the ceiling.
+$1.32/$3.96 for V4 Pro, and $2.31/$7.26 for GLM 5.2. Those pinned observations
+drive conservative per-request estimates and fallback cost accounting.
+
+Version 0.1.4 also sent those maxima as `provider.max_price`. The Milestone 6.75
+clean-room browser run showed that materializing a disabled policy during a
+read-only view could invalidate the saved request/job pair, while the endpoint
+filter itself could reject an otherwise usable route. The default now omits
+`provider.max_price` and lets OpenRouter sort eligible providers by throughput.
+An operator may still persist and send a reviewed explicit ceiling. Measured
+OpenRouter cost wins over every estimate.
 
 ### Controlled crop-vision benchmark — 2026-08-16
 
@@ -359,6 +359,37 @@ accepted hashes.
 or ROCm offload would not address a remaining measured bottleneck large enough
 to justify a second implementation. Evaluate bounded page concurrency only
 after the full-book scheduler exists and a new profile shows useful headroom.
+
+## Clean-room browser workflow evidence — 2026-08-18
+
+The Milestone 6.75 acceptance run installed the final wheel into a new Python
+3.12 environment with an empty run root, then used Chromium for the complete
+pages 1–10 workflow. Four reference prerequisites were derived automatically,
+so 14 pages entered render, OCR, translation, semantic review, corrective
+vision, and available proof generation.
+
+The persisted text route was `deepseek/deepseek-v4-flash-0731` with ZDR off and
+no explicit price policy. OpenRouter reported 121 requests represented by 107
+persisted response receipts. Twenty-two billed responses failed strict output
+validation and were retained as failed receipts. Total measured spend was
+`$0.422566201`; the largest single response was `$0.01328668`. The run recorded
+744,582 total tokens, six bounded retries, and two cache hits. These numbers are
+one document/configuration observation, not a future price, latency, or quality
+guarantee.
+
+The terminal state was `needs_review` with no failed stage. Nine of ten requested
+pages produced page proofs. Page 8 exhausted three corrective semantic-review
+attempts because the model omitted the protected token `IN`; the stage retained
+the prior semantic evidence and became an inspectable review blocker instead of
+failing the run. Pages 1–7 and 9–10 still completed. Chromium comparison of
+pages 1, 8, and 10 showed aligned source/English surfaces and an explicit
+working-preview handoff for page 8.
+
+**Decision:** cheap routing is acceptable for this bounded browser proof only
+when strict validation, failed-response accounting, page-local review
+dispositions, and exact workbench details remain mandatory. The response count
+and rejected-response cost are evidence against treating a low per-token price
+as sufficient production-model selection evidence.
 
 ## Legal and license constraints
 

@@ -336,6 +336,39 @@ class UsageMetadata(StrictModel):
     cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
 
 
+class BilledResponse(StrictModel):
+    """One provider response's sanitized identity, provenance, and metering.
+
+    It is parsed before any strict model-content validation, so a response the
+    provider already billed stays accountable even when its content is
+    rejected. It never carries model content, prompt text, or raw response
+    bytes.
+    """
+
+    schema_version: Literal[1] = 1
+    response_id: str | None = None
+    created: int | None = None
+    provenance: TranslatorProvenance
+    usage: UsageMetadata | None = None
+    #: Provider-measured cost, or this run's priced completion when the
+    #: provider metered tokens but reported no cost. `None` means neither was
+    #: available; it never means the response was free.
+    cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    #: The pre-dispatch estimate this exact request was dispatched under.
+    estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    latency_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+
+
+class FailedModelResponse(StrictModel):
+    """One billed response whose model content failed strict validation."""
+
+    schema_version: Literal[1] = 1
+    billed: BilledResponse
+    #: Sanitized by the adapter before it reaches here. It reports why strict
+    #: validation rejected the response, never the rejected content itself.
+    reason: NonEmptyString
+
+
 class TranslationBatchResult(StrictModel):
     requested_region_ids: Annotated[list[RegionId], Field(min_length=1)]
     results: Annotated[list[TranslationResult], Field(min_length=1)]
