@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Self
@@ -8,6 +10,7 @@ from typing import Literal, Self
 import pytest
 
 import origami_pdf.translation.workflow as translation_workflow
+from origami_pdf.full_book import BookStage
 from origami_pdf.ocr import (
     BackendMetadata,
     OCRPage,
@@ -568,6 +571,65 @@ def test_packet_cache_context_sparse_pages_and_strict_manifest(
     assert changed.cache_hits == 2
     assert FakeTranslator.instances == 2
     assert len(FakeTranslator.translated) == 4
+
+
+def test_packet_reports_the_exact_provider_call_while_it_is_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ocr_path = tmp_path / "ocr.json"
+    write_ocr_page(ocr_path, _packet_page(12, "slow request"))
+
+    class ActivityToken:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+            self.active: dict[str, object] | None = None
+
+        def is_cancelled(self) -> bool:
+            return False
+
+        @contextmanager
+        def provider_call(self, **details: object) -> Generator[None]:
+            self.calls.append(details)
+            self.active = details
+            try:
+                yield
+            finally:
+                self.active = None
+
+    token = ActivityToken()
+
+    class FakeTranslator(_NoBilledTranslationCalls):
+        def __init__(self, **kwargs: object) -> None:
+            self.model = str(kwargs["model"])
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def translate(self, request: TranslationRequest) -> TranslationBatchResult:
+            assert token.active == {
+                "stage": BookStage.TRANSLATE,
+                "page_index": 12,
+                "chunk_index": 0,
+                "chunk_count": 1,
+                "model": DEFAULT_OPENROUTER_MODEL,
+                "region_count": 1,
+            }
+            return _batch(request)
+
+    monkeypatch.setattr(translation_workflow, "OpenRouterTranslator", FakeTranslator)
+    translate_ocr_packet(
+        [ocr_path],
+        output_dir=tmp_path / "translation",
+        glossary=_glossary(),
+        model=DEFAULT_OPENROUTER_MODEL,
+        cancellation=token,
+    )
+
+    assert token.active is None
+    assert len(token.calls) == 1
 
 
 def test_packet_failures_preserve_billed_artifacts_without_retrying_calls(

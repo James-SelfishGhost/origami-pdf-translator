@@ -17,7 +17,12 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 from origami_pdf.manifest import Sha256, atomic_write_json
 from origami_pdf.ocr import OCRPage, OCRRegion, read_ocr_page
 
-from ..full_book import Cancellation, FullBookCancelled
+from ..full_book import (
+    BookStage,
+    Cancellation,
+    FullBookCancelled,
+    provider_call_activity,
+)
 from .cache import translation_cache_key
 from .glossary import GlossaryApplicabilityOverride, GlossaryArtifact
 from .models import (
@@ -456,9 +461,23 @@ def _translate_with_fallback(
     primary: OpenRouterTranslator,
     fallback: OpenRouterTranslator | None,
     request: TranslationRequest,
+    *,
+    cancellation: Cancellation | None = None,
+    page_index: int = 0,
+    chunk_index: int = 0,
+    chunk_count: int = 1,
 ) -> TranslationBatchResult:
     try:
-        return primary.translate(request)
+        with provider_call_activity(
+            cancellation,
+            stage=BookStage.TRANSLATE,
+            page_index=page_index,
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            model=getattr(primary, "model", "unreported"),
+            region_count=len(request.items),
+        ):
+            return primary.translate(request)
     except TranslationSchemaError as exc:
         if fallback is None or not exc.model_response:
             raise
@@ -481,7 +500,16 @@ def _translate_with_fallback(
         primary_failure = exc
 
     try:
-        return fallback.translate(request)
+        with provider_call_activity(
+            cancellation,
+            stage=BookStage.TRANSLATE,
+            page_index=page_index,
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            model=getattr(fallback, "model", "unreported"),
+            region_count=len(request.items),
+        ):
+            return fallback.translate(request)
     except TranslationError as fallback_failure:
         raise TranslationFallbackError(
             primary_model=primary.model,
@@ -495,9 +523,22 @@ def _translate_with_bisection(
     primary: OpenRouterTranslator,
     fallback: OpenRouterTranslator | None,
     request: TranslationRequest,
+    *,
+    cancellation: Cancellation | None = None,
+    page_index: int = 0,
+    chunk_index: int = 0,
+    chunk_count: int = 1,
 ) -> TranslationBatchResult:
     try:
-        return _translate_with_fallback(primary, fallback, request)
+        return _translate_with_fallback(
+            primary,
+            fallback,
+            request,
+            cancellation=cancellation,
+            page_index=page_index,
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+        )
     except TranslationError as exc:
         bisectable_failure = (
             exc.primary_error if isinstance(exc, TranslationFallbackError) else exc
@@ -506,7 +547,11 @@ def _translate_with_bisection(
             len(request.items) == 1
             or not isinstance(
                 bisectable_failure,
-                (TranslationLengthError, TranslationContextError, TranslationSchemaError),
+                (
+                    TranslationLengthError,
+                    TranslationContextError,
+                    TranslationSchemaError,
+                ),
             )
             or (
                 isinstance(bisectable_failure, TranslationSchemaError)
@@ -521,6 +566,10 @@ def _translate_with_bisection(
             primary,
             fallback,
             request.model_copy(update={"items": list(items)}),
+            cancellation=cancellation,
+            page_index=page_index,
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
         )
         for items in (request.items[:split_at], request.items[split_at:])
     ]
@@ -712,7 +761,13 @@ def translate_ocr_page(
                 chunk_path = _chunk_artifact_path(destination, page, chunk_index)
                 try:
                     result = _translate_with_bisection(
-                        translator, fallback, chunk_requests[chunk_index]
+                        translator,
+                        fallback,
+                        chunk_requests[chunk_index],
+                        cancellation=None,
+                        page_index=page.page_index,
+                        chunk_index=chunk_index,
+                        chunk_count=len(chunk_requests),
                     )
                 finally:
                     # A paid response stays accountable even when the chunk it
@@ -1094,6 +1149,10 @@ def translate_ocr_packet(
                                     worker,
                                     fallback_worker,
                                     chunk_requests[index][chunk_index],
+                                    cancellation=cancellation,
+                                    page_index=pages[index].page_index,
+                                    chunk_index=chunk_index,
+                                    chunk_count=len(chunk_requests[index]),
                                 )
                             finally:
                                 # A paid response stays accountable even when

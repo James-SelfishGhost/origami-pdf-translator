@@ -19,7 +19,12 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 from origami_pdf.manifest import Sha256, atomic_write_json
 from origami_pdf.ocr import OCRPage, read_ocr_page
 
-from ..full_book import Cancellation, FullBookCancelled
+from ..full_book import (
+    BookStage,
+    Cancellation,
+    FullBookCancelled,
+    provider_call_activity,
+)
 from .corrective_vision import semantic_review_vision_evidence
 from .glossary import GlossaryArtifact
 from .models import (
@@ -715,7 +720,14 @@ def review_translation_packet(
                     request = chunk_requests[page_index][chunk_index]
                     try:
                         try:
-                            result = _review_with_bisection(worker, request)
+                            result = _review_with_bisection(
+                                worker,
+                                request,
+                                cancellation=cancellation,
+                                page_index=pages[page_index].page_index,
+                                chunk_index=chunk_index,
+                                chunk_count=len(chunk_requests[page_index]),
+                            )
                         finally:
                             # A paid response stays accountable even when the
                             # chunk it paid for never settles.
@@ -1280,11 +1292,25 @@ def _review_chunk_request_sha256(
 def _review_with_bisection(
     reviewer: OpenRouterSemanticReviewer,
     request: TranslationReviewRequest,
+    *,
+    cancellation: Cancellation | None = None,
+    page_index: int = 0,
+    chunk_index: int = 0,
+    chunk_count: int = 1,
 ) -> TranslationReviewBatchResult:
     """Retry length or coverage-limited review as smaller exact-ID requests."""
 
     try:
-        return reviewer.review(request)
+        with provider_call_activity(
+            cancellation,
+            stage=BookStage.REVISE,
+            page_index=page_index,
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            model=getattr(reviewer, "model", "unreported"),
+            region_count=len(request.items),
+        ):
+            return reviewer.review(request)
     except TranslationLengthError:
         if len(request.items) == 1:
             raise
@@ -1304,6 +1330,10 @@ def _review_with_bisection(
         _review_with_bisection(
             reviewer,
             _review_subrequest(request, items),
+            cancellation=cancellation,
+            page_index=page_index,
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
         )
         for items in (request.items[:split_at], request.items[split_at:])
     ]

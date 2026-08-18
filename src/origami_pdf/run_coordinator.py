@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -128,17 +129,40 @@ _JOB_LOCKS: dict[Path, threading.RLock] = {}
 # --------------------------------------------------------------------------- #
 
 
+class ActiveProviderCall(StrictModel):
+    """One provider request currently awaiting a response in this process."""
+
+    stage: BookStage
+    page_index: Annotated[int, Field(ge=0)]
+    chunk_index: Annotated[int, Field(ge=0)]
+    chunk_count: Annotated[int, Field(ge=1)]
+    model: NonEmptyString
+    region_count: Annotated[int, Field(ge=1)]
+    started_at: datetime
+
+    @field_validator("started_at")
+    @classmethod
+    def started_at_is_aware(cls, value: datetime) -> datetime:
+        return aware_timestamp(value)
+
+    @model_validator(mode="after")
+    def chunk_is_inside_batch(self) -> ActiveProviderCall:
+        if self.chunk_index >= self.chunk_count:
+            raise ValueError("chunk_index must be smaller than chunk_count")
+        return self
+
+
 class CancellationToken:
-    """One thread-safe cooperative stop signal for exactly one invocation.
+    """One thread-safe stop signal plus live provider-call observability."""
 
-    A cancelled token never reports itself uncancelled again, so both scheduler
-    layers may poll it from any worker thread and reach the same decision.
-    """
+    __slots__ = ("_active", "_clock", "_event", "_guard", "_next_call_id")
 
-    __slots__ = ("_event",)
-
-    def __init__(self) -> None:
+    def __init__(self, *, clock: Clock = utc_now) -> None:
         self._event = threading.Event()
+        self._clock = clock
+        self._guard = threading.Lock()
+        self._active: dict[int, ActiveProviderCall] = {}
+        self._next_call_id = 0
 
     def cancel(self) -> None:
         """Request that both scheduler layers stop submitting new work."""
@@ -161,6 +185,54 @@ class CancellationToken:
 
         if self._event.is_set():
             raise RunCancelled("the run was stopped after its current work")
+
+    @contextmanager
+    def provider_call(
+        self,
+        *,
+        stage: BookStage,
+        page_index: int,
+        chunk_index: int,
+        chunk_count: int,
+        model: str,
+        region_count: int,
+    ) -> Generator[None]:
+        """Track one already-submitted provider request until it returns."""
+
+        call = ActiveProviderCall(
+            stage=stage,
+            page_index=page_index,
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            model=model,
+            region_count=region_count,
+            started_at=aware_timestamp(self._clock()),
+        )
+        with self._guard:
+            call_id = self._next_call_id
+            self._next_call_id += 1
+            self._active[call_id] = call
+        try:
+            yield
+        finally:
+            with self._guard:
+                self._active.pop(call_id, None)
+
+    def active_provider_calls(self) -> tuple[ActiveProviderCall, ...]:
+        """Return a stable oldest-first snapshot for one dashboard poll."""
+
+        with self._guard:
+            return tuple(
+                sorted(
+                    self._active.values(),
+                    key=lambda call: (
+                        call.started_at,
+                        call.stage.value,
+                        call.page_index,
+                        call.chunk_index,
+                    ),
+                )
+            )
 
 
 class RunCancelled(FullBookCancelled):
@@ -794,6 +866,7 @@ class RunProgressProjection(StrictModel):
     stages: Annotated[tuple[StageRail, ...], Field(min_length=1)]
     document: Annotated[tuple[DocumentStageProjection, ...], Field(min_length=1)]
     pages: tuple[PageState, ...] = ()
+    active_provider_calls: tuple[ActiveProviderCall, ...] = ()
     usage: RunUsage
     #: Present once an invocation has written its report.
     report_status: RunProgressState | None = None
@@ -804,7 +877,11 @@ class RunProgressProjection(StrictModel):
 
 
 def project_progress(
-    run_dir: str | Path, job: RunJob, *, clock: Clock = utc_now
+    run_dir: str | Path,
+    job: RunJob,
+    *,
+    clock: Clock = utc_now,
+    active_provider_calls: Sequence[ActiveProviderCall] = (),
 ) -> RunProgressProjection:
     """Project one run's persisted evidence into the browser's progress view.
 
@@ -825,6 +902,7 @@ def project_progress(
         document_id=job.document_id,
         job=job,
         blocked=job.blocked,
+        active_provider_calls=tuple(active_provider_calls),
         stages=_stage_rails(ledger, job, configured=configured, selected=selected),
         document=_document_rails(root, job),
         pages=_page_states(ledger, job, selected=selected),
@@ -1170,7 +1248,10 @@ def _projected_retries(
             continue
         current_identity = stage_config_identity(ledger.spec, stage)
         entries = [
-            entry for page in ledger.pages for entry in page.stages if entry.stage is stage
+            entry
+            for page in ledger.pages
+            for entry in page.stages
+            if entry.stage is stage
         ]
         if (
             manifest.document_id != ledger.spec.document_id
@@ -1213,9 +1294,7 @@ def _usage(
     # One canonical receipt set answers every count: a page that settled
     # contributes its own chunk evidence, a partial or stopped page contributes
     # its standalone chunks, and no request digest is ever counted twice.
-    receipts = book_run_receipts(
-        root, document_id=job.document_id, manifests=manifests
-    )
+    receipts = book_run_receipts(root, document_id=job.document_id, manifests=manifests)
     retries = 0 if ledger is None else _projected_retries(ledger, manifests)
     started_at = None
     updated_at = None
@@ -1314,12 +1393,23 @@ class RunCoordinator:
             return self._reconciled(root, self._require_job(root))
 
     def progress(self, run_dir: str | Path) -> RunProgressProjection:
-        """Project one run's persisted progress for the browser."""
+        """Project persisted progress plus this process's live provider calls."""
 
         root = resolve_run_dir(run_dir)
         with _job_lock(root):
             job = self._reconciled(root, self._require_job(root))
-            return project_progress(root, job, clock=self._clock)
+            live = self._live_run(root)
+            active_provider_calls = (
+                live.token.active_provider_calls()
+                if live is not None and live.generation == job.generation
+                else ()
+            )
+            return project_progress(
+                root,
+                job,
+                clock=self._clock,
+                active_provider_calls=active_provider_calls,
+            )
 
     def save_request(self, run_dir: str | Path, request: RunRequest) -> RunJob:
         """Persist one request and its matching ready job as one transition.
@@ -1532,7 +1622,7 @@ class RunCoordinator:
                     ),
                 )
                 write_run_job(run_job_path(root), started)
-                token = CancellationToken()
+                token = CancellationToken(clock=self._clock)
                 thread = threading.Thread(
                     target=self._execute,
                     args=(root, request, started, token),
@@ -1956,6 +2046,7 @@ __all__ = [
     "RESUMABLE_JOB_STATES",
     "RETRY_ARTIFACT_NAME",
     "STAGE_LABELS",
+    "ActiveProviderCall",
     "CancellationToken",
     "CoordinatorError",
     "DocumentStageProjection",

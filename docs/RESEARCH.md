@@ -4,21 +4,23 @@
 
 **Scope:** Japanese scanned origami books, English output, page fidelity, local Python implementation, optional OpenRouter models
 
-## Executive conclusion
+## Short answer
 
-No reviewed project directly satisfies all requirements for the local sample.
+No reviewed project already does everything this tool needs for the sample.
 
-The most reliable route is a staged image-document pipeline:
+The safest approach is a clear sequence:
 
-1. preserve or render each page at source quality;
-2. benchmark Japanese-specialized OCR against a broad document OCR engine;
-3. translate ordered regions with origami terminology and page context;
-4. independently review fidelity;
-5. remove only source glyphs, not whole diagram areas;
-6. typeset searchable English in constrained regions; and
-7. re-OCR and visually compare the finished pages.
+1. extract or render each page without losing quality;
+2. compare Japanese OCR tools on the same pages;
+3. translate text in reading order with nearby steps and origami terms;
+4. have a separate review check the meaning;
+5. remove only the Japanese text pixels, not nearby diagram lines;
+6. place searchable English in the available space; and
+7. scan the finished pages again and compare them with the source.
 
-Start with a CLI and persisted page artifacts. A local review UI is valuable later, but it cannot compensate for weak OCR, destructive masks, or untraceable translation.
+Start with a command-line tool that saves every page result. Add the browser on
+top of those files. A browser cannot fix weak OCR, damaged diagrams, or a
+translation whose source cannot be traced.
 
 ## Local sample findings
 
@@ -57,14 +59,14 @@ The sample is not a born-digital text PDF. A translator that only replaces PDF t
 
 | Tool | What it provides | Fit for this project | Important limits / license | Decision |
 |---|---|---|---|---|
-| **YomiToku** | Japanese-specific OCR, layout analysis, reading-order estimation, tables, JSON/Markdown/searchable-PDF output; supports vertical text and 7,000+ Japanese characters | Strong primary OCR candidate for printed Japanese instructional pages; lightweight CPU mode is relevant on Apple Silicon | Software/models are governed by CC BY-NC-SA plus a restrictive commercial-use guideline. Downstream users must review those separate terms; this backend is not a commercial default | Benchmark as a non-commercial primary OCR candidate |
+| **YomiToku** | Japanese-specific OCR, layout analysis, reading-order estimation, tables, JSON/Markdown/searchable-PDF output; supports vertical text and 7,000+ Japanese characters | Strong primary OCR candidate for printed Japanese instructional pages; lightweight CPU mode is relevant on Apple Silicon | Software/models are governed by CC BY-NC-SA plus a restrictive commercial-use guideline. Downstream users must review those separate terms; this engine is not a commercial default | Benchmark as a non-commercial primary OCR candidate |
 | **PaddleOCR / PP-StructureV3** | Apache-2.0 OCR and document layout stack; Japanese support; fine-grained coordinates; broad PDF/image parsing | Strong secondary OCR/layout candidate and commercially permissive fallback | Larger and more complex stack. General document benchmarks do not establish accuracy on this specific book | Benchmark against YomiToku |
 | **PP-DocTranslation** | PP-StructureV3 parsing plus LLM translation; glossary/few-shot hooks; accepts OpenAI-compatible model services | Useful baseline for OCR, reading order, and terminology-aware translation; OpenRouter may fit through its configurable OpenAI-compatible base URL | Documented translation result is structured Markdown, with optional DOCX export—not a repaired page-faithful English scan. It does not solve glyph removal or diagram-safe typesetting | Evaluate as a baseline/component, not final renderer |
 | **manga-ocr** | Apache-2.0 Japanese recognizer robust to vertical/horizontal text, furigana, image backgrounds, fonts, and low-quality scans | Useful fallback recognizer for difficult cropped labels | It is a recognizer, not a detector/layout engine, and its own documentation warns it may hallucinate text on blank images | Optional crop-level fallback only |
 | **OCRmyPDF / Tesseract** | Mature scanned-PDF handling, repair, deskew, and searchable OCR layer | Good ingest/preflight baseline and possible output packaging aid | Tesseract may misorder complex layouts and does not infer paragraphs/headings; it does not translate or remove source text | Keep as a diagnostic/baseline, not core OCR |
-| **PDFMathTranslate / BabelDOC** | Layout-preserving PDF translation, many model backends, CLI/UI, document intermediate representation | Useful architectural reference for separation of parsing, translation, and rendering | Scientific-document focus; the project paper identifies weak scanned-PDF OCR, while BabelDOC’s OCR workaround is described as suitable only for black text on white backgrounds. Both codebases are AGPL-3.0 | Do not fork as the initial foundation |
+| **PDFMathTranslate / BabelDOC** | Layout-preserving PDF translation, many model engines, CLI/UI, document intermediate representation | Useful architectural reference for separation of parsing, translation, and rendering | Scientific-document focus; the project paper identifies weak scanned-PDF OCR, while BabelDOC’s OCR workaround is described as suitable only for black text on white backgrounds. Both codebases are AGPL-3.0 | Do not fork as the initial foundation |
 | **manga-image-translator** | End-to-end image text detection, OCR, translation, LaMa-style inpainting, rendering, glossary, CLI/web modes | Closest open-source reference for the complete image replacement flow | Manga-specific detectors/renderers and a large configuration surface; GPL-3.0. Dense instructional pages differ from speech balloons | Study algorithms and behavior; do not copy code casually |
-| **IOPaint** | Apache-2.0 batch image inpainting with LaMa and Apple Silicon support | Practical optional backend where flat/texture reconstruction cannot erase glyphs cleanly | Model weights may have separate licenses; generative inpainting can damage fold lines and must be masked/audited tightly | Optional escalation backend |
+| **IOPaint** | Apache-2.0 batch image inpainting with LaMa and Apple Silicon support | Practical optional engine where flat/texture reconstruction cannot erase glyphs cleanly | Model weights may have separate licenses; generative inpainting can damage fold lines and must be masked/audited tightly | Optional escalation engine |
 
 ## Existing project analysis
 
@@ -84,7 +86,7 @@ PP-DocTranslation is the most relevant newly available baseline. It:
 - accepts custom translation instructions, output rules, and glossary examples; and
 - supports a configurable OpenAI-compatible LLM service.
 
-However, the documented translated artifact is Markdown; the visual parse endpoint can export DOCX. Neither output replaces source Japanese within the scanned page while preserving the original diagram composition. It may substantially reduce the amount of parsing and translation code needed, but it does not remove the custom cleanup/typesetting requirement.
+However, the documented translated file is Markdown; the visual parse endpoint can export DOCX. Neither output replaces source Japanese within the scanned page while preserving the original diagram composition. It may substantially reduce the amount of parsing and translation code needed, but it does not remove the custom cleanup/typesetting requirement.
 
 ### Japanese OCR choice
 
@@ -97,22 +99,30 @@ YomiToku is purpose-trained for Japanese documents and exposes document layout p
 
 Do not select by project popularity or published aggregate benchmark. Score the representative pages in `docs/ROADMAP.md` for character error, missed regions, reading order, and box quality.
 
-Both candidates are installable as optional extras: `uv sync --extra ocr-yomitoku` and `uv sync --extra ocr-paddle` (pinned to `paddlepaddle==3.3.1` plus `paddleocr[doc-parser]==3.7.0`, current Python 3.12–compatible releases per public PyPI metadata). Installation only establishes package availability; both stacks may download model weights on first real use. The adapters now record the resolved packages, profile toggles, model cache identities, licenses, sizes, and SHA-256 checksums.
+Both candidates are installable as optional extras: `uv sync --extra ocr-yomitoku` and `uv sync --extra ocr-paddle` (pinned to `paddlepaddle==3.3.1` plus `paddleocr[doc-parser]==3.7.0`, current Python 3.12–compatible releases per public PyPI metadata). Installation only establishes package availability; both stacks may download model weights on first real use. The integrations now record the resolved packages, setup toggles, model cache identities, licenses, sizes, and SHA-256 checksums.
 
 ### Representative OCR bakeoff — 2026-08-15
 
-The first macOS Apple Silicon CPU comparison used one-based PDFs 1, 9, 10, 13, 74, 81, and 112 at 300 dpi. Both backends used the same rendered page artifacts. YomiToku used its lite profile; PaddleOCR used an OCR-only Japanese server-model profile with document orientation, unwarping, formula, table, chart, seal, region, and textline-orientation models disabled.
+The first macOS Apple Silicon CPU comparison used one-based PDFs 1, 9, 10, 13, 74, 81, and 112 at 300 dpi. Both engines used the same rendered page files. YomiToku used its lite setup; PaddleOCR used an OCR-only Japanese server-model setup with document orientation, unwarping, formula, table, chart, seal, region, and textline-orientation models disabled.
 
-| Backend | Regions | OCR runtime | Isolated wall time | Isolated max RSS |
+| Engine | Regions | OCR runtime | Isolated wall time | Isolated max RSS |
 |---|---:|---:|---:|---:|
 | YomiToku 0.14.0 lite | 167 | 10.81 s | 17.06 s | 3.19 GiB |
 | PaddleOCR 3.7.0 / PaddlePaddle 3.3.1 | 180 | 165.51 s | 175.38 s | 42.36 GiB |
 
 The manually reviewed page-9 transcription contained ten regions. YomiToku scored 0.0000 CER, 1.0000 region recall, 0.0000 false-region rate, and 1.0000 reading-order accuracy. PaddleOCR scored 0.0522 CER, 0.8000 recall, 0.1111 false-region rate, and 1.0000 reading-order accuracy. The truth polygons were seeded from YomiToku and accepted by visual review, so YomiToku’s 1.0000 polygon IoU and PaddleOCR’s 0.7553 polygon IoU are not an independent geometry comparison.
 
-The seven-page disagreement artifact contains 109 records: 70 overlapping regions with differing text and 39 backend-only regions. Overlay review showed that PaddleOCR’s line polygons recover useful fine labels and step numbers, especially on PDFs 10 and 74, while YomiToku more naturally groups prose and instructional blocks. Both still miss or disagree on tiny labels. The full-page Paddle profile is about 15 times slower and its measured memory footprint is unsuitable as the portable CPU fallback.
+The seven-page disagreement file contains 109 records: 70 overlapping regions
+with different text and 39 regions found by only one OCR engine. PaddleOCR found
+some useful tiny labels and step numbers, especially on PDFs 10 and 74.
+YomiToku grouped paragraphs and instruction blocks more naturally. Both missed
+or disagreed on tiny labels. PaddleOCR was about 15 times slower and used too
+much memory to serve as the normal CPU fallback.
 
-**Decision:** use YomiToku lite as the provisional primary OCR backend for this sample and platform. Keep PaddleOCR as comparison evidence and a possible future crop-level fallback only after a bounded-memory crop benchmark. Expand independently drawn truth beyond page 9 before calling OCR quality production-ready. Linux x86_64 CPU and AMD/ROCm remain hardware gates.
+**Decision:** use YomiToku lite as the temporary OCR default for this sample on
+the Mac. Keep PaddleOCR for comparisons. Test it on small crops only after a
+memory-limited crop comparison. Add independently reviewed truth beyond page 9
+before claiming production OCR quality. Linux CPU and AMD/ROCm remain untested.
 
 ## OpenRouter findings
 
@@ -121,7 +131,7 @@ OpenRouter’s current documentation supports the project’s needed model opera
 - Python SDK and direct `/api/v1/chat/completions` access;
 - local image input as base64 data URLs for vision-capable models;
 - multiple images in one request, subject to model/provider limits;
-- strict JSON-schema response formats on compatible endpoints;
+- strict JSON-JSON format response formats on compatible endpoints;
 - programmatic model discovery instead of hard-coded “best model” assumptions;
 - per-request Zero Data Retention routing with `provider.zdr: true`; and
 - a text-only asynchronous Batch API with a 24-hour window and typically 50% token pricing.
@@ -140,7 +150,7 @@ The Batch API currently rejects images and files, so page-aware vision review ca
 ### Text-model packet benchmark — 2026-08-15
 
 The seven-page YomiToku packet contains 167 regions. All routes received the same
-accepted glossary, neighboring-page policy, strict response schema, 8,192-token
+accepted glossary, neighboring-page policy, strict response JSON format, 8,192-token
 output allowance, and no images or hidden reasoning tokens.
 
 - `z-ai/glm-5.2` through StreamLake completed in 147.15 seconds. It used 18,204
@@ -149,9 +159,9 @@ output allowance, and no images or hidden reasoning tokens.
   OCR-corrupted or diagram-dependent regions before the crop-evidence phase
   below.
 - `deepseek/deepseek-v4-flash-0731` completed 4/7 pages and 82/167 regions for
-  $0.004746213 in retained artifacts. One recorded page took 275.66 seconds.
+  $0.004746213 in retained files. One recorded page took 275.66 seconds.
   Blocking the initially observed 4-token/s provider did not make the full packet
-  pass the latency gate.
+  pass the latency check.
 - `deepseek/deepseek-v4-pro-0813` repeatedly returned HTTP 429 and completed only
   the 3-region cover page. The retained page cost $0.00985248 and took 57.10
   seconds. It was not editorially scored as a packet.
@@ -166,42 +176,49 @@ clean-room browser run showed that materializing a disabled policy during a
 read-only view could invalidate the saved request/job pair, while the endpoint
 filter itself could reject an otherwise usable route. The default now omits
 `provider.max_price` and lets OpenRouter sort eligible providers by throughput.
-An operator may still persist and send a reviewed explicit ceiling. Measured
+The user may still save and send a reviewed explicit ceiling. Measured
 OpenRouter cost wins over every estimate.
 
 ### Controlled crop-vision benchmark — 2026-08-16
 
 `benchmark-vision-crops` was used only for the nine text-review regions that
 needed diagram or source-image evidence. For each named OCR region, it generated
-a bounded source/diagram crop pair locally; no full page was uploaded. Every
+a limited source/diagram crop pair locally; no full page was uploaded. Every
 candidate pinned an exact model, provider, endpoint tag, UTC pricing snapshot,
 input/output/reasoning prices, image-token accounting rule, and output-token
-parameter. The workflow required a timeout, strict response schema, local report
+parameter. The workflow required a timeout, strict response JSON format, local report
 validation, and content-hash caching. Every candidate request is estimated and
 every billed cost recorded, but no dollar ceiling rejects a request.
-Cache identity includes crop/request content, prompt/schema,
+Cache identity includes crop/request content, prompt/JSON format,
 route/prices, privacy mode, and output policy; an identical successful request
 does not make another network call.
 
 All runs explicitly used `--no-zdr` and record `zdr=false`. This is an
 acknowledged non-ZDR benchmark on rights-cleared crops, not a production privacy
-decision. The canonical aggregate is
+decision. The official aggregate is
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`.
 It deduplicates one repeated request SHA-256 and records 65 unique attempts, 26
 successes, 39 failures, and $0.04309195 actual network cost.
 
-For the current 114-page sample, the user subsequently stated that the source
-is not private and authorized relevant bounded crops on any configured vision
-endpoint, including non-ZDR routes. This removes privacy as a blocker for
-additional sample work, but it does not establish model quality or change the
-implemented crop-only request boundary. Route, privacy, input, and cost
-provenance remain required.
+On 2026-08-18, the user confirmed that the current 114-page sample is not
+private and authorized both relevant crops and individual full-page images on
+configured vision endpoints, including non-ZDR routes. This does not authorize
+the PDF or a multi-page upload. Full-page support is not implemented yet, so
+existing requests remain crop-only.
+
+The final product is not sample-limited. For every imported document it must
+offer **No vision images**, **Crops only**, and **Crops + full pages**. The
+choice defaults to no images, belongs only to that document, and may be changed
+by a user who is allowed to process it. `plan_final.md` still requires a
+reviewed comparison and an exact saved pass/fail decision before a model may use
+full pages during normal repair. Permission allows the upload; it does not prove
+model quality.
 
 | Route | Crop result | Actual cost | Interpretation |
 |---|---:|---:|---|
-| `google/gemini-3.7-flash` / `google-ai-studio` | 9/9 strict-schema successes | $0.03016425 | Confirmed all nine final decisions |
-| `google/gemini-3.1-flash-lite` / `google-ai-studio` | 9/9 usable successes in v2 | $0.0073145 | Corroborating crop evidence; v1 also retained six provider-pin and three schema failures |
-| `google/gemini-2.5-flash` / `google-ai-studio` | 8 strict successes; 1 schema-invalid response safely rejected | $0.0056132 | Usable corroboration with one enforced schema failure |
+| `google/gemini-3.7-flash` / `google-ai-studio` | 9/9 valid JSON responses | $0.03016425 | Confirmed all nine final decisions |
+| `google/gemini-3.1-flash-lite` / `google-ai-studio` | 9/9 usable responses in v2 | $0.0073145 | Corroborating crop evidence; v1 also retained six provider-pin and three invalid-JSON responses |
+| `google/gemini-2.5-flash` / `google-ai-studio` | 8 valid responses; 1 invalid-JSON response safely rejected | $0.0056132 | Usable corroboration with one correctly rejected response |
 | `qwen/qwen3-vl-30b-a3b-instruct` / tested Alibaba, Novita, and Novita BF16 routes | 0/19; HTTP 404 | $0 | Availability evidence only |
 | `openai/gpt-5.6-luna` / tested OpenAI and Azure routes | 0/10; HTTP 404 | $0 | Availability evidence only |
 
@@ -230,10 +247,11 @@ Each request should include:
 - preceding/following instructions;
 - the current origami glossary;
 - page title/model name;
-- selected, named source/diagram crop pairs when visual context matters; never a
-  full-page image;
+- visual evidence allowed by the selected path: named source/diagram crop pairs
+  now, or one authorized full-page image after that path is built and passes its
+  required comparison;
 - explicit rules to preserve numbers, measurements, labels, and fold direction; and
-- a strict response schema with uncertainty and review fields.
+- a strict response JSON format with uncertainty and review fields.
 
 A second pass should verify semantic fidelity, not rewrite for style. It should specifically compare:
 
@@ -256,7 +274,7 @@ The 2026-08-16 manual cross-section found four distinct populations:
 - secondary PaddleOCR output was generally weaker than the selected YomiToku
   primary on the sampled pages; 96 raw disagreements were comparison evidence,
   not 96 proven OCR defects;
-- semantic review found real problems such as `ロ.70` versus `p.70`, a missing
+- meaning review found real problems such as `ロ.70` versus `p.70`, a missing
   arrow, a wrong pinch-fold term, and omitted instruction text, but also carried
   already-applied structured corrections forward as permanent blockers;
 - 66 proof failures reduced to 47 minimum-font text-fit failures, 7 cleanup-mask
@@ -266,7 +284,7 @@ The 2026-08-16 manual cross-section found four distinct populations:
   real OCR/translation correction.
 
 The automation consequence is to preserve the strict geometry, residue,
-searchability, and visual-integrity gates while making semantic review
+searchability, and visual-integrity checks while making meaning review
 convergent: apply structured corrections, rereview the effective English,
 escalate exact OCR/diagram crops to vision, and retry text fit with concise
 layout-aware English or deterministic region grouping.
@@ -301,14 +319,14 @@ Visual integrity should compare source and output outside the union of approved 
 The final sample proof is
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013-v3/proof.pdf`
 (SHA-256 `733f3fd5e467091a4e7e7e78782ae9f409b91f315c288d6583daebcc9951f503`).
-Its schema-4 record is
+Its version-4 record is
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/proofs/page-0013/audit.json`
 (SHA-256 `49cab7b4b3029f40baff1734fb26a9505cc610d2aebd311669b3b0dca6d31aaf`).
 All 10 blocking audits pass: readability and page boxes; extractable English;
-Unicode and raster residue; exact region dispositions; minimum font size;
+Unicode and raster residue; exact region statuses; minimum font size;
 contrast; protected-region overlap; and visual integrity outside masks.
 
-The proof has 22 placements over 38 dispositions. Fonts range from 6 to 14.5 pt;
+The proof has 22 placements over 38 statuses. Fonts range from 6 to 14.5 pt;
 four replacement boxes expand safely; two embedded markers are preserved and
 protected separately from their surrounding text; minimum measured contrast is
 5.1053:1; and there is no English/visual/protected overlap. The YomiToku CPU
@@ -321,7 +339,7 @@ PDF page 74 was an explicit negative result at this stage: its load-bearing
 valley/mountain micro-labels had no safe box or connector that could hold
 English at or above 6 pt without damaging diagram associations. It was unblocked
 only in the Milestone 4 packet, by three reviewed layout revisions whose English
-lands at exactly 6.0 pt. The minimum-size and visual-integrity gates were not
+lands at exactly 6.0 pt. The minimum-size and visual-integrity checks were not
 waived, and the accepted risk that a repositioned label reads against the wrong
 crease is retained as a nonblocking review finding.
 
@@ -342,7 +360,7 @@ took 575.323 seconds and attributed 522.253 seconds (90.8%) to 216 Pillow
 | visual-integrity fringe | 5 | 0.347 s |
 
 PDFium rasterization took 9.932 seconds, proof PDF assembly took 5.168 seconds,
-and whole-packet assembly took 0.611 seconds in that profile. OCR inference,
+and whole-packet assembly took 0.611 seconds in that setup. OCR inference,
 network translation, and model startup were absent.
 
 The fix preserves Pillow's exact maximum-filter semantics but applies it only to
@@ -357,23 +375,23 @@ accepted hashes.
 
 **Decision:** keep this stage on the portable Pillow/NumPy CPU path. Metal/MPS
 or ROCm offload would not address a remaining measured bottleneck large enough
-to justify a second implementation. Evaluate bounded page concurrency only
-after the full-book scheduler exists and a new profile shows useful headroom.
+to justify a second implementation. Evaluate limited page concurrency only
+after the full-book scheduler exists and a new setup shows useful headroom.
 
 ## Clean-room browser workflow evidence — 2026-08-18
 
 The Milestone 6.75 acceptance run installed the final wheel into a new Python
 3.12 environment with an empty run root, then used Chromium for the complete
 pages 1–10 workflow. Four reference prerequisites were derived automatically,
-so 14 pages entered render, OCR, translation, semantic review, corrective
+so 14 pages entered render, OCR, translation, meaning review, corrective
 vision, and available proof generation.
 
-The persisted text route was `deepseek/deepseek-v4-flash-0731` with ZDR off and
+The saved text route was `deepseek/deepseek-v4-flash-0731` with ZDR off and
 no explicit price policy. OpenRouter reported 121 requests represented by 107
-persisted response receipts. Twenty-two billed responses failed strict output
+saved response receipts. Twenty-two billed responses failed strict output
 validation and were retained as failed receipts. Total measured spend was
 `$0.422566201`; the largest single response was `$0.01328668`. The run recorded
-744,582 total tokens, six bounded retries, and two cache hits. These numbers are
+744,582 total tokens, six limited retries, and two cache hits. These numbers are
 one document/configuration observation, not a future price, latency, or quality
 guarantee.
 
@@ -385,9 +403,9 @@ failing the run. Pages 1–7 and 9–10 still completed. Chromium comparison of
 pages 1, 8, and 10 showed aligned source/English surfaces and an explicit
 working-preview handoff for page 8.
 
-**Decision:** cheap routing is acceptable for this bounded browser proof only
+**Decision:** cheap routing is acceptable for this limited browser proof only
 when strict validation, failed-response accounting, page-local review
-dispositions, and exact workbench details remain mandatory. The response count
+statuses, and exact workbench details remain mandatory. The response count
 and rejected-response cost are evidence against treating a low per-token price
 as sufficient production-model selection evidence.
 
@@ -396,7 +414,7 @@ as sufficient production-model selection evidence.
 - Process only private, authorized material unless rights are separately resolved.
 - Do not assume possession of a scan permits distribution of a translation.
 - YomiToku’s stated non-commercial terms affect both the software and delivery/use of outputs; reassess before any commercial or third-party workflow.
-- AGPL/GPL projects can be executed as external tools, but copying or tightly integrating their code changes distribution obligations. Review before reuse.
+- AGPL/GPL shows can be executed as external tools, but copying or tightly integrating their code changes distribution obligations. Review before reuse.
 - Model weights can carry terms different from their host repository. Record the exact weight source and license.
 
 This section identifies engineering constraints and is not legal advice.
@@ -422,4 +440,4 @@ Primary sources reviewed:
 15. [OpenRouter Batch API](https://openrouter.ai/docs/batch-quickstart)
 16. [OpenRouter Zero Data Retention](https://openrouter.ai/docs/guides/features/zdr)
 
-All web claims above are bounded to the documentation reviewed on the research date. APIs, models, and licenses must be rechecked before implementation or release.
+All web claims above are limited to the documentation reviewed on the research date. APIs, models, and licenses must be rechecked before implementation or release.

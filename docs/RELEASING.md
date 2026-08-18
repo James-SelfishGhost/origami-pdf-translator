@@ -1,17 +1,17 @@
 # Release procedure
 
-This repository publishes source-based GitHub releases. The installer resolves
-the latest GitHub tag and downloads that tag's source archive; release assets
-are not required.
+GitHub releases publish the repository source at a version tag. The installer
+downloads that tagged source. You do not need to attach extra release files.
 
-Last verified with `v0.1.5`.
+Last checked with `v0.1.5`.
 
-## Prerequisites
+## Before you start
 
-- Work on `main` with the intended release changes reviewed.
-- `uv`, Git, and the GitHub CLI (`gh`) must be installed.
-- `gh auth status` must show access to `James-SelfishGhost/origami-pdf-translator`.
-- Fetch published tags before choosing the next semantic version:
+- Work on `main` and review the changes intended for the release.
+- Install `uv`, Git, and the GitHub CLI (`gh`).
+- Run `gh auth status` and confirm access to
+  `James-SelfishGhost/origami-pdf-translator`.
+- Download the current tag list before choosing the next version:
 
 ```sh
 git fetch --tags origin
@@ -27,18 +27,18 @@ Update the same version in all three files:
 - `src/origami_pdf/__init__.py`
 - `uv.lock`
 
-Then refresh the lockfile and confirm the installed metadata:
+Then update `uv.lock` and print both installed version values:
 
 ```sh
 uv lock
 uv run python -c "import importlib.metadata, origami_pdf; print(importlib.metadata.version('origami-pdf'), origami_pdf.__version__)"
 ```
 
-`origami-pdf --version` is not currently implemented; do not use it as the version check.
+`origami-pdf --version` does not exist yet. Do not use it for this check.
 
-## 2. Run the release gates
+## 2. Run the required checks
 
-These match the repository CI workflow and add a distribution build:
+These are the same checks as CI, plus building the package:
 
 ```sh
 uv run ruff check .
@@ -50,7 +50,7 @@ git diff --check
 
 Do not release if any command fails. Before staging, run
 `git status --short --untracked-files=all` and account for every path. Source
-PDFs, run directories, generated page images, OCR/translation artifacts,
+PDFs, run directories, generated page images, OCR/translation files,
 API-response caches, and translated books are private/generated data and must
 remain untracked. Any untracked file that is not an intentional release change
 must remain unstaged.
@@ -94,7 +94,7 @@ listing is also the release archive's content boundary.
 ## 4. Publish the GitHub release
 
 Write concrete release notes covering behavior changes, migrations,
-verification evidence, and remaining hardware or quality gates. Prepare and
+verification evidence, and remaining hardware or quality checks. Prepare and
 review them in a temporary file, then publish from the already-pushed tag:
 
 ```sh
@@ -108,7 +108,7 @@ gh release create vX.Y.Z \
 rm "$RELEASE_NOTES"
 ```
 
-Do not attach `dist/` artifacts unless the installation design changes; the managed installer consumes GitHub's tagged source archive.
+Do not attach `dist/` files unless the installation design changes; the managed installer consumes GitHub's tagged source archive.
 
 ## 5. Verify publication
 
@@ -119,7 +119,7 @@ gh release view vX.Y.Z \
   --json name,tagName,targetCommitish,isDraft,isPrerelease,publishedAt,url
 ```
 
-Acceptance criteria:
+Done when:
 
 - The release is neither a draft nor a prerelease unless intentionally requested.
 - The displayed tag is `vX.Y.Z`.

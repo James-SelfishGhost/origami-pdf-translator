@@ -52,6 +52,7 @@ from origami_pdf.rendering.audit import AuditCheck, AuditReport, AuditStatus
 from origami_pdf.rendering.book import BookAuditArtifact
 from origami_pdf.rendering.packet import PacketPageResult
 from origami_pdf.run_coordinator import (
+    CancellationToken,
     JobAlreadyRunning,
     JobState,
     JobStateConflict,
@@ -829,6 +830,55 @@ def test_active_progress_elapsed_time_advances_from_the_injected_clock(
     assert final.usage.updated_at == NOW + timedelta(seconds=5)
 
 
+def test_active_provider_call_explains_why_a_stop_is_still_waiting(
+    tmp_path: Path,
+) -> None:
+    token = CancellationToken(clock=lambda: NOW)
+    ready = initial_run_job(_request(), clock=_clock)
+    stopping = RunJob.model_validate(
+        {
+            **ready.model_dump(),
+            "state": JobState.STOPPING,
+            "generation": 1,
+            "started_at": NOW,
+            "updated_at": NOW,
+            "stop_requested": True,
+            "owner_pid": os.getpid(),
+        }
+    )
+
+    with token.provider_call(
+        stage=BookStage.TRANSLATE,
+        page_index=12,
+        chunk_index=1,
+        chunk_count=2,
+        model="fixture/slow-model",
+        region_count=7,
+    ):
+        token.cancel()
+        projection = project_progress(
+            tmp_path,
+            stopping,
+            clock=lambda: LATER,
+            active_provider_calls=token.active_provider_calls(),
+        )
+
+        assert projection.active_provider_calls == (
+            run_coordinator.ActiveProviderCall(
+                stage=BookStage.TRANSLATE,
+                page_index=12,
+                chunk_index=1,
+                chunk_count=2,
+                model="fixture/slow-model",
+                region_count=7,
+                started_at=NOW,
+            ),
+        )
+        assert token.cancelled is True
+
+    assert token.active_provider_calls() == ()
+
+
 CORRECTIVE_STAGES = (
     BookStage.RENDER,
     BookStage.OCR,
@@ -866,9 +916,7 @@ def _projected_entry(
         config_identity=stage_config_identity(spec, stage) if attempted else None,
         output_artifact=artifact,
         output_sha256=(
-            None
-            if artifact is None
-            else hashlib.sha256(artifact.encode()).hexdigest()
+            None if artifact is None else hashlib.sha256(artifact.encode()).hexdigest()
         ),
         detail=detail,
     )
@@ -1089,12 +1137,15 @@ def test_manifest_backed_thirteen_page_batch_projects_two_retries(
     usage = _project_retry_usage(tmp_path, ledger, _retry_manifest(ledger))
 
     assert usage.retries == 2
-    assert sum(
-        entry.attempts
-        for page in ledger.pages
-        for entry in page.stages
-        if entry.stage is BookStage.TRANSLATE
-    ) == 39
+    assert (
+        sum(
+            entry.attempts
+            for page in ledger.pages
+            for entry in page.stages
+            if entry.stage is BookStage.TRANSLATE
+        )
+        == 39
+    )
 
 
 def test_independent_ocr_retries_add_to_shared_batch_epoch(
@@ -1599,7 +1650,9 @@ def test_resume_counts_each_request_digest_exactly_once(tmp_path: Path) -> None:
     assert before.totals.requests == after.totals.requests == 10
     assert after.totals.measured_cost == pytest.approx(0.023575792, abs=1e-12)
     assert [
-        receipt.source for receipt in after.receipts if receipt.stage is BookStage.REVISE
+        receipt.source
+        for receipt in after.receipts
+        if receipt.stage is BookStage.REVISE
     ] == ["page_evidence"]
 
     # A second page reviewed after the resume is new spend, not a duplicate.
@@ -1624,7 +1677,9 @@ def test_legacy_chunk_without_an_estimate_stays_unknown(tmp_path: Path) -> None:
 
     assert without.unestimated_receipts == 7
     assert without.estimated_cost == 0.0
-    assert all(receipt.estimated_cost is None for receipt in _clean_room_usage(legacy).receipts)
+    assert all(
+        receipt.estimated_cost is None for receipt in _clean_room_usage(legacy).receipts
+    )
     assert with_estimate.unestimated_receipts == 0
     assert with_estimate.estimated_cost == pytest.approx(0.014, abs=1e-12)
 
@@ -1669,7 +1724,9 @@ def _file_failed_calls(
     chunk_index: int = 0,
     chunk_count: int = 1,
 ) -> tuple[Path, ...]:
-    directory = book_review_dir(root) if kind == "review" else book_translation_dir(root)
+    directory = (
+        book_review_dir(root) if kind == "review" else book_translation_dir(root)
+    )
     chunk_name = (
         f"c{chunk_index + 1:04d}.review.json"
         if kind == "review"

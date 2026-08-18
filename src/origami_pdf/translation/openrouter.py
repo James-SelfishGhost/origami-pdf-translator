@@ -4,8 +4,10 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
@@ -84,6 +86,7 @@ class TranslationRouteUnavailableError(TranslationHTTPError):
 
 class TranslationProviderError(TranslationError):
     pass
+
 
 class TranslationTransientProviderError(TranslationProviderError):
     """The provider failed after accepting a request and may succeed on retry."""
@@ -280,12 +283,8 @@ class TranslationContextError(TranslationConfigurationError):
             output_setting = "workflow.review_max_output_tokens"
             context_setting = "workflow.review_request_context_limit_tokens"
         available_output_tokens = context_limit_tokens - planned_input_tokens
-        configured_output_unit = (
-            "token" if configured_output_tokens == 1 else "tokens"
-        )
-        available_output_unit = (
-            "token" if available_output_tokens == 1 else "tokens"
-        )
+        configured_output_unit = "token" if configured_output_tokens == 1 else "tokens"
+        available_output_unit = "token" if available_output_tokens == 1 else "tokens"
         detail = (
             f"{stage} region {region_id} on page {page_number} plans "
             f"{planned_input_tokens} input tokens plus a configured output limit of "
@@ -1215,26 +1214,51 @@ class OpenRouterTranslator:
         )
 
     def _post(self, payload_bytes: bytes) -> dict[str, object]:
-        """Dispatch one prepared payload and return its validated JSON envelope."""
+        """Dispatch one prepared payload within one total wall-clock deadline."""
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
+        started_at = time.monotonic()
+        expired = threading.Event()
         try:
-            response = self._client.post(
+            with self._client.stream(
+                "POST",
                 OPENROUTER_CHAT_COMPLETIONS_URL,
                 headers=headers,
                 content=payload_bytes,
                 timeout=self._timeout,
-            )
+            ) as response:
+                remaining = self._timeout - (time.monotonic() - started_at)
+                if remaining <= 0:
+                    raise self._total_response_timeout()
+
+                def expire_response() -> None:
+                    expired.set()
+                    with suppress(httpx.HTTPError, OSError):
+                        response.close()
+
+                watchdog = threading.Timer(remaining, expire_response)
+                watchdog.daemon = True
+                watchdog.start()
+                try:
+                    response.read()
+                finally:
+                    watchdog.cancel()
+                if expired.is_set():
+                    raise self._total_response_timeout()
+                body = self._response_json(response)
+        except TranslationTransportError:
+            raise
         except httpx.HTTPError as exc:
+            if expired.is_set():
+                raise self._total_response_timeout() from None
             message = self._sanitize(str(exc))
             raise TranslationTransportError(
                 f"OpenRouter request failed: {message}"
             ) from None
 
-        body = self._response_json(response)
         if response.status_code < 200 or response.status_code >= 300:
             provider_detail = self._provider_error_detail(body)
             message = f"OpenRouter HTTP {response.status_code}"
@@ -1263,8 +1287,7 @@ class OpenRouterTranslator:
                 )
             if (
                 response.status_code == 404
-                and self._provider_error_message(body)
-                == _ROUTE_UNAVAILABLE_DETAIL
+                and self._provider_error_message(body) == _ROUTE_UNAVAILABLE_DETAIL
             ):
                 raise TranslationRouteUnavailableError(
                     response.status_code, self._sanitize(message)
@@ -1285,6 +1308,12 @@ class OpenRouterTranslator:
         if not isinstance(body, dict):
             raise TranslationSchemaError("OpenRouter response must be a JSON object")
         return body
+
+    def _total_response_timeout(self) -> TranslationTransportError:
+        return TranslationTransportError(
+            "OpenRouter request exceeded the "
+            f"{self._timeout:g}-second total response deadline"
+        )
 
     def _chat_payload(self, context: Mapping[str, object]) -> dict[str, object]:
         """Wrap one context-bearing envelope in its routing and output settings.

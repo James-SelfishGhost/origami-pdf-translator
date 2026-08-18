@@ -14,13 +14,14 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal, Protocol, cast
 
 from pydantic import Field, field_validator, model_validator
 
@@ -85,6 +86,44 @@ class BookStage(StrEnum):
     REVISE = "revise"
     VISION_CORRECT = "vision_correct"
     PROOF = "proof"
+
+
+@contextmanager
+def provider_call_activity(
+    cancellation: Cancellation | None,
+    *,
+    stage: BookStage,
+    page_index: int,
+    chunk_index: int,
+    chunk_count: int,
+    model: str,
+    region_count: int,
+) -> Generator[None]:
+    """Expose one live provider call when the cancellation object supports it.
+
+    The persisted ledger remains authoritative. This optional hook only gives an
+    in-process coordinator enough detail to explain why cooperative cancellation
+    is still waiting; command-line callers and test tokens need only implement
+    :meth:`Cancellation.is_cancelled`.
+    """
+
+    reporter = getattr(cancellation, "provider_call", None)
+    if not callable(reporter):
+        yield
+        return
+    activity = cast(
+        AbstractContextManager[None],
+        reporter(
+            stage=stage,
+            page_index=page_index,
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            model=model,
+            region_count=region_count,
+        ),
+    )
+    with activity:
+        yield
 
 
 _STAGE_ORDER: tuple[BookStage, ...] = (

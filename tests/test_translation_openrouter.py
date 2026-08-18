@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -850,9 +852,7 @@ def test_only_the_exact_route_failure_detail_is_transient(
         translator.translate(make_request())
 
     expected_type = (
-        TranslationRouteUnavailableError
-        if route_unavailable
-        else TranslationHTTPError
+        TranslationRouteUnavailableError if route_unavailable else TranslationHTTPError
     )
     assert type(caught.value) is expected_type
     assert caught.value.status_code == 404
@@ -1599,6 +1599,7 @@ def test_invalid_review_content_still_reports_the_billed_response(
     assert drained[0].billed == billed
     assert "region_id" in drained[0].reason
 
+
 def test_transient_review_finish_still_reports_the_billed_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1621,6 +1622,46 @@ def test_transient_review_finish_still_reports_the_billed_response(
     assert drained[0].billed.response_id == "gen-123"
     assert drained[0].billed.cost == 0.0013
     assert "finish_reason=error" in drained[0].reason
+
+
+def test_total_response_deadline_stops_a_trickling_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Body activity must not reset the request's wall-clock deadline."""
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    class TrickleBody(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def __iter__(self):
+            while not self.closed.wait(0.005):
+                yield b" "
+
+        def close(self) -> None:
+            self.closed.set()
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, stream=TrickleBody())
+        )
+    ) as client:
+        translator = OpenRouterTranslator(
+            model=MODEL,
+            client=client,
+            timeout=0.05,
+        )
+        started_at = time.monotonic()
+        with pytest.raises(
+            TranslationTransportError,
+            match="0.05-second total response deadline",
+        ):
+            translator.translate(make_request())
+        elapsed = time.monotonic() - started_at
+
+    assert elapsed < 0.5
+    assert translator.drain_billed_failures() == ()
 
 
 def test_a_failure_without_a_provider_envelope_reports_no_billed_response(

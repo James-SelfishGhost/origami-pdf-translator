@@ -58,6 +58,28 @@ const projectModelProfiles = {
   },
 };
 
+function projectProfileWarnings(request) {
+  return ['translation', 'review'].flatMap((stage) => {
+    const config = stageFields[stage];
+    const model = getPath(request, config.model[0]);
+    const profile = projectModelProfiles[model];
+    if (!profile) return [];
+    const output = getPath(request, config.output[0]);
+    const reasoning = getPath(request, config.reasoning[0]);
+    if (output === profile.maxOutputTokens && JSON.stringify(reasoning) === JSON.stringify(profile.reasoning)) return [];
+    const effort = reasoning && reasoning.mode === 'effort' ? reasoning.effort : reasoning && reasoning.mode || 'unset';
+    return [`${humanize(stage)} uses ${formatNumber(output)} output tokens with ${effort} reasoning; the tested ${model} profile is ${formatNumber(profile.maxOutputTokens)} with ${profile.reasoning.effort} reasoning`];
+  });
+}
+
+function confirmProjectProfileOverrides(request) {
+  const warnings = projectProfileWarnings(request);
+  if (!warnings.length) return true;
+  return window.confirm(
+    `These settings are outside a tested project profile and can create long, expensive limit failures:\n\n- ${warnings.join('\n- ')}\n\nCancel to change Advanced settings. OK dispatches them unchanged.`,
+  );
+}
+
 const pricePolicies = [
   ['Translation', 'workflow.translation_price_policy'],
   ['Semantic review', 'workflow.review_price_policy'],
@@ -432,6 +454,7 @@ function renderRunHeader() {
   const retryable = status === 'failed' || Boolean(progress.retry_eligible || progress.eligible_failure_count > 0 || asArray(progress.retry_eligible_entries).length);
   show($('start-run'), !active && !resumable && !['complete', 'accepted', 'needs_review', 'draft', 'review_draft'].includes(status));
   show($('stop-run'), active);
+  text($('stop-run'), status === 'stopping' ? 'Stop requested' : 'Stop after current work');
   $('stop-run').disabled = status === 'stopping' || state.actionBusy;
   show($('resume-run'), resumable);
   show($('retry-run'), retryable);
@@ -502,7 +525,29 @@ function progressStageLabel(stage, entries, documents) {
   return entry && entry.label || humanize(stage);
 }
 
+function activeProviderCallText(progress, entries, documents) {
+  const calls = asArray(progress.active_provider_calls);
+  if (!calls.length) return null;
+  const call = calls[0];
+  const startedAt = new Date(call.started_at);
+  const elapsedSeconds = Number.isFinite(startedAt.getTime())
+    ? Math.max(0, (Date.now() - startedAt.getTime()) / 1000)
+    : null;
+  const detail = [
+    progressStageLabel(call.stage, entries, documents),
+    `page ${Number(call.page_index) + 1}`,
+    `chunk ${Number(call.chunk_index) + 1}/${call.chunk_count}`,
+    call.model,
+    `${formatNumber(call.region_count)} region${call.region_count === 1 ? '' : 's'}`,
+    elapsedSeconds == null ? 'waiting for provider' : `waiting ${formatElapsed(elapsedSeconds)}`,
+  ];
+  if (calls.length > 1) detail.unshift(`${formatNumber(calls.length)} provider calls active · oldest`);
+  return detail.join(' · ');
+}
+
 function currentProgressWork(progress, entries, documents) {
+  const providerCall = activeProviderCallText(progress, entries, documents);
+  if (providerCall) return providerCall;
   const pages = asArray(progress.pages);
   const runningPage = pages.find((page) => pageState(page) === 'running');
   if (runningPage) {
@@ -596,7 +641,11 @@ function renderRunAttention(progress, entries, documents, overall) {
   else if (jobState === 'stopped') title = 'Run paused';
   else if (jobState === 'ready') title = 'Ready to start';
   textIfChanged($('attention-title'), title);
-  textIfChanged($('attention-message'), job.message || 'No job message recorded.');
+  const activeCalls = asArray(progress.active_provider_calls);
+  const stoppingDetail = jobState === 'stopping' && activeCalls.length
+    ? ` ${formatNumber(activeCalls.length)} submitted provider call${activeCalls.length === 1 ? ' is' : 's are'} still waiting for a response. Stop prevents new calls but preserves each billable response before the run pauses.`
+    : '';
+  textIfChanged($('attention-message'), `${job.message || 'No job message recorded.'}${stoppingDetail}`);
   textIfChanged($('attention-generation'), `Invocation ${formatNumber(job.generation)} · ${statusText(jobState)}`);
   textIfChanged($('attention-current'), currentProgressWork(progress, entries, documents));
 
@@ -654,8 +703,9 @@ function renderProgress() {
 
   const usage = progress.usage || {};
   const totals = usage.totals || {};
-  const activePage = asArray(progress.pages).find((page) => page.state === 'running');
-  const currentWork = progress.current_work || activePage && `${activePage.stage || 'work'} · page ${activePage.page_index + 1}` || progress.job && progress.job.message || 'None';
+  const currentWork = currentProgressWork(progress, entries, documents)
+    || progress.job && progress.job.message
+    || 'None';
   text($('metric-current'), currentWork);
   text($('metric-elapsed'), formatElapsed(usage.elapsed_seconds));
   text($('metric-retries'), formatNumber(usage.retries));
@@ -1526,6 +1576,10 @@ async function runAction(action) {
   state.actionBusy = true;
   renderRunHeader();
   try {
+    if (action !== 'stop') {
+      const candidate = collectRequest();
+      if (!confirmProjectProfileOverrides(candidate)) return;
+    }
     if (action === 'start' && state.requestDirty) {
       const saved = await persistRequest();
       if (!saved) return;
