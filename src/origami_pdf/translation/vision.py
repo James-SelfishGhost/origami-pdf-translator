@@ -337,6 +337,7 @@ class VisionAttempt(StrictModel):
 
 class VisionBenchmarkReport(StrictModel):
     schema_version: Literal[3] = 3
+    execution_mode: Literal["benchmark", "fallback"] = "benchmark"
     crop_manifest_sha256: Sha256
     prompt_version: NonEmptyString
     zdr: bool
@@ -357,14 +358,40 @@ class VisionBenchmarkReport(StrictModel):
             raise ValueError("candidate model names must be unique")
         if set(self.image_token_accounting_notes) != set(models):
             raise ValueError("image token accounting notes must cover every model")
-        expected = [
-            (model, region) for model in models for region in self.requested_region_ids
-        ]
-        observed = [
-            (attempt.requested_model, attempt.region_id) for attempt in self.attempts
-        ]
-        if observed != expected:
-            raise ValueError("exactly one attempt is required per model and region")
+        if self.execution_mode == "benchmark":
+            expected = [
+                (model, region)
+                for model in models
+                for region in self.requested_region_ids
+            ]
+            observed = [
+                (attempt.requested_model, attempt.region_id)
+                for attempt in self.attempts
+            ]
+            if observed != expected:
+                raise ValueError("exactly one attempt is required per model and region")
+        else:
+            cursor = 0
+            unresolved = list(self.requested_region_ids)
+            for model in models:
+                model_attempts = self.attempts[cursor : cursor + len(unresolved)]
+                expected = [(model, region) for region in unresolved]
+                observed = [
+                    (attempt.requested_model, attempt.region_id)
+                    for attempt in model_attempts
+                ]
+                if observed != expected:
+                    raise ValueError(
+                        "fallback attempts must cover only unresolved regions in order"
+                    )
+                unresolved = [
+                    attempt.region_id
+                    for attempt in model_attempts
+                    if attempt.status == "failure"
+                ]
+                cursor += len(model_attempts)
+            if cursor != len(self.attempts):
+                raise ValueError("fallback report contains attempts after resolution")
         if self.cache_hits != sum(attempt.cache_hit for attempt in self.attempts):
             raise ValueError("cache hit total is inconsistent")
         network_attempts = [
@@ -1152,6 +1179,7 @@ def benchmark_vision_crops(
     prompt_version: str = VISION_PROMPT_VERSION,
     client_factory: Callable[[VisionCandidate], httpx.Client] | None = None,
     monotonic: Callable[[], float] | None = None,
+    stop_after_success: bool = False,
 ) -> VisionBenchmarkReport:
     """Benchmark exact crop-vision routes, reporting cost without capping it.
 
@@ -1215,6 +1243,7 @@ def benchmark_vision_crops(
         network_requests = 0
         estimated_network_cost = 0.0
         actual_network_cost = 0.0
+        successful_regions: set[str] = set()
         for (
             candidate,
             region,
@@ -1226,10 +1255,13 @@ def benchmark_vision_crops(
             image_tokens,
             cached,
         ) in jobs:
+            if stop_after_success and region.region_id in successful_regions:
+                continue
             if cached is not None:
                 attempts.append(
                     _success_attempt(candidate, region, key, estimate, cached, True)
                 )
+                successful_regions.add(region.region_id)
                 continue
             network_requests += 1
             estimated_network_cost += estimate
@@ -1247,6 +1279,7 @@ def benchmark_vision_crops(
                 attempts.append(
                     _success_attempt(candidate, region, key, estimate, success, False)
                 )
+                successful_regions.add(region.region_id)
             except VisionReviewError as error:
                 billed_cost = error.provenance.actual_cost
                 if billed_cost is not None:
@@ -1277,6 +1310,7 @@ def benchmark_vision_crops(
                 )
         report = VisionBenchmarkReport(
             crop_manifest_sha256=manifest_hash,
+            execution_mode="fallback" if stop_after_success else "benchmark",
             prompt_version=prompt_version,
             zdr=zdr,
             max_output_tokens=max_output_tokens,

@@ -152,7 +152,6 @@ h4 { margin-block-end: var(--s3); font-size: 1rem; letter-spacing: 0; }
 .toggle-field small { color: var(--muted); font: .7rem/1.45 var(--utility); }
 .toggle-field input { flex: 0 0 auto; inline-size: 1.2rem; block-size: 1.2rem; accent-color: var(--signal); }
 .compact-toggle { border-bottom: 0; padding: var(--s2) 0; }
-.privacy-acknowledgements { padding: var(--s2) 0 0 var(--s3); border-left: .1875rem solid var(--rule); }
 .field-group { padding: var(--s4) 0; border-bottom: 1px solid var(--rule); }
 .field-group:last-child { border-bottom: 0; }
 .field { display: grid; gap: var(--s1); margin-bottom: var(--s3); color: var(--muted); font: 700 .7rem/1.3 var(--control); }

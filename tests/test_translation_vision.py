@@ -828,7 +828,7 @@ def test_success_cache_reuses_response_without_network(
     assert second.network_requests == 0
 
 
-def test_cli_privacy_defaults_and_explicit_no_zdr_acknowledgement() -> None:
+def test_cli_privacy_defaults_and_explicit_zdr_toggle() -> None:
     result = RUNNER.invoke(
         cli.app, ["benchmark-vision-crops", "--help"], terminal_width=240
     )
@@ -836,8 +836,6 @@ def test_cli_privacy_defaults_and_explicit_no_zdr_acknowledgement() -> None:
     help_text = " ".join(result.output.split())
     assert "--zdr" in result.output
     assert "--no-zdr" in result.output
-    assert "acknowledges" in help_text
-    assert "retained routing" in help_text
     assert "--region" in result.output
     assert "--candidate" in result.output
     assert "--timeout" in result.output

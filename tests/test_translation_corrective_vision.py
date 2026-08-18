@@ -229,7 +229,13 @@ def fixture_artifacts(
     return ocr_path, image_path, translation_path, scorecard_path, artifact
 
 
-def vision_response(region_id: str, *, blocking: bool = False) -> dict[str, Any]:
+def vision_response(
+    region_id: str,
+    *,
+    blocking: bool = False,
+    model: str | None = None,
+    provider: str | None = None,
+) -> dict[str, Any]:
     finding = {
         "region_id": region_id,
         "observed_source": "点Aまで谷折り",
@@ -249,8 +255,8 @@ def vision_response(region_id: str, *, blocking: bool = False) -> dict[str, Any]
     }
     return {
         "id": f"vision-{region_id}",
-        "model": candidate().model,
-        "provider": "Google Vertex",
+        "model": model or candidate().model,
+        "provider": provider or "Google Vertex",
         "choices": [
             {
                 "finish_reason": "stop",
@@ -365,7 +371,7 @@ def test_eligibility_exact_crops_and_dedicated_provenance(
     assert provenance.requested_model == candidate().model
     assert provenance.resolved_model == candidate().model
     assert provenance.provider == "Google Vertex"
-    assert provenance.zdr is True
+    assert provenance.zdr is False
     assert provenance.usage.total_tokens == 1260
     assert provenance.actual_cost == 0.0009
     assert provenance.tight_crop_sha256 == crops.tight.png_sha256
@@ -417,6 +423,67 @@ def test_resume_reuses_success_and_retries_only_failed_call(
     assert second.cache_hits == 1
     assert second.network_requests == 1
     assert [item.attempt.status for item in second.decisions] == ["success", "success"]
+
+
+def test_corrective_vision_uses_fallback_only_after_primary_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    paths = fixture_artifacts(tmp_path, second_visual_ambiguity=True)
+    primary = candidate()
+    fallback = primary.model_copy(
+        update={
+            "model": "google/fallback-vision",
+            "provider": "Fallback Provider",
+            "endpoint_tag": "fallback:vision",
+        }
+    )
+    calls: list[tuple[str, str]] = []
+
+    def client_factory(route: VisionCandidate) -> httpx.Client:
+        def handler(request: httpx.Request) -> httpx.Response:
+            region_id = requested_region(request)
+            calls.append((route.model, region_id))
+            if route.model == primary.model and region_id == REGION_IDS[1]:
+                return httpx.Response(
+                    503, json={"error": {"message": "primary unavailable"}}
+                )
+            return httpx.Response(
+                200,
+                json=vision_response(
+                    region_id,
+                    model=route.model,
+                    provider=route.provider,
+                ),
+            )
+
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    ocr, image, reviewed, scorecard, _ = paths
+    report = run_vision_corrective_stage(
+        ocr,
+        image,
+        reviewed,
+        scorecard,
+        tmp_path / "fallback",
+        config=VisionCorrectiveConfig(
+            candidate=primary,
+            fallback_candidate=fallback,
+        ),
+        client_factory=client_factory,
+    )
+
+    assert calls == [
+        (primary.model, REGION_IDS[0]),
+        (primary.model, REGION_IDS[1]),
+        (fallback.model, REGION_IDS[1]),
+    ]
+    assert report.network_requests == 3
+    assert [decision.attempt.requested_model for decision in report.decisions] == [
+        primary.model,
+        fallback.model,
+    ]
+    assert all(decision.attempt.status == "success" for decision in report.decisions)
 
 
 def test_vision_finding_is_re_scored_by_page_consistent_semantic_review(

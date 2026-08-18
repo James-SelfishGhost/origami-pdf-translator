@@ -22,6 +22,7 @@ const state = {
   actionBusy: false,
   updatingForm: false,
   stageDraft: null,
+  announcedWarnings: new Set(),
 };
 
 const stageFields = {
@@ -240,8 +241,13 @@ async function loadApp({ select = true, refreshModels = false } = {}) {
   renderCredentials();
   renderModelOptions();
   renderLibrary();
-  if (state.request) renderRequest();
-  asArray(payload.warnings).forEach((warning) => announce(warning));
+  if (state.request && !state.requestDirty) renderRequest();
+  asArray(payload.warnings).forEach((warning) => {
+    const message = String(warning);
+    if (state.announcedWarnings.has(message)) return;
+    state.announcedWarnings.add(message);
+    announce(message);
+  });
   if (!select || state.run) return;
   const wanted = hashSelection().id;
   const first = state.runs.find((run) => runId(run) === wanted) || state.runs[0];
@@ -335,13 +341,13 @@ function pageState(page) {
   return String(page && (page.state || page.status || page.ledger_state) || 'pending');
 }
 
-function renderAll() {
+function renderAll({ preserveRequest = false } = {}) {
   renderLibrary();
   renderRunHeader();
   renderProgress();
   renderContactSheet();
   renderSelectedPage();
-  renderRequest();
+  if (!preserveRequest) renderRequest();
 }
 
 function projectedUrl(...values) {
@@ -1078,6 +1084,8 @@ function collectGeneratedFields(request) {
 }
 
 function emptyVisionConfig() {
+  const template = getPath(state.app, 'templates.vision_corrective');
+  if (template) return clone(template);
   return {
     candidate: {
       model: '',
@@ -1090,7 +1098,8 @@ function emptyVisionConfig() {
       image_token_model: '',
       output_token_parameter: '',
     },
-    zdr: Boolean(getPath(state.request, 'workflow.zdr')),
+    fallback_candidate: null,
+    zdr: false,
     max_output_tokens: 1024,
     timeout_seconds: 60,
     prompt_version: 'origami-crop-vision-v2',
@@ -1100,18 +1109,21 @@ function emptyVisionConfig() {
 function validateVisionConfig(request) {
   const config = getPath(request, 'workflow.vision_corrective');
   if (!config) return;
-  const candidate = config.candidate || {};
-  const requiredStrings = ['model', 'provider', 'endpoint_tag', 'pricing_snapshot_utc', 'image_token_model', 'output_token_parameter'];
-  if (requiredStrings.some((key) => typeof candidate[key] !== 'string' || !candidate[key].trim())) {
-    throw new Error('Complete every corrective vision route identity field before saving.');
-  }
-  const positivePrices = ['input_usd_per_million_tokens', 'output_usd_per_million_tokens'];
-  if (positivePrices.some((key) => typeof candidate[key] !== 'number' || !Number.isFinite(candidate[key]) || candidate[key] <= 0)) {
-    throw new Error('Corrective vision input and output prices must be positive numbers.');
-  }
-  if (typeof candidate.internal_reasoning_usd_per_million_tokens !== 'number' || !Number.isFinite(candidate.internal_reasoning_usd_per_million_tokens) || candidate.internal_reasoning_usd_per_million_tokens < 0) {
-    throw new Error('Corrective vision reasoning price must be a non-negative number.');
-  }
+  const routes = [['primary', config.candidate]];
+  if (config.fallback_candidate) routes.push(['fallback', config.fallback_candidate]);
+  routes.forEach(([label, candidate]) => {
+    const requiredStrings = ['model', 'provider', 'endpoint_tag', 'pricing_snapshot_utc', 'image_token_model', 'output_token_parameter'];
+    if (!candidate || requiredStrings.some((key) => typeof candidate[key] !== 'string' || !candidate[key].trim())) {
+      throw new Error(`Complete every corrective vision ${label} route identity field before saving.`);
+    }
+    const positivePrices = ['input_usd_per_million_tokens', 'output_usd_per_million_tokens'];
+    if (positivePrices.some((key) => typeof candidate[key] !== 'number' || !Number.isFinite(candidate[key]) || candidate[key] <= 0)) {
+      throw new Error(`Corrective vision ${label} input and output prices must be positive numbers.`);
+    }
+    if (typeof candidate.internal_reasoning_usd_per_million_tokens !== 'number' || !Number.isFinite(candidate.internal_reasoning_usd_per_million_tokens) || candidate.internal_reasoning_usd_per_million_tokens < 0) {
+      throw new Error(`Corrective vision ${label} reasoning price must be a non-negative number.`);
+    }
+  });
 }
 
 function containsSecretField(value) {
@@ -1131,10 +1143,6 @@ function collectRequest() {
   collectGeneratedFields(request);
   if (!$('vision-toggle').checked) request.workflow.vision_corrective = null;
   validateVisionConfig(request);
-  if (!request.privacy.non_zdr_route_acknowledged && !request.privacy.bounded_crop_upload_acknowledged) {
-    request.privacy.acknowledged_by = null;
-    request.privacy.acknowledged_at = null;
-  }
   if (containsSecretField(request)) throw new Error('Request JSON cannot contain credentials or secrets. Configure credentials only in the server environment.');
   return request;
 }
@@ -1300,7 +1308,7 @@ async function pollProgress(immediate = false) {
       state.run = detail.run;
       state.progress = detail.progress;
       if (!state.requestDirty) state.request = detail.request;
-      renderAll();
+      renderAll({ preserveRequest: state.requestDirty });
     }
     if (state.pollCount % 15 === 0) await loadApp({ select: false });
   } catch (error) {
@@ -1360,8 +1368,7 @@ function bindEvents() {
   });
   $('vision-toggle').addEventListener('change', () => {
     if ($('vision-toggle').checked && !getPath(state.request, 'workflow.vision_corrective')) {
-      const defaults = getPath(state.app, 'defaults.workflow.vision_corrective');
-      setPath(state.request, 'workflow.vision_corrective', clone(defaults) || emptyVisionConfig());
+      setPath(state.request, 'workflow.vision_corrective', emptyVisionConfig());
     }
     show($('vision-settings'), $('vision-toggle').checked);
     if ($('vision-toggle').checked) renderGeneratedObject('vision-fields', 'workflow.vision_corrective');

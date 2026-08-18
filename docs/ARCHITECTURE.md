@@ -193,8 +193,9 @@ Both paths estimate every uncached request and record measured response cost,
 but no dollar ceiling rejects a request or halts a run. Their identities cover
 the crop, prompt/schema, route/prices, privacy setting, and output policy.
 
-ZDR remains the default. `--no-zdr` is required to acknowledge a retained route;
-it is not inferred from a provider choice. The 2026-08-16 rights-cleared sample
+ZDR remains the default. The persisted `zdr` toggle is the complete routing
+choice: on restricts requests to ZDR endpoints; off allows regular provider
+routing. The 2026-08-16 rights-cleared sample
 benchmark explicitly used `--no-zdr` for all nine ambiguous crops. Its aggregate
 report is
 `runs/7d201977239a1e2f7cece383bf507c7b407c0025041c34435ef61c070db745b3/benchmarks/translation/report.json`:
@@ -821,7 +822,7 @@ ledger/report can be projected only when its exact stage spec still matches.
 
 `RunRequest` binds document/page identity, `BookWorkflowConfig`,
 `ProofRunConfig`, `FinalizerConfig`, per-stage context/output/reasoning
-controls, model/pricing observations, and privacy acknowledgements. The
+controls, model/pricing observations, and the bounded-crop upload toggle. The
 versioned `utf8-byte-envelope-v1` planner bounds the complete canonical
 context-bearing request envelope before dispatch. Provider-reported usage
 remains measured evidence rather than permission to exceed that bound.
@@ -833,6 +834,13 @@ route/ZDR availability stays unknown unless endpoint evidence proves it.
 Request saves discard browser-supplied snapshots and bind only selected models
 from that server cache. Manual IDs remain usable with an unverified warning.
 Catalog failures do not block local work or polling.
+
+Corrective vision remains a separate stage toggle. Enabling it starts from the
+configured template: `openai/gpt-5.6-terra` primary,
+`google/gemini-3.7-flash` fallback, and `zdr=false`. The fallback is called only
+for regions whose primary request fails. This is a user-selected route default,
+not a new quality claim. The independent crop-upload toggle is the complete
+permission control; no operator name or acknowledgement timestamp is required.
 
 `RunCoordinator` persists document state in `full-book/run.job.json` and retry
 decisions in `full-book/run.retry.json`. Request saves, start, and settlement
@@ -898,8 +906,8 @@ PDF parsing and image decoders process untrusted content. Keep dependencies patc
 
 OpenRouter calls should:
 
-- enforce ZDR by default and require an explicit, recorded per-run
-  acknowledgement before using a non-ZDR image route;
+- enforce ZDR by default while allowing the persisted per-run toggle to select
+  regular routing;
 - treat the current 114-page sample as explicitly authorized for relevant
   vision evidence, including non-ZDR routing, because the user has stated that
   the material is not private;

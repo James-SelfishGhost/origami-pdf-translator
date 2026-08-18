@@ -186,9 +186,9 @@ It deduplicates one repeated request SHA-256 and records 65 unique attempts, 26
 successes, 39 failures, and $0.04309195 actual network cost.
 
 For the current 114-page sample, the user subsequently stated that the source
-is not private and authorized relevant image evidence on vision routes,
-including non-ZDR routes. This removes privacy as a blocker for additional
-sample experiments, but it does not establish model quality or change the
+is not private and authorized relevant bounded crops on any configured vision
+endpoint, including non-ZDR routes. This removes privacy as a blocker for
+additional sample work, but it does not establish model quality or change the
 implemented crop-only request boundary. Route, privacy, input, and cost
 provenance remain required.
 
@@ -199,6 +199,11 @@ provenance remain required.
 | `google/gemini-2.5-flash` / `google-ai-studio` | 8 strict successes; 1 schema-invalid response safely rejected | $0.0056132 | Usable corroboration with one enforced schema failure |
 | `qwen/qwen3-vl-30b-a3b-instruct` / tested Alibaba, Novita, and Novita BF16 routes | 0/19; HTTP 404 | $0 | Availability evidence only |
 | `openai/gpt-5.6-luna` / tested OpenAI and Azure routes | 0/10; HTTP 404 | $0 | Availability evidence only |
+
+On 2026-08-17 the user selected `openai/gpt-5.6-terra` as the default
+corrective-vision primary with `google/gemini-3.7-flash` as fallback. The
+fallback retains its 9/9 sample evidence above; the primary selection is a
+configuration decision, not representative-page quality evidence for Terra.
 
 The final independent re-audit changed neither a decision nor English text and
 left no blocker. Across the seven pages, all 167 regions are now partitioned as

@@ -109,15 +109,8 @@
         <fieldset id="settings-disabled" disabled>
           <section class="settings-section" aria-labelledby="common-title">
             <div class="section-heading compact"><h3 id="common-title">Common</h3><span id="request-version" class="utility-text mono"></span></div>
-            <label class="toggle-field"><span><strong>Zero data retention</strong><small>Restricts routing to available ZDR endpoints. The key stays in the server environment.</small></span><input type="checkbox" data-path="workflow.zdr"></label>
-            <div class="privacy-acknowledgements">
-              <label class="toggle-field compact-toggle"><span><strong>Allow acknowledged non-ZDR route</strong><small>Required only when ZDR is off. This records consent; it does not select a route.</small></span><input type="checkbox" data-path="privacy.non_zdr_route_acknowledged"></label>
-              <label class="toggle-field compact-toggle"><span><strong>Allow acknowledged crop upload</strong><small>Required for corrective vision. Only configured bounded crops may be sent.</small></span><input type="checkbox" data-path="privacy.bounded_crop_upload_acknowledged"></label>
-              <div class="field-grid halves">
-                <label class="field"><span>Acknowledged by</span><input type="text" data-path="privacy.acknowledged_by" autocomplete="off"></label>
-                <label class="field"><span>Acknowledged at (ISO 8601)</span><input type="text" data-path="privacy.acknowledged_at" placeholder="2026-08-17T12:00:00Z" spellcheck="false"></label>
-              </div>
-            </div>
+            <label class="toggle-field"><span><strong>Require zero data retention (ZDR)</strong><small>On restricts requests to ZDR endpoints. Off allows regular provider routing.</small></span><input type="checkbox" data-path="workflow.zdr"></label>
+            <label class="toggle-field"><span><strong>Allow cropped API uploads</strong><small>Corrective vision may send only configured bounded crops to its configured endpoints.</small></span><input type="checkbox" data-path="privacy.allow_bounded_crop_uploads"></label>
             <div class="field-group"><h4>Models</h4>
               <label class="field"><span>Translation</span><input type="text" data-path="workflow.translation_model" list="model-options" spellcheck="false"></label><p class="model-note" data-model-note="translation" role="status"></p>
               <label class="field"><span>Semantic review</span><input type="text" data-path="workflow.review_model" list="model-options" spellcheck="false"></label><p class="model-note" data-model-note="review" role="status"></p>

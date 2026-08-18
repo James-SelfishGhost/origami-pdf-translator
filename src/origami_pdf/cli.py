@@ -43,7 +43,6 @@ from .pdf import (
     render_pdf_pages,
 )
 from .platform_probe import collect_platform_report, write_platform_report
-from .progress import utc_now
 from .rendering import (
     BOOK_ROOT_DIR,
     PacketError,
@@ -70,7 +69,7 @@ from .run import (
 )
 from .run_request import (
     DEFAULT_GLOSSARY_RELATIVE_PATH,
-    PrivacyAcknowledgement,
+    PrivacySettings,
     RunRequestError,
     default_run_request,
 )
@@ -616,7 +615,7 @@ def translate_page_command(
         bool,
         typer.Option(
             "--zdr/--no-zdr",
-            help="Require ZDR by default; --no-zdr explicitly allows retained routing.",
+            help="On restricts requests to ZDR endpoints; --no-zdr allows regular routing.",
         ),
     ] = True,
     max_output_tokens: Annotated[
@@ -763,7 +762,7 @@ def translate_packet_command(
         bool,
         typer.Option(
             "--zdr/--no-zdr",
-            help="Require ZDR by default; --no-zdr explicitly allows retained routing.",
+            help="On restricts requests to ZDR endpoints; --no-zdr allows regular routing.",
         ),
     ] = True,
     max_output_tokens: Annotated[
@@ -1004,7 +1003,7 @@ def benchmark_vision_crops_command(
         bool,
         typer.Option(
             "--zdr/--no-zdr",
-            help="Default ZDR; --no-zdr acknowledges retained routing.",
+            help="On restricts requests to ZDR endpoints; --no-zdr allows regular routing.",
         ),
     ] = True,
     allow_external_output: Annotated[
@@ -1593,7 +1592,7 @@ def run_book_command(
         bool,
         typer.Option(
             "--zdr/--no-zdr",
-            help="Require ZDR by default; --no-zdr allows retained routing.",
+            help="On restricts requests to ZDR endpoints; --no-zdr allows regular routing.",
         ),
     ] = True,
     max_output_tokens: Annotated[
@@ -1758,11 +1757,8 @@ def run_book_command(
             max_page_workers=max_page_workers,
             max_attempts=max_attempts,
         )
-        # A command-line flag is the operator's explicit acknowledgement; the
-        # request records which choice was acknowledged, never who ran it.
-        acknowledged = not zdr or vision_corrective is not None
-        # One helper owns the auto-included reference prerequisites, so the CLI
-        # and the browser derive exactly the same runnable configuration.
+        # The upload permission is the complete operator control for bounded
+        # corrective-vision crops.
         request = default_run_request(
             document_id=context.document_id,
             page_count=page_count,
@@ -1772,13 +1768,8 @@ def run_book_command(
                 else tuple(parse_page_selection(pages, page_count))
             ),
             workflow=book_config,
-            privacy=PrivacyAcknowledgement(
-                non_zdr_route_acknowledged=not zdr,
-                bounded_crop_upload_acknowledged=vision_corrective is not None,
-                acknowledged_by=(
-                    "origami-pdf run-book command line" if acknowledged else None
-                ),
-                acknowledged_at=utc_now() if acknowledged else None,
+            privacy=PrivacySettings(
+                allow_bounded_crop_uploads=vision_corrective is not None,
             ),
             include_informational_queue_items=include_informational,
             decision_relative_path=_run_relative_artifact(

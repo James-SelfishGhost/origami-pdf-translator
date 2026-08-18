@@ -78,15 +78,54 @@ _ELIGIBLE_REVIEW_CATEGORIES: Mapping[str, EligibilityKind] = {
 
 
 class VisionCorrectiveConfig(StrictModel):
-    """Opt-in identity for the bounded crop-vision corrective stage."""
+    """Opt-in routes for the bounded crop-vision corrective stage."""
 
     candidate: VisionCandidate
-    zdr: bool = True
+    fallback_candidate: VisionCandidate | None = None
+    zdr: bool = False
     max_output_tokens: Annotated[int, Field(gt=0, le=MAX_VISION_OUTPUT_TOKENS)] = (
         DEFAULT_VISION_MAX_OUTPUT_TOKENS
     )
     timeout_seconds: Annotated[float, Field(gt=0.0, allow_inf_nan=False)] = 60.0
     prompt_version: NonEmptyString = VISION_PROMPT_VERSION
+
+    @model_validator(mode="after")
+    def fallback_is_distinct(self) -> VisionCorrectiveConfig:
+        if (
+            self.fallback_candidate is not None
+            and self.fallback_candidate.model == self.candidate.model
+        ):
+            raise ValueError("corrective primary and fallback models must be distinct")
+        return self
+
+
+DEFAULT_CORRECTIVE_VISION_PRIMARY = VisionCandidate(
+    model="openai/gpt-5.6-terra",
+    provider="openai",
+    endpoint_tag="openai:gpt-5.6-terra",
+    pricing_snapshot_utc="2026-08-17",
+    input_usd_per_million_tokens=2.0,
+    output_usd_per_million_tokens=12.0,
+    internal_reasoning_usd_per_million_tokens=12.0,
+    image_token_model="openai56_32px_grid",
+    output_token_parameter="max_tokens",
+)
+DEFAULT_CORRECTIVE_VISION_FALLBACK = VisionCandidate(
+    model="google/gemini-3.7-flash",
+    provider="google-ai-studio",
+    endpoint_tag="google-ai-studio:gemini-3.7-flash",
+    pricing_snapshot_utc="2026-08-16T04:50:19Z",
+    input_usd_per_million_tokens=0.75,
+    output_usd_per_million_tokens=3.75,
+    internal_reasoning_usd_per_million_tokens=3.75,
+    image_token_model="gemini3_fixed",
+    output_token_parameter="max_tokens",
+)
+DEFAULT_CORRECTIVE_VISION_CONFIG = VisionCorrectiveConfig(
+    candidate=DEFAULT_CORRECTIVE_VISION_PRIMARY,
+    fallback_candidate=DEFAULT_CORRECTIVE_VISION_FALLBACK,
+    zdr=False,
+)
 
 
 class VisionEligibilityEvidence(StrictModel):
@@ -134,6 +173,7 @@ class VisionCorrectiveQueue(StrictModel):
     crop_manifest_path: NonEmptyString | None
     crop_manifest_sha256: Sha256 | None
     candidate: VisionCandidate
+    fallback_candidate: VisionCandidate | None = None
     zdr: bool
     max_output_tokens: Annotated[int, Field(gt=0, le=MAX_VISION_OUTPUT_TOKENS)]
     prompt_version: NonEmptyString
@@ -348,11 +388,14 @@ def run_vision_corrective_stage(
         atomic_write_json(report_path, report)
         return report
 
+    candidates = [config.candidate]
+    if config.fallback_candidate is not None:
+        candidates.append(config.fallback_candidate)
     benchmark = benchmark_vision_crops(
         ocr_path,
         image_path,
         requested,
-        [config.candidate],
+        candidates,
         destination,
         page_index=page.page_index,
         zdr=config.zdr,
@@ -361,6 +404,7 @@ def run_vision_corrective_stage(
         prompt_version=config.prompt_version,
         client_factory=client_factory,
         monotonic=monotonic,
+        stop_after_success=True,
     )
     persisted_manifest = read_vision_crop_manifest(
         destination / VISION_CROP_MANIFEST_NAME
@@ -627,6 +671,11 @@ def _build_queue(
     )
     payload = {
         "candidate": config.candidate.model_dump(mode="json"),
+        "fallback_candidate": (
+            None
+            if config.fallback_candidate is None
+            else config.fallback_candidate.model_dump(mode="json")
+        ),
         "document_id": page.document_id,
         "entries": [entry.model_dump(mode="json") for entry in entries],
         "max_output_tokens": config.max_output_tokens,
@@ -651,6 +700,7 @@ def _build_queue(
         ),
         crop_manifest_sha256=crop_manifest_sha,
         candidate=config.candidate,
+        fallback_candidate=config.fallback_candidate,
         zdr=config.zdr,
         max_output_tokens=config.max_output_tokens,
         prompt_version=config.prompt_version,
@@ -662,10 +712,22 @@ def _build_queue(
 def _decisions(
     queue: VisionCorrectiveQueue, benchmark: VisionBenchmarkReport
 ) -> list[VisionCorrectiveDecision]:
-    attempts = {attempt.region_id: attempt for attempt in benchmark.attempts}
+    attempts_by_region: dict[str, list[VisionAttempt]] = {
+        region_id: [] for region_id in queue.requested_region_ids
+    }
+    for attempt in benchmark.attempts:
+        if attempt.region_id not in attempts_by_region:
+            raise ValueError("vision attempt references an unexpected region")
+        attempts_by_region[attempt.region_id].append(attempt)
     decisions: list[VisionCorrectiveDecision] = []
     for entry in queue.entries:
-        attempt = attempts[entry.region_id]
+        region_attempts = attempts_by_region[entry.region_id]
+        if not region_attempts:
+            raise ValueError("corrective region has no vision attempt")
+        attempt = next(
+            (item for item in region_attempts if item.success is not None),
+            region_attempts[-1],
+        )
         success = attempt.success
         if success is None:
             failure = attempt.failure
@@ -768,10 +830,13 @@ def _read_cached_report(
         # Keep successful per-region calls in the lower-level vision cache, but
         # retry only failed calls when this corrective stage is resumed.
         return None
+    allowed_models = {queue.candidate.model}
+    if queue.fallback_candidate is not None:
+        allowed_models.add(queue.fallback_candidate.model)
     for entry, decision in zip(queue.entries, report.decisions, strict=True):
         if (
             decision.region_id != entry.region_id
-            or decision.attempt.requested_model != queue.candidate.model
+            or decision.attempt.requested_model not in allowed_models
             or decision.confined_region_crop_path != entry.confined_region_crop_path
             or decision.adjacent_diagram_crop_path != entry.adjacent_diagram_crop_path
         ):

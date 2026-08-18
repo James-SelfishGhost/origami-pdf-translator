@@ -460,10 +460,10 @@ is the authoritative configuration artifact and contains:
   with the fixed acceptance floors enforced by its schema.
 
 The request also binds the source document, requested and prerequisite pages,
-model capability/pricing snapshots, and any privacy acknowledgement. The proof
-stage hashes the complete `ProofRunConfig`; final audit/finalizer provenance
-hashes the complete `FinalizerConfig`. Unsaved browser state is never runnable
-configuration.
+model capability/pricing snapshots, and the bounded-crop upload toggle. The
+proof stage hashes the complete `ProofRunConfig`; final audit/finalizer
+provenance hashes the complete `FinalizerConfig`. Unsaved browser state is
+never runnable configuration.
 
 The main setup surface exposes:
 
@@ -716,8 +716,8 @@ secret back into browser state, persists it, or includes it in logs.
   content-addressed identity and read-only snapshot, and rendered source pages
   1, 74, and 114 through bounded page/thumbnail caches.
 - A seven-page request round-tripped reference prerequisites, context/output
-  bounds, explicit reasoning budget, ZDR acknowledgement rules, and the
-  complete strict request. The browser-started M5 Pro CPU run stopped
+  bounds, explicit reasoning budget, the ZDR routing toggle, and the complete
+  strict request. The browser-started M5 Pro CPU run stopped
   cooperatively, survived a server restart, resumed without replaying
   completed local work, completed OCR for all seven selected pages, and
   settled at the expected reviewed-glossary gate before any translation call.
@@ -824,7 +824,7 @@ interaction on Fedora.
 | Text mask erases arrows/fold lines | Instruction becomes wrong | character-level masks, protected geometry, outside-mask pixel audit |
 | Inpainting invents structure | Diagram corruption | deterministic cleanup first, narrow masks, review artifact, generative backend only as escalation |
 | Model choice changes over time | Non-reproducible quality | explicit slugs/providers, model discovery only for benchmark, record resolved endpoint |
-| API sends private/copyrighted scans | Privacy/rights exposure | local OCR, named crop pairs only, ZDR by default, explicit non-ZDR benchmark acknowledgement, no plugins/logged payloads |
+| API sends private/copyrighted scans | Privacy/rights exposure | local OCR, named crop pairs only, ZDR by default, explicit persisted routing choice, no plugins/logged payloads |
 | OCR dependency license blocks future use | Rework/compliance risk | adapter boundary, PaddleOCR fallback, record code/weight licenses |
 | Whole-book cost or failure is large | Wasted spend and time | representative packet, text batch path, content-hash cache, recorded per-page cost, resume |
 | Apple-only behavior reaches the core | Linux deployment fails | CPU-first contracts, lazy optional adapters, profile-neutral tests, Linux hardware gate |

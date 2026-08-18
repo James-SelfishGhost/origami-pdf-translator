@@ -313,6 +313,10 @@ def test_run_library_ignores_unrelated_and_partial_directories(tmp_path: Path) -
     assert state["defaults"]["max_page_count"] > 0
     assert state["defaults"]["reference_pages"]
     assert "request" not in state["defaults"]
+    vision_template = state["templates"]["vision_corrective"]
+    assert vision_template["candidate"]["model"] == "openai/gpt-5.6-terra"
+    assert vision_template["fallback_candidate"]["model"] == "google/gemini-3.7-flash"
+    assert vision_template["zdr"] is False
     assert state["models"]
     assert all(entry["pricing_pinned"] is True for entry in state["models"])
 
@@ -653,8 +657,16 @@ def test_request_round_trips_and_auto_includes_prerequisites(tmp_path: Path) -> 
         upload(server, payload, "book.pdf")
         status, _, body = request(server, f"/api/runs/{document_id}/request")
         persisted = json.loads(body)["request"]
-        edited = {**persisted, "requested_pages": [73]}
+        edited = json.loads(json.dumps(persisted))
+        edited["requested_pages"] = [73]
         edited.pop("prerequisite_pages", None)
+        edited["workflow"]["zdr"] = False
+        edited["privacy"] = {
+            "non_zdr_route_acknowledged": False,
+            "bounded_crop_upload_acknowledged": True,
+            "acknowledged_by": "legacy operator",
+            "acknowledged_at": "2026-08-17T12:00:00Z",
+        }
         encoded = json.dumps(edited).encode("utf-8")
         saved_status, _, saved_body = request(
             server,
@@ -681,6 +693,8 @@ def test_request_round_trips_and_auto_includes_prerequisites(tmp_path: Path) -> 
     assert saved["request"]["requested_pages"] == [73]
     assert saved["request"]["prerequisite_pages"]
     assert 73 not in saved["request"]["prerequisite_pages"]
+    assert saved["request"]["workflow"]["zdr"] is False
+    assert saved["request"]["privacy"] == {"allow_bounded_crop_uploads": True}
 
     stored = read_run_request(run_request_path(run_root / document_id))
     assert stored.requested_pages == (73,)

@@ -68,6 +68,7 @@ from .run_request import (
     run_request_path,
     write_run_request,
 )
+from .translation.corrective_vision import DEFAULT_CORRECTIVE_VISION_CONFIG
 
 #: Packaged static resources for the workbench page.
 WEB_ROOT = Path(__file__).resolve().parent / "web"
@@ -386,6 +387,11 @@ def build_app_state(
             "preview_sizes": {
                 name: list(bounds) for name, bounds in PREVIEW_SIZES.items()
             },
+        },
+        "templates": {
+            "vision_corrective": DEFAULT_CORRECTIVE_VISION_CONFIG.model_dump(
+                mode="json"
+            ),
         },
         "models": models,
         "model_catalog": catalog_status,

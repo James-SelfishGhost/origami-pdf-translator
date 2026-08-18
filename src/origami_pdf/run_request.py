@@ -363,39 +363,24 @@ class ModelSnapshot(StrictModel):
         return zdr and self.zdr_route_available is False
 
 
-class PrivacyAcknowledgement(StrictModel):
-    """The operator acknowledgements a non-default privacy choice requires."""
+class PrivacySettings(StrictModel):
+    """Simple per-run permission for bounded corrective-vision uploads."""
 
-    non_zdr_route_acknowledged: bool = False
-    bounded_crop_upload_acknowledged: bool = False
-    acknowledged_by: NonEmptyString | None = None
-    acknowledged_at: datetime | None = None
+    allow_bounded_crop_uploads: bool = False
 
-    @field_validator("acknowledged_at")
+    @model_validator(mode="before")
     @classmethod
-    def acknowledgement_is_timezone_aware(
-        cls, value: datetime | None
-    ) -> datetime | None:
-        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
-            raise ValueError("acknowledged_at must be timezone-aware")
-        return value
-
-    @model_validator(mode="after")
-    def acknowledgement_names_its_operator(self) -> PrivacyAcknowledgement:
-        acknowledged = (
-            self.non_zdr_route_acknowledged or self.bounded_crop_upload_acknowledged
-        )
-        if acknowledged and (
-            self.acknowledged_by is None or not self.acknowledged_by.strip()
-        ):
-            raise ValueError("a privacy acknowledgement must name who made it")
-        if not acknowledged and (
-            self.acknowledged_by is not None or self.acknowledged_at is not None
-        ):
-            raise ValueError(
-                "acknowledgement evidence requires an actual acknowledgement"
-            )
-        return self
+    def migrate_legacy_acknowledgement_fields(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        migrated = dict(value)
+        legacy_allow = migrated.pop("bounded_crop_upload_acknowledged", None)
+        migrated.pop("non_zdr_route_acknowledged", None)
+        migrated.pop("acknowledged_by", None)
+        migrated.pop("acknowledged_at", None)
+        if "allow_bounded_crop_uploads" not in migrated and legacy_allow is not None:
+            migrated["allow_bounded_crop_uploads"] = legacy_allow
+        return migrated
 
 
 # --------------------------------------------------------------------------- #
@@ -403,7 +388,9 @@ class PrivacyAcknowledgement(StrictModel):
 # --------------------------------------------------------------------------- #
 
 #: Every network-backed stage whose model a credential/route probe must cover.
-NetworkStage = Literal["translate", "revise", "fallback", "vision_correct"]
+NetworkStage = Literal[
+    "translate", "revise", "fallback", "vision_correct", "vision_fallback"
+]
 
 
 class RunRequest(StrictModel):
@@ -421,7 +408,7 @@ class RunRequest(StrictModel):
     proof: ProofRunConfig = ProofRunConfig()
     finalizer: FinalizerConfig = FinalizerConfig()
     model_snapshots: Annotated[tuple[ModelSnapshot, ...], Field(max_length=32)] = ()
-    privacy: PrivacyAcknowledgement = PrivacyAcknowledgement()
+    privacy: PrivacySettings = PrivacySettings()
     include_informational_queue_items: bool = False
     decision_relative_path: RelativeArtifactPath = DEFAULT_DECISION_RELATIVE_PATH
     glossary_relative_path: RelativeArtifactPath = DEFAULT_GLOSSARY_RELATIVE_PATH
@@ -467,17 +454,12 @@ class RunRequest(StrictModel):
             raise ValueError(
                 "the proof post-clean OCR backend must be the run's OCR backend"
             )
-        if not self.workflow.zdr and not self.privacy.non_zdr_route_acknowledged:
-            raise ValueError(
-                "a non-ZDR route requires an explicit privacy acknowledgement"
-            )
         if (
             self.workflow.vision_corrective is not None
-            and not self.privacy.bounded_crop_upload_acknowledged
+            and not self.privacy.allow_bounded_crop_uploads
         ):
             raise ValueError(
-                "bounded crop-vision correction requires an explicit upload "
-                "acknowledgement"
+                "bounded crop-vision correction requires the cropped API upload toggle"
             )
         models = [snapshot.model for snapshot in self.model_snapshots]
         if len(models) != len(set(models)):
@@ -522,6 +504,9 @@ class RunRequest(StrictModel):
             models["fallback"] = self.workflow.fallback_model
         if self.workflow.vision_corrective is not None:
             models["vision_correct"] = self.workflow.vision_corrective.candidate.model
+            fallback = self.workflow.vision_corrective.fallback_candidate
+            if fallback is not None:
+                models["vision_fallback"] = fallback.model
         return models
 
     def snapshot_for(self, model: str) -> ModelSnapshot | None:
@@ -541,9 +526,23 @@ class RunRequest(StrictModel):
 
         blocked: list[tuple[NetworkStage, str]] = []
         for stage, model in self.stage_models().items():
+            if stage in {"vision_correct", "vision_fallback"}:
+                continue
             snapshot = self.snapshot_for(model)
             if snapshot is not None and snapshot.unavailable_for(zdr=self.workflow.zdr):
                 blocked.append((stage, model))
+        vision = self.workflow.vision_corrective
+        if vision is not None:
+            vision_models = [vision.candidate.model]
+            if vision.fallback_candidate is not None:
+                vision_models.append(vision.fallback_candidate.model)
+            snapshots = [self.snapshot_for(model) for model in vision_models]
+            if all(snapshot is not None for snapshot in snapshots) and all(
+                snapshot.unavailable_for(zdr=vision.zdr)
+                for snapshot in snapshots
+                if snapshot is not None
+            ):
+                blocked.append(("vision_correct", " or ".join(vision_models)))
         return tuple(blocked)
 
     def unverified_models(self) -> tuple[str, ...]:
@@ -671,7 +670,7 @@ def default_run_request(
     proof: ProofRunConfig | None = None,
     finalizer: FinalizerConfig | None = None,
     model_snapshots: tuple[ModelSnapshot, ...] = (),
-    privacy: PrivacyAcknowledgement | None = None,
+    privacy: PrivacySettings | None = None,
     include_informational_queue_items: bool = False,
     decision_relative_path: str = DEFAULT_DECISION_RELATIVE_PATH,
     glossary_relative_path: str = DEFAULT_GLOSSARY_RELATIVE_PATH,
@@ -708,7 +707,7 @@ def default_run_request(
         proof=proof or ProofRunConfig(),
         finalizer=finalizer or FinalizerConfig(),
         model_snapshots=model_snapshots,
-        privacy=privacy or PrivacyAcknowledgement(),
+        privacy=privacy or PrivacySettings(),
         include_informational_queue_items=include_informational_queue_items,
         decision_relative_path=decision_relative_path,
         glossary_relative_path=glossary_relative_path,
