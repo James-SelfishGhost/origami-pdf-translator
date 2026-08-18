@@ -118,6 +118,16 @@ document-bound copy of the 38 accepted terms from the first reviewed translation
 at `glossary/accepted.json`, so no separate glossary file is required to start.
 The bundled file excludes source-book passages and unaccepted candidate terms.
 Review or edit that run-local copy when a book uses different terminology.
+When the workbench opens an older run with no glossary, it creates the same
+document-bound default automatically. An existing run-local glossary is never
+overwritten.
+
+The **Run attention** panel shows the active invocation, current stage and page,
+live elapsed time, and deduplicated persisted failure details. Restarting after
+a settings change resets only work classified as retryable or invalidated
+before dispatch, so old failures do not remain presented as current work.
+Context-fit failures name the exact output-token ceiling that can fit the
+configured model window.
 
 ### Configure OpenRouter
 

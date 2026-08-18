@@ -210,6 +210,38 @@ def _glossary_terms(request: TranslationReviewRequest) -> list[str]:
     return [entry.source_term for entry in request.glossary]
 
 
+def test_review_context_planner_recommends_semantic_review_safe_limit() -> None:
+    page = _ocr_page(0, ["山折り"])
+    request = translation_review._build_review_request(
+        page,
+        _translation_artifact(page),
+        glossary=_glossary(),
+        neighbors={},
+    )
+    planned_input = translation_review.review_context_tokens(
+        request, prompt_version=DEFAULT_REVIEW_PROMPT_VERSION
+    )
+    configured_output = 321
+    context_limit = planned_input + configured_output - 1
+
+    with pytest.raises(translation_review.TranslationContextError) as raised:
+        translation_review._fit_review_chunk(
+            request,
+            prompt_version=DEFAULT_REVIEW_PROMPT_VERSION,
+            max_output_tokens=configured_output,
+            request_context_limit_tokens=context_limit,
+        )
+
+    assert str(raised.value) == (
+        f"semantic review region p0001-r0001 on page 1 plans {planned_input} input "
+        f"tokens plus a configured output limit of {configured_output} tokens, which "
+        f"exceeds the {context_limit}-token context limit "
+        f"({translation_review.INPUT_TOKEN_ESTIMATOR_VERSION}). "
+        "Set workflow.review_max_output_tokens to at most 320 tokens, or raise "
+        "workflow.review_request_context_limit_tokens."
+    )
+
+
 def _outcome(
     region_id: str,
     *,

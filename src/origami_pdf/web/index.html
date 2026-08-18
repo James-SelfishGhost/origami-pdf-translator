@@ -64,6 +64,22 @@
 
         <section class="fold-rail-wrap" aria-labelledby="progress-title">
           <div class="rail-heading"><div><p class="eyebrow">Persisted execution</p><h3 id="progress-title">Stage rail</h3></div><p id="poll-status" class="utility-text" aria-live="polite">Waiting for state</p></div>
+          <section id="run-attention" class="run-attention" data-state="pending" role="region" aria-labelledby="attention-title" aria-live="polite" aria-atomic="true">
+            <div class="attention-heading">
+              <div><p class="eyebrow">Run attention</p><h4 id="attention-title">Waiting for persisted state</h4></div>
+              <span id="attention-state" class="status-mark" data-state="pending">Pending</span>
+            </div>
+            <p id="attention-message" class="attention-message">No job message recorded.</p>
+            <dl class="attention-facts">
+              <div><dt>Invocation</dt><dd id="attention-generation">Not started</dd></div>
+              <div><dt>Last updated</dt><dd><time id="attention-updated">Unknown</time></dd></div>
+              <div><dt>Current stage / page</dt><dd id="attention-current">None</dd></div>
+            </dl>
+            <div id="attention-failures" class="attention-failures" hidden>
+              <h4 id="attention-failures-title">Page failures</h4>
+              <ol id="attention-failure-list" role="list" aria-labelledby="attention-failures-title"></ol>
+            </div>
+          </section>
           <ol id="stage-rail" class="fold-rail">
             <li data-stage="prepare"><span class="fold-node">◇</span><b>Prepare</b><span class="stage-value">Waiting</span></li>
             <li data-stage="render"><span class="fold-node">◇</span><b>Render</b><span class="stage-value">Waiting</span></li>

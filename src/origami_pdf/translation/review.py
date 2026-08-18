@@ -1087,12 +1087,14 @@ def _fit_review_chunk(
     if planned_tokens + max_output_tokens <= request_context_limit_tokens:
         return [request]
     if len(request.items) == 1:
-        raise TranslationContextError(
-            f"reviewed region {request.items[0].region_id} on page "
-            f"{request.context.page_index + 1} plans {planned_tokens} input tokens "
-            f"plus {max_output_tokens} output tokens, which exceeds the "
-            f"{request_context_limit_tokens}-token context limit "
-            f"({INPUT_TOKEN_ESTIMATOR_VERSION})"
+        raise TranslationContextError.for_indivisible_region(
+            stage="semantic review",
+            region_id=request.items[0].region_id,
+            page_number=request.context.page_index + 1,
+            planned_input_tokens=planned_tokens,
+            configured_output_tokens=max_output_tokens,
+            context_limit_tokens=request_context_limit_tokens,
+            estimator_version=INPUT_TOKEN_ESTIMATOR_VERSION,
         )
     split_at = len(request.items) // 2
     return [

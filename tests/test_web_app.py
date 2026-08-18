@@ -33,6 +33,7 @@ from origami_pdf.run_coordinator import (
     write_run_job,
 )
 from origami_pdf.run_request import read_run_request, run_request_path
+from origami_pdf.translation import read_glossary
 
 BLANK_PAGE_COUNT = 3
 
@@ -60,6 +61,7 @@ class FakeDocumentStage(BaseModel):
 class FakeProgress(BaseModel):
     job: dict[str, Any]
     stages: list[dict[str, Any]] = []
+    pages: list[dict[str, Any]] = []
     document: list[FakeDocumentStage] = [
         FakeDocumentStage(name="finish", state="pending")
     ]
@@ -319,6 +321,118 @@ def test_run_library_ignores_unrelated_and_partial_directories(tmp_path: Path) -
     assert vision_template["zdr"] is False
     assert state["models"]
     assert all(entry["pricing_pinned"] is True for entry in state["models"])
+
+
+def test_run_library_seeds_default_glossary_for_an_existing_run(
+    tmp_path: Path,
+) -> None:
+    run_root = tmp_path / "runs"
+    payload = build_pdf(1)
+    document_id = hashlib.sha256(payload).hexdigest()
+
+    with running_server(run_root) as server:
+        upload(server, payload, "old-run.pdf")
+        glossary_path = run_root / document_id / "glossary" / "accepted.json"
+        glossary_path.unlink()
+        glossary_path.parent.rmdir()
+        status, _, body = request(server, "/api/app")
+
+    state = json.loads(body)
+    glossary = read_glossary(glossary_path)
+    assert status == 200
+    assert [run["document_id"] for run in state["runs"]] == [document_id]
+    assert glossary.document_id == document_id
+    assert glossary.glossary_version == "origami-fukui-v1"
+    assert glossary.accepted_entries
+
+
+def test_opening_a_run_preserves_its_existing_glossary_bytes(tmp_path: Path) -> None:
+    run_root = tmp_path / "runs"
+    payload = build_pdf(1)
+    document_id = hashlib.sha256(payload).hexdigest()
+
+    with running_server(run_root) as server:
+        upload(server, payload, "reviewed-run.pdf")
+        glossary_path = run_root / document_id / "glossary" / "accepted.json"
+        operator_glossary = json.loads(glossary_path.read_bytes())
+        operator_glossary["glossary_version"] = "operator-reviewed-v7"
+        operator_glossary["reviewer"] = "operator@example.test"
+        existing_bytes = json.dumps(
+            operator_glossary,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        glossary_path.write_bytes(existing_bytes)
+
+        status, _, body = request(server, f"/api/runs/{document_id}")
+
+    assert status == 200
+    assert json.loads(body)["run"]["document_id"] == document_id
+    assert glossary_path.read_bytes() == existing_bytes
+    assert read_glossary(glossary_path).glossary_version == "operator-reviewed-v7"
+
+def test_default_glossary_seeding_uses_the_run_mutation_boundary(
+    tmp_path: Path,
+) -> None:
+    run_root = tmp_path / "runs"
+    payload = build_pdf(1)
+    document_id = hashlib.sha256(payload).hexdigest()
+
+    with running_server(run_root) as server:
+        upload(server, payload, "locked-run.pdf")
+
+    run_dir = run_root / document_id
+    manifest = web_app.read_manifest(run_dir)
+    glossary_path = run_dir / "glossary" / "accepted.json"
+    operator_bytes = glossary_path.read_bytes()
+    glossary_path.unlink()
+
+    with (
+        web_app.run_mutation_lock(run_dir, operation="operator-glossary-edit"),
+        pytest.raises(web_app.RunMutationBusy),
+    ):
+        web_app._ensure_default_glossary(run_dir, manifest)
+    assert not glossary_path.exists()
+
+    glossary_path.write_bytes(operator_bytes)
+    assert web_app._ensure_default_glossary(run_dir, manifest) is False
+    assert glossary_path.read_bytes() == operator_bytes
+
+
+def test_glossary_migration_failure_does_not_hide_other_runs(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    run_root = tmp_path / "runs"
+    blocked_payload = build_pdf(1)
+    healthy_payload = build_pdf(2)
+    blocked_id = hashlib.sha256(blocked_payload).hexdigest()
+    healthy_id = hashlib.sha256(healthy_payload).hexdigest()
+
+    with running_server(run_root) as server:
+        upload(server, blocked_payload, "blocked.pdf")
+        upload(server, healthy_payload, "healthy.pdf")
+        blocked_glossary = run_root / blocked_id / "glossary" / "accepted.json"
+        blocked_glossary.unlink()
+        original = web_app._ensure_default_glossary
+
+        def fail_blocked(run_dir: Path, manifest: Any) -> bool:
+            if manifest.document_id == blocked_id:
+                raise OSError(f"{run_dir}/glossary is read-only")
+            return original(run_dir, manifest)
+
+        monkeypatch.setattr(web_app, "_ensure_default_glossary", fail_blocked)
+        status, _, body = request(server, "/api/app")
+
+    state = json.loads(body)
+    assert status == 200
+    assert {run["document_id"] for run in state["runs"]} == {
+        blocked_id,
+        healthy_id,
+    }
+    blocked = next(run for run in state["runs"] if run["document_id"] == blocked_id)
+    assert any("default glossary could not be seeded" in item for item in blocked["warnings"])
+    assert str(tmp_path) not in body.decode("utf-8")
 
 
 def test_model_catalog_maps_verified_capabilities_and_caches_the_observation() -> None:
@@ -869,6 +983,39 @@ def test_actions_reach_the_coordinator_and_map_state_conflicts(
     assert coordinator.shutdown_count == 1
 
 
+def test_progress_failure_details_redact_the_run_root(tmp_path: Path) -> None:
+    class FailingCoordinator(FakeCoordinator):
+        def progress(self, run_dir: Path) -> FakeProgress:
+            return FakeProgress(
+                job={"state": "failed"},
+                pages=[
+                    {
+                        "page_index": 0,
+                        "state": "failed",
+                        "stage": "translate",
+                        "detail": f"OSError: {run_dir}/pages/p0001/private.json",
+                    }
+                ],
+            )
+
+    run_root = tmp_path / "runs"
+    payload = build_pdf(1)
+    document_id = hashlib.sha256(payload).hexdigest()
+    coordinator = FailingCoordinator()
+
+    with running_server(run_root, coordinator=coordinator) as server:
+        upload(server, payload, "one.pdf")
+        view = request(server, f"/api/runs/{document_id}")
+        progress = request(server, f"/api/runs/{document_id}/progress")
+
+    assert view[0] == 200
+    assert str(run_root) not in view[2].decode("utf-8")
+    assert progress[0] == 200
+    decoded = progress[2].decode("utf-8")
+    assert str(run_root) not in decoded
+    assert "pages/p0001/private.json" in decoded
+
+
 def test_review_queue_route_never_exposes_the_run_root(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -979,6 +1126,28 @@ def test_static_workbench_resources_are_served_flat(tmp_path: Path) -> None:
     assert script[1]["content-type"] == "text/javascript; charset=utf-8"
     assert package[0] == 404
     assert escape[0] == 404
+
+
+def test_workbench_progress_attention_is_accessible_and_deduplicated(
+    tmp_path: Path,
+) -> None:
+    with running_server(tmp_path / "runs") as server:
+        index = request(server, "/")[2]
+        styles = request(server, "/styles.css")[2]
+        script = request(server, "/app.js")[2]
+
+    assert b'id="run-attention"' in index
+    assert b'role="region"' in index
+    assert b'aria-labelledby="attention-title"' in index
+    assert b'aria-live="polite"' in index
+    assert b'id="attention-failure-list"' in index
+    assert b"Active work with prior failures" in script
+    assert b"const grouped = new Map();" in script
+    assert b"if (!grouped.has(detail))" in script
+    assert b"formatPageRanges(group.pages)" in script
+    assert b"text(detail, group.detail);" in script
+    assert b"element.textContent = value" in script
+    assert b'.run-attention[data-state="running-with-failures"]' in styles
 
 
 def test_upload_labels_are_reduced_to_safe_display_names() -> None:

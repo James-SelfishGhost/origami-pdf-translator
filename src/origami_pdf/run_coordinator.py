@@ -5,9 +5,9 @@ decides what happened. Three rules shape this module:
 
 * **Persisted artifacts are authoritative.** Job state lives in
   ``full-book/run.job.json``, retry decisions in ``full-book/run.retry.json``,
-  and every projected number is read back from the ledger, the run report, the
-  batch manifests, and the audit artifacts. A restarted server reconstructs
-  every visible state from those files alone.
+  and visible counts and usage are read back from the ledger, run report, batch
+  manifests, and audit artifacts. Only active elapsed wall time advances from a
+  persisted start timestamp using the coordinator clock.
 * **Interrupted work is never complete.** A persisted ``running`` job with no
   live worker is reconciled down to ``stopped``, and the report itself reports
   ``incomplete`` whenever a selected page still owes unsettled work.
@@ -748,10 +748,11 @@ class PageState(StrictModel):
 
 
 class RunUsage(StrictModel):
-    """Exactly what persisted evidence records about work, cache, and cost.
+    """Persisted usage evidence plus wall time for the current invocation.
 
-    A field is `None` when no artifact records it. Nothing here is estimated
-    from elapsed time, page counts, or provider defaults.
+    A field is `None` when no artifact records it. Token and cost values are
+    never estimated. Only an actively running or stopping job advances elapsed
+    wall time from its persisted start using the projection's clock.
     """
 
     reused_stages: Annotated[int, Field(ge=0)] = 0
@@ -796,13 +797,16 @@ class RunProgressProjection(StrictModel):
     retry_artifact: RelativePath | None = None
 
 
-def project_progress(run_dir: str | Path, job: RunJob) -> RunProgressProjection:
+def project_progress(
+    run_dir: str | Path, job: RunJob, *, clock: Clock = utc_now
+) -> RunProgressProjection:
     """Project one run's persisted evidence into the browser's progress view.
 
     Every count comes from the persisted ledger, every cost from a persisted
     batch manifest, and every document-level state from its own artifact. When an
     artifact does not exist yet, the projection reports `pending` rather than
-    inventing a number.
+    inventing a number. Active elapsed wall time advances from persisted start
+    evidence using ``clock``; settled jobs remain fixed to persisted timestamps.
     """
 
     root = Path(run_dir)
@@ -818,7 +822,7 @@ def project_progress(run_dir: str | Path, job: RunJob) -> RunProgressProjection:
         stages=_stage_rails(ledger, job, configured=configured, selected=selected),
         document=_document_rails(root, job),
         pages=_page_states(ledger, job, selected=selected),
-        usage=_usage(root, ledger, report),
+        usage=_usage(root, ledger, report, job=job, clock=clock),
         report_status=None if report is None else report.status,
         ledger_artifact=(
             LEDGER_ARTIFACT_NAME if (root / LEDGER_ARTIFACT_NAME).is_file() else None
@@ -1200,7 +1204,12 @@ def _persisted_usage(
 
 
 def _usage(
-    root: Path, ledger: FullBookLedger | None, report: FullBookRunReport | None
+    root: Path,
+    ledger: FullBookLedger | None,
+    report: FullBookRunReport | None,
+    *,
+    job: RunJob,
+    clock: Clock,
 ) -> RunUsage:
     manifests = _batch_manifests(root)
     cache_hits: int | None = None
@@ -1234,7 +1243,21 @@ def _usage(
         if progress is not None:
             started_at = progress.started_at
             updated_at = progress.updated_at
-            elapsed = max((updated_at - started_at).total_seconds(), 0.0)
+    if job.state in ACTIVE_JOB_STATES:
+        if job.started_at is not None:
+            started_at = (
+                job.started_at
+                if started_at is None
+                else max(started_at, job.started_at)
+            )
+        if started_at is not None:
+            updated_at = max(
+                aware_timestamp(clock()),
+                started_at,
+                updated_at or started_at,
+            )
+    if started_at is not None and updated_at is not None:
+        elapsed = max((updated_at - started_at).total_seconds(), 0.0)
     return RunUsage(
         reused_stages=0 if report is None else report.reused_stages,
         executed_attempts=0 if report is None else report.executed_attempts,
@@ -1313,7 +1336,7 @@ class RunCoordinator:
         root = resolve_run_dir(run_dir)
         with _job_lock(root):
             job = self._reconciled(root, self._require_job(root))
-            return project_progress(root, job)
+            return project_progress(root, job, clock=self._clock)
 
     def save_request(self, run_dir: str | Path, request: RunRequest) -> RunJob:
         """Persist one request and its matching ready job as one transition.
@@ -1356,12 +1379,12 @@ class RunCoordinator:
     # -- lifecycle --------------------------------------------------------- #
 
     def start(self, run_dir: str | Path, request: RunRequest) -> RunJob:
-        """Persist the job, probe prerequisites, and dispatch in the background."""
+        """Reset classified eligible failures, then dispatch in the background."""
 
         return self._launch(run_dir, request, operation="start")
 
     def resume(self, run_dir: str | Path, request: RunRequest) -> RunJob:
-        """Repeat the prerequisite probe and continue without a retry reset."""
+        """Re-probe prerequisites and reset only classified eligible failures."""
 
         return self._launch(run_dir, request, operation="resume")
 
@@ -1386,13 +1409,12 @@ class RunCoordinator:
                     "the persisted run request changed; reload it before retrying"
                 )
             self._require_startable(root, job, operation="retry")
-            decision = self._record_retry(root, request, reviewer_reason)
             return self._dispatch(
                 root,
                 request,
                 job,
                 operation="retry",
-                retry_artifact=RETRY_ARTIFACT_NAME if decision is not None else None,
+                reviewer_reason=reviewer_reason,
             )
 
     def stop(self, run_dir: str | Path) -> RunJob:
@@ -1466,7 +1488,7 @@ class RunCoordinator:
         job: RunJob,
         *,
         operation: str,
-        retry_artifact: str | None = None,
+        reviewer_reason: str | None = None,
     ) -> RunJob:
         try:
             with run_mutation_lock(root, operation=f"run-{operation}-dispatch"):
@@ -1487,6 +1509,12 @@ class RunCoordinator:
                     )
                 self._require_startable(root, current, operation=operation)
                 job = current
+                decision = self._record_retry_locked(
+                    root,
+                    request,
+                    reviewer_reason=reviewer_reason
+                    or f"{operation} classified eligible failures before dispatch",
+                )
                 readiness = self._probe(root, request)
                 blocked = _block_for(readiness)
                 now = aware_timestamp(self._clock())
@@ -1514,7 +1542,11 @@ class RunCoordinator:
                     owner_pid=os.getpid(),
                     blocked=blocked,
                     report_artifact=job.report_artifact,
-                    retry_artifact=retry_artifact or job.retry_artifact,
+                    retry_artifact=(
+                        RETRY_ARTIFACT_NAME
+                        if decision is not None
+                        else job.retry_artifact
+                    ),
                 )
                 write_run_job(run_job_path(root), started)
                 token = CancellationToken()
@@ -1642,10 +1674,10 @@ class RunCoordinator:
             root, job, state=state, message=message, cutoff=cutoff, blocked=None
         )
 
-    def _record_retry(
-        self, root: Path, request: RunRequest, reviewer_reason: str
+    def _record_retry_locked(
+        self, root: Path, request: RunRequest, *, reviewer_reason: str
     ) -> RetryDecision | None:
-        """Classify and reset eligible failures under the run's own lock."""
+        """Classify and reset eligible failures inside the dispatch boundary."""
 
         ledger_path = root / LEDGER_ARTIFACT_NAME
         if not ledger_path.is_file():
@@ -1654,28 +1686,25 @@ class RunCoordinator:
         spec = build_run_spec(request, binding)
         retry_path = run_retry_path(root)
         previous = read_retry_decision(retry_path) if retry_path.is_file() else None
-        try:
-            with run_mutation_lock(root, operation="run-retry"):
-                ledger = read_ledger(ledger_path)
-                decision = classify_retry(
-                    ledger,
-                    spec,
-                    reviewer_reason=reviewer_reason,
-                    request_sha256=request.request_sha256(),
-                    decision_index=1
-                    if previous is None
-                    else previous.decision_index + 1,
-                    previous_decision_sha256=(
-                        None if previous is None else _digest_of(retry_path)
-                    ),
-                    clock=self._clock,
-                )
-                # The decision is the evidence for the reset, so it is persisted
-                # before the ledger loses the exhausted attempts it describes.
-                write_retry_decision(retry_path, decision)
-                write_ledger(ledger_path, apply_retry_decision(ledger, decision))
-        except RunMutationBusy as error:
-            raise JobBusy(str(error)) from error
+        ledger = read_ledger(ledger_path)
+        decision = classify_retry(
+            ledger,
+            spec,
+            reviewer_reason=reviewer_reason,
+            request_sha256=request.request_sha256(),
+            decision_index=1 if previous is None else previous.decision_index + 1,
+            previous_decision_sha256=(
+                None if previous is None else _digest_of(retry_path)
+            ),
+            clock=self._clock,
+        )
+        # The decision is the evidence for the reset, so it is persisted before
+        # the ledger loses the exhausted attempts it describes.
+        write_retry_decision(retry_path, decision)
+        write_ledger(
+            ledger_path,
+            apply_retry_decision(ledger, decision, clock=self._clock),
+        )
         return decision
 
     def _persist(

@@ -829,6 +829,9 @@ the immutable content-addressed run contract, and given a baseline coverage
 decision plus strict `full-book/run.request.json`. Pre-6.5 runs receive the
 default-equivalent request once, with a visible warning, so their existing
 ledger/report can be projected only when its exact stage spec still matches.
+Run discovery also seeds the bundled, document-bound default glossary when
+`glossary/accepted.json` is absent; it never replaces an existing run-local
+glossary.
 
 `RunRequest` binds document/page identity, `BookWorkflowConfig`,
 `ProofRunConfig`, `FinalizerConfig`, per-stage context/output/reasoning
@@ -865,12 +868,19 @@ report, audit, and artifacts on disk. Missing credentials, observed route
 unavailability, or a missing reviewed document-bound glossary are explicit
 blocked states; permitted local stages remain reusable and network-stage
 ledger entries stay pending.
+Every start, resume, or explicit retry classifies the persisted ledger and
+resets eligible `retryable`, `invalidated_config`, and `invalidated_upstream`
+entries inside the same mutation boundary before background dispatch. A
+`final_invariant` entry remains failed.
 
 Progress usage is reconstructed only from identity-checked persisted
 translation/review evidence. It separates request, prompt/input,
 completion/output, reasoning, and total tokens. For each token component,
 missing evidence makes that aggregate unknown instead of zero; cache hits and
 recorded costs retain their exact manifest values.
+While a job is active, elapsed time advances from the current invocation's
+persisted start time and an injected clock; settled usage remains reconstructed
+from fixed artifact evidence.
 
 The run-root API serves packaged HTML/CSS/JavaScript, strict settings,
 ledger-derived progress, bounded source thumbnails/page previews, the existing
@@ -881,6 +891,9 @@ drafts are offered only with full source fallback, and the accepted PDF link is
 projected only from a passing audit whose recorded PDF resolves inside the
 content-addressed run. `serve-run` remains the direct single-run recovery
 editor.
+The workbench projects a prominent run-attention region from the same persisted
+state: invocation generation, active stage/page, last update, live elapsed time,
+and deduplicated exact failure details with affected page numbers.
 
 ## 10. Configuration
 
@@ -908,6 +921,9 @@ Secrets come only from environment variables or an OS key store. A config snapsh
 - Preserve failed API payload metadata without storing page image bodies.
 - A page may be retried independently.
 - Changing an upstream artifact invalidates dependent stages by content hash.
+- An indivisible translation or semantic-review request that cannot fit its
+  configured context fails before dispatch and records the exact safe
+  output-token ceiling, or says that the context limit itself must increase.
 - Manual edits create a new persisted revision; they do not mutate model output history or imply page/book acceptance.
 
 ## 12. Security

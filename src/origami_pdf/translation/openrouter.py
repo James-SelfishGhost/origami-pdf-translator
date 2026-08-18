@@ -228,6 +228,52 @@ class TranslationContextError(TranslationConfigurationError):
     configuration block, never a silently shortened prompt.
     """
 
+    @classmethod
+    def for_indivisible_region(
+        cls,
+        *,
+        stage: Literal["translation", "semantic review"],
+        region_id: str,
+        page_number: int,
+        planned_input_tokens: int,
+        configured_output_tokens: int,
+        context_limit_tokens: int,
+        estimator_version: str,
+    ) -> Self:
+        """Describe the exact stage setting that can make one region fit."""
+
+        if stage == "translation":
+            output_setting = "workflow.translation_max_output_tokens"
+            context_setting = "workflow.translation_request_context_limit_tokens"
+        else:
+            output_setting = "workflow.review_max_output_tokens"
+            context_setting = "workflow.review_request_context_limit_tokens"
+        available_output_tokens = context_limit_tokens - planned_input_tokens
+        configured_output_unit = (
+            "token" if configured_output_tokens == 1 else "tokens"
+        )
+        available_output_unit = (
+            "token" if available_output_tokens == 1 else "tokens"
+        )
+        detail = (
+            f"{stage} region {region_id} on page {page_number} plans "
+            f"{planned_input_tokens} input tokens plus a configured output limit of "
+            f"{configured_output_tokens} {configured_output_unit}, which exceeds the "
+            f"{context_limit_tokens}-token context limit ({estimator_version}). "
+        )
+        if available_output_tokens > 0:
+            recommendation = (
+                f"Set {output_setting} to at most {available_output_tokens} "
+                f"{available_output_unit}, or raise {context_setting}."
+            )
+        else:
+            recommendation = (
+                f"The context limit minus planned input is {available_output_tokens} "
+                f"tokens, so no positive {output_setting} value can fit; raise "
+                f"{context_setting} above {planned_input_tokens} tokens."
+            )
+        return cls(detail + recommendation)
+
 
 class ReasoningConfig(StrictModel):
     """Exactly one model stage's reasoning control, serialized as specified.

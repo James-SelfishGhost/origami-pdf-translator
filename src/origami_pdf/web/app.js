@@ -23,6 +23,7 @@ const state = {
   updatingForm: false,
   stageDraft: null,
   announcedWarnings: new Set(),
+  attentionFailureSignature: null,
 };
 
 const stageFields = {
@@ -135,6 +136,19 @@ function formatElapsed(value) {
   const minutes = Math.floor((seconds % 3600) / 60);
   const rest = seconds % 60;
   return hours ? `${hours}h ${minutes}m` : minutes ? `${minutes}m ${rest}s` : `${rest}s`;
+}
+
+function formatTimestamp(value) {
+  const parsed = new Date(value);
+  return value && Number.isFinite(parsed.getTime())
+    ? parsed.toLocaleString([], { dateStyle: 'medium', timeStyle: 'medium' })
+    : 'Unknown';
+}
+
+function textIfChanged(element, value) {
+  if (!element) return;
+  const next = value == null ? '' : String(value);
+  if (element.textContent !== next) element.textContent = next;
 }
 
 function showError(message) {
@@ -464,6 +478,110 @@ function countSummary(entry) {
   return statusText(entry.state || entry.status || entry.value || entry);
 }
 
+function progressStageLabel(stage, entries, documents) {
+  if (!stage) return 'Work';
+  const entry = entries.get(stage)
+    || (stage === 'vision_correct' ? entries.get('vision_corrective') : null)
+    || (stage === 'vision_corrective' ? entries.get('vision_correct') : null)
+    || documents.get(stage);
+  return entry && entry.label || humanize(stage);
+}
+
+function currentProgressWork(progress, entries, documents) {
+  const pages = asArray(progress.pages);
+  const runningPage = pages.find((page) => pageState(page) === 'running');
+  if (runningPage) {
+    const index = pageIndex(runningPage, pages.indexOf(runningPage));
+    return `${progressStageLabel(runningPage.stage, entries, documents)} · page ${index + 1}`;
+  }
+  const runningStage = [...entries.values(), ...documents.values()]
+    .find((entry) => entry && (entry.state || entry.status) === 'running');
+  return runningStage ? runningStage.label || humanize(runningStage.stage || runningStage.name) : 'None';
+}
+
+function pageFailureGroups(progress) {
+  const grouped = new Map();
+  asArray(progress.pages).forEach((page, fallback) => {
+    if (pageState(page) !== 'failed') return;
+    const detail = typeof page.detail === 'string' && page.detail
+      ? page.detail
+      : 'No failure detail was recorded.';
+    if (!grouped.has(detail)) grouped.set(detail, { detail, pages: new Set(), stages: new Set() });
+    const group = grouped.get(detail);
+    const index = pageIndex(page, fallback);
+    if (Number.isSafeInteger(index)) group.pages.add(index);
+    if (page.stage) group.stages.add(page.stage);
+  });
+  return [...grouped.values()].map((group) => ({
+    detail: group.detail,
+    pages: [...group.pages].sort((left, right) => left - right),
+    stages: [...group.stages],
+  }));
+}
+
+function renderRunAttention(progress, entries, documents, overall) {
+  const job = progress.job || {};
+  const jobState = String(job.state || overall || 'unknown');
+  const active = ['starting', 'running', 'stopping'].includes(jobState);
+  const failureGroups = pageFailureGroups(progress);
+  const failedPageCount = failureGroups.reduce((total, group) => total + group.pages.length, 0);
+  const hasFailures = failedPageCount > 0;
+  const attention = $('run-attention');
+  const attentionState = active && hasFailures ? 'running-with-failures' : jobState;
+  attention.dataset.state = attentionState;
+  $('attention-state').dataset.state = jobState;
+  textIfChanged($('attention-state'), statusText(jobState));
+
+  let title = `Run ${humanize(jobState)}`;
+  if (active && hasFailures) title = 'Active work with prior failures';
+  else if (active) title = 'Active work';
+  else if (hasFailures) title = 'Page failures need attention';
+  else if (['complete', 'accepted'].includes(jobState)) title = 'Run complete';
+  else if (jobState === 'stopped') title = 'Run paused';
+  else if (jobState.startsWith('blocked')) title = 'Run blocked';
+  else if (jobState === 'ready') title = 'Ready to start';
+  textIfChanged($('attention-title'), title);
+  textIfChanged($('attention-message'), job.message || 'No job message recorded.');
+  textIfChanged($('attention-generation'), `Invocation ${formatNumber(job.generation)} · ${statusText(jobState)}`);
+  textIfChanged($('attention-current'), currentProgressWork(progress, entries, documents));
+
+  const updated = $('attention-updated');
+  const updatedAt = job.updated_at || progress.usage && progress.usage.updated_at;
+  textIfChanged(updated, formatTimestamp(updatedAt));
+  const parsedUpdatedAt = new Date(updatedAt);
+  updated.dateTime = updatedAt && Number.isFinite(parsedUpdatedAt.getTime()) ? parsedUpdatedAt.toISOString() : '';
+
+  const failureHost = $('attention-failures');
+  const failureList = $('attention-failure-list');
+  show(failureHost, hasFailures);
+  if (!hasFailures) {
+    if (state.attentionFailureSignature !== null) failureList.replaceChildren();
+    state.attentionFailureSignature = null;
+    return;
+  }
+
+  textIfChanged(
+    $('attention-failures-title'),
+    `${failedPageCount} ${active ? 'prior ' : ''}page failure${failedPageCount === 1 ? '' : 's'}`,
+  );
+  const signature = JSON.stringify(failureGroups);
+  if (state.attentionFailureSignature === signature) return;
+  failureList.replaceChildren();
+  failureGroups.forEach((group) => {
+    const item = document.createElement('li');
+    const affected = document.createElement('p');
+    const detail = document.createElement('p');
+    const stages = [...new Set(group.stages.map((stage) => progressStageLabel(stage, entries, documents)))];
+    affected.className = 'attention-failure-pages';
+    detail.className = 'attention-failure-detail';
+    text(affected, `Affected ${group.pages.length === 1 ? 'page' : 'pages'} ${formatPageRanges(group.pages)}${stages.length ? ` · ${stages.join(', ')}` : ''}`);
+    text(detail, group.detail);
+    item.append(affected, detail);
+    failureList.append(item);
+  });
+  state.attentionFailureSignature = signature;
+}
+
 function renderProgress() {
   const progress = state.progress || {};
   const entries = normalizeStageEntries();
@@ -487,6 +605,8 @@ function renderProgress() {
     item.dataset.state = stageStatus;
     text(item.querySelector('.stage-value'), summary);
   });
+
+  renderRunAttention(progress, entries, documents, overall);
 
   const metrics = progress.metrics || progress.summary || progress.totals || {};
   const usage = progress.usage || metrics.usage || {};

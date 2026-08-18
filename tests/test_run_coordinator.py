@@ -38,7 +38,11 @@ from origami_pdf.full_book import (
     write_ledger,
 )
 from origami_pdf.manifest import atomic_write_json
-from origami_pdf.progress import RunProgressState
+from origami_pdf.progress import (
+    RunProgressState,
+    create_progress,
+    write_progress,
+)
 from origami_pdf.rendering import BOOK_ARTIFACT_NAME, BOOK_ROOT_DIR
 from origami_pdf.rendering.audit import AuditCheck, AuditReport, AuditStatus
 from origami_pdf.rendering.book import BookAuditArtifact
@@ -614,6 +618,195 @@ def test_retry_decision_is_explicit_bounded_and_refuses_final_invariants(
     assert reset.pages[0].stages[0].state is StageState.PENDING
     assert reset.pages[0].stages[0].attempts == 0
     assert reset.pages[1].stages[0] == final_invariant
+
+
+@pytest.mark.parametrize("operation", ["start", "resume"])
+def test_start_and_resume_reset_changed_config_failures_before_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    root = tmp_path / operation
+    root.mkdir()
+    old_spec = _spec(config_nonce="old")
+    current_spec = _spec(config_nonce="current")
+    failed = StageEntry(
+        stage=BookStage.RENDER,
+        state=StageState.FAILED,
+        attempts=3,
+        updated_at=NOW,
+        input_identity=page_input_identity(old_spec, 0),
+        config_identity=stage_config_identity(old_spec, BookStage.RENDER),
+        detail="old settings exhausted this stage",
+        retryable=False,
+    )
+    write_ledger(
+        root / LEDGER_ARTIFACT_NAME,
+        FullBookLedger(
+            spec=old_spec,
+            started_at=NOW,
+            updated_at=NOW,
+            pages=(PageLedger(page_index=0, stages=(failed,)),),
+        ),
+    )
+    request = _request(dpi=450)
+    coordinator = RunCoordinator(tmp_path, clock=_clock)
+    coordinator.save_request(root, request)
+    monkeypatch.setattr(
+        run_coordinator, "resolve_run_binding", lambda root, request: object()
+    )
+    monkeypatch.setattr(
+        run_coordinator,
+        "build_run_spec",
+        lambda request, binding: current_spec,
+    )
+    monkeypatch.setattr(
+        run_coordinator, "probe_run_readiness", lambda root, request: _ready_probe()
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def execute(
+        root: Path, request: RunRequest, *, cancellation: object
+    ) -> dict[str, str]:
+        entered.set()
+        assert release.wait(timeout=5)
+        return {"status": "incomplete"}
+
+    monkeypatch.setattr(run_coordinator, "execute_book_run", execute)
+    dispatched = getattr(coordinator, operation)(root, request)
+    assert entered.wait(timeout=5)
+
+    try:
+        projection = coordinator.progress(root)
+        render = next(
+            stage for stage in projection.stages if stage.stage is BookStage.RENDER
+        )
+        reset = read_ledger(root / LEDGER_ARTIFACT_NAME).pages[0].stages[0]
+        decision = read_retry_decision(run_retry_path(root))
+
+        assert dispatched.state is JobState.RUNNING
+        assert render.counts.pending == 1
+        assert render.counts.failed == 0
+        assert reset.state is StageState.PENDING
+        assert reset.attempts == 0
+        assert decision.entries[0].classification == "invalidated_config"
+        assert decision.entries[0].reset is True
+        assert dispatched.retry_artifact == run_coordinator.RETRY_ARTIFACT_NAME
+    finally:
+        release.set()
+        coordinator.shutdown(timeout=5)
+
+
+def test_start_preserves_same_config_nonretryable_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "run"
+    root.mkdir()
+    spec = _spec()
+    failed = StageEntry(
+        stage=BookStage.RENDER,
+        state=StageState.FAILED,
+        attempts=3,
+        updated_at=NOW,
+        input_identity=page_input_identity(spec, 0),
+        config_identity=stage_config_identity(spec, BookStage.RENDER),
+        detail="final output invariant failed",
+        retryable=False,
+    )
+    ledger = FullBookLedger(
+        spec=spec,
+        started_at=NOW,
+        updated_at=NOW,
+        pages=(PageLedger(page_index=0, stages=(failed,)),),
+    )
+    write_ledger(root / LEDGER_ARTIFACT_NAME, ledger)
+    request = _request()
+    coordinator = RunCoordinator(tmp_path, clock=_clock)
+    coordinator.save_request(root, request)
+    monkeypatch.setattr(
+        run_coordinator, "resolve_run_binding", lambda root, request: object()
+    )
+    monkeypatch.setattr(
+        run_coordinator, "build_run_spec", lambda request, binding: spec
+    )
+    monkeypatch.setattr(
+        run_coordinator, "probe_run_readiness", lambda root, request: _ready_probe()
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def execute(
+        root: Path, request: RunRequest, *, cancellation: object
+    ) -> dict[str, str]:
+        entered.set()
+        assert release.wait(timeout=5)
+        return {"status": "incomplete"}
+
+    monkeypatch.setattr(run_coordinator, "execute_book_run", execute)
+    coordinator.start(root, request)
+    assert entered.wait(timeout=5)
+
+    try:
+        projection = coordinator.progress(root)
+        render = next(
+            stage for stage in projection.stages if stage.stage is BookStage.RENDER
+        )
+        persisted = read_ledger(root / LEDGER_ARTIFACT_NAME).pages[0].stages[0]
+        decision = read_retry_decision(run_retry_path(root))
+
+        assert render.counts.failed == 1
+        assert render.counts.pending == 0
+        assert persisted == failed
+        assert decision.entries[0].classification == "final_invariant"
+        assert decision.entries[0].reset is False
+    finally:
+        release.set()
+        coordinator.shutdown(timeout=5)
+
+
+def test_active_progress_elapsed_time_advances_from_the_injected_clock(
+    tmp_path: Path,
+) -> None:
+    persisted = create_progress(DOCUMENT_ID, (0,), clock=_clock)
+    persisted = persisted.model_copy(update={"updated_at": NOW + timedelta(seconds=5)})
+    write_progress(tmp_path / "progress.json", persisted)
+    ready = initial_run_job(_request(), clock=_clock)
+    running = RunJob.model_validate(
+        {
+            **ready.model_dump(),
+            "state": JobState.RUNNING,
+            "generation": 1,
+            "started_at": NOW + timedelta(seconds=7),
+            "updated_at": NOW + timedelta(seconds=7),
+            "owner_pid": os.getpid(),
+        }
+    )
+
+    first = project_progress(
+        tmp_path, running, clock=lambda: NOW + timedelta(seconds=10)
+    )
+    second = project_progress(
+        tmp_path, running, clock=lambda: NOW + timedelta(seconds=25)
+    )
+    settled = RunJob.model_validate(
+        {
+            **running.model_dump(),
+            "state": JobState.FAILED,
+            "updated_at": LATER,
+            "finished_at": LATER,
+            "message": "fixture failure",
+        }
+    )
+    final = project_progress(
+        tmp_path, settled, clock=lambda: NOW + timedelta(minutes=10)
+    )
+
+    assert first.usage.elapsed_seconds == pytest.approx(3.0)
+    assert second.usage.elapsed_seconds == pytest.approx(18.0)
+    assert second.usage.updated_at == NOW + timedelta(seconds=25)
+    assert final.usage.elapsed_seconds == pytest.approx(5.0)
+    assert final.usage.updated_at == NOW + timedelta(seconds=5)
 
 
 def test_progress_projects_complete_persisted_translation_usage(

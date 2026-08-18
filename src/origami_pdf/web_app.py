@@ -68,6 +68,7 @@ from .run_request import (
     run_request_path,
     write_run_request,
 )
+from .translation import seed_default_glossary
 from .translation.corrective_vision import DEFAULT_CORRECTIVE_VISION_CONFIG
 
 #: Packaged static resources for the workbench page.
@@ -248,6 +249,16 @@ def _json_mapping(value: Any) -> dict[str, Any]:
     raise TypeError("the library result cannot be projected as JSON")
 
 
+def _ensure_default_glossary(run_dir: Path, manifest: DocumentManifest) -> bool:
+    """Seed the run-bound bundled glossary without racing reviewed edits."""
+
+    with run_mutation_lock(run_dir, operation="seed-default-glossary"):
+        return seed_default_glossary(
+            run_dir / "glossary" / "accepted.json",
+            document_id=manifest.document_id,
+        )
+
+
 def _ensure_view_request(
     run_dir: Path, manifest: DocumentManifest
 ) -> tuple[RunRequest, bool]:
@@ -284,6 +295,12 @@ def _run_summary(
     manifest: DocumentManifest,
     run_root: Path,
 ) -> dict[str, Any]:
+    glossary_warning: str | None = None
+    try:
+        _ensure_default_glossary(run_dir, manifest)
+    except (OSError, ValueError, ValidationError, RunMutationLockError) as error:
+        reason = redact_local_paths(str(error), run_root=run_root)
+        glossary_warning = f"default glossary could not be seeded: {reason}"
     document_id = manifest.document_id
     _, migrated = _ensure_view_request(run_dir, manifest)
     state, state_warning = _job_state(coordinator, run_dir, run_root)
@@ -295,7 +312,11 @@ def _run_summary(
             )
             if finish.state == "complete" and finish.artifact is not None:
                 state = "accepted"
-    warnings = [] if state_warning is None else [state_warning]
+    warnings = [
+        warning
+        for warning in (glossary_warning, state_warning)
+        if warning is not None
+    ]
     if migrated:
         warnings.append(
             "initialized default settings for a pre-6.5 run; review them before "
@@ -420,7 +441,10 @@ def _projected_progress(
     """Project persisted progress, reporting rather than hiding a read failure."""
 
     try:
-        return coordinator.progress(run_dir).model_dump(mode="json"), None
+        return _redacted_tree(
+            coordinator.progress(run_dir).model_dump(mode="json"),
+            run_root,
+        ), None
     except (CoordinatorError, OSError, ValueError, ValidationError) as error:
         reason = redact_local_paths(str(error), run_root=run_root)
         return None, f"progress could not be projected: {reason}"
@@ -889,7 +913,13 @@ class _RootHandler(RunRequestHandler):
             return
         self._send_api_json(
             HTTPStatus.OK,
-            {"ok": True, "progress": progress.model_dump(mode="json")},
+            {
+                "ok": True,
+                "progress": _redacted_tree(
+                    progress.model_dump(mode="json"),
+                    self.server.run_root,
+                ),
+            },
             send_body=send_body,
         )
 
@@ -1087,6 +1117,7 @@ class _RootHandler(RunRequestHandler):
             if action == "stop":
                 job = coordinator.stop(run_dir)
             else:
+                _ensure_default_glossary(run_dir, manifest)
                 request = run_request_for_run(
                     run_dir,
                     document_id=manifest.document_id,
@@ -1100,7 +1131,14 @@ class _RootHandler(RunRequestHandler):
                 else:
                     job = coordinator.retry(run_dir, request)
             progress = coordinator.progress(run_dir)
-        except (JobAlreadyRunning, JobBusy, JobNotRunning, JobStateConflict) as error:
+        except (
+            JobAlreadyRunning,
+            JobBusy,
+            JobNotRunning,
+            JobStateConflict,
+            RunMutationBusy,
+            RunMutationLockError,
+        ) as error:
             self._send_failure(HTTPStatus.CONFLICT, error, send_body=True)
             return
         except (
@@ -1119,7 +1157,10 @@ class _RootHandler(RunRequestHandler):
             {
                 "ok": True,
                 "job": job.model_dump(mode="json"),
-                "progress": progress.model_dump(mode="json"),
+                "progress": _redacted_tree(
+                    progress.model_dump(mode="json"),
+                    self.server.run_root,
+                ),
             },
             send_body=True,
         )

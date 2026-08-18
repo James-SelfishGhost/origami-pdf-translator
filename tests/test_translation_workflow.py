@@ -109,6 +109,66 @@ def test_request_preserves_reading_order() -> None:
     assert [item.region_id for item in request.items] == ["first", "second"]
 
 
+def test_translation_context_planner_accepts_boundary_and_recommends_safe_limit(
+) -> None:
+    request = build_translation_request(page(region("oversized", "山折り", 0)))
+    planned_input = translation_workflow.translation_context_tokens(
+        request, prompt_version=DEFAULT_PROMPT_VERSION
+    )
+    configured_output = 257
+
+    assert translation_workflow._fit_translation_chunk(
+        request,
+        prompt_version=DEFAULT_PROMPT_VERSION,
+        max_output_tokens=configured_output,
+        request_context_limit_tokens=planned_input + configured_output,
+    ) == [request]
+
+    context_limit = planned_input + configured_output - 1
+    with pytest.raises(translation_workflow.TranslationContextError) as raised:
+        translation_workflow._fit_translation_chunk(
+            request,
+            prompt_version=DEFAULT_PROMPT_VERSION,
+            max_output_tokens=configured_output,
+            request_context_limit_tokens=context_limit,
+        )
+
+    assert str(raised.value) == (
+        f"translation region oversized on page 1 plans {planned_input} input tokens "
+        f"plus a configured output limit of {configured_output} tokens, which exceeds "
+        f"the {context_limit}-token context limit "
+        f"({translation_workflow.INPUT_TOKEN_ESTIMATOR_VERSION}). "
+        "Set workflow.translation_max_output_tokens to at most 256 tokens, or raise "
+        "workflow.translation_request_context_limit_tokens."
+    )
+
+
+def test_translation_context_planner_reports_no_positive_output_capacity() -> None:
+    request = build_translation_request(page(region("input-full", "谷折り", 0)))
+    planned_input = translation_workflow.translation_context_tokens(
+        request, prompt_version=DEFAULT_PROMPT_VERSION
+    )
+
+    with pytest.raises(translation_workflow.TranslationContextError) as raised:
+        translation_workflow._fit_translation_chunk(
+            request,
+            prompt_version=DEFAULT_PROMPT_VERSION,
+            max_output_tokens=1,
+            request_context_limit_tokens=planned_input,
+        )
+
+    assert str(raised.value) == (
+        f"translation region input-full on page 1 plans {planned_input} input tokens "
+        "plus a configured output limit of 1 token, which exceeds the "
+        f"{planned_input}-token context limit "
+        f"({translation_workflow.INPUT_TOKEN_ESTIMATOR_VERSION}). "
+        "The context limit minus planned input is 0 tokens, so no positive "
+        "workflow.translation_max_output_tokens value can fit; raise "
+        f"workflow.translation_request_context_limit_tokens above {planned_input} "
+        "tokens."
+    )
+
+
 def test_translate_workflow_persists_ocr_source_identities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
