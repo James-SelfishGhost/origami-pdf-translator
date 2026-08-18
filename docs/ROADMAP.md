@@ -487,7 +487,8 @@ Advanced settings expose every remaining supported run control:
 - separate model limits when translation and review should differ;
 - reasoning disabled, model-supported effort, or a direct thinking-token
   budget;
-- custom price policies for models without project-pinned pricing;
+- explicit input/output price ceilings for every OpenRouter-backed stage,
+  including the materialized project default and reviewed overrides;
 - corrective-vision route, output-token, timeout, and crop settings;
 - cleanup and typesetting controls with validated ranges: font choice,
   font-size/scale, leading/padding, expansion/relocation, feathering, and

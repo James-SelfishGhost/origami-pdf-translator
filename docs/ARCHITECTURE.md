@@ -151,10 +151,12 @@ per-request guard is 16,384 tokens for bounded page chunks. Length-limited
 structured responses are split into smaller exact-region requests instead of
 granting the model a book-scale completion.
 
-Route by throughput within dated maximum endpoint prices, include those prices
-in cache identity, and record the conservative estimate plus measured response
-cost for every call. Costs are reported, never capped: no dollar ceiling rejects
-a request or halts a run.
+Route by throughput within explicit dated endpoint-price ceilings and include
+those prices in cache identity. Every text request sends the persisted ceiling
+as `provider.max_price`; the workbench materializes project defaults and permits
+a reviewed per-run override. Record the conservative estimate plus measured
+response cost for every call. No total dollar ceiling rejects a request or
+halts a run.
 
 Dense pages are split into source-ordered requests of at most 20 regions. Every
 chunk retains the full page, neighboring-page, glossary, and preserve-token

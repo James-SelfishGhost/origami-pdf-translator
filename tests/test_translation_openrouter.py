@@ -49,6 +49,22 @@ def test_default_model_has_immutable_dated_price_metadata() -> None:
         PINNED_MODEL_PRICING[MODEL] = policy  # type: ignore[index]
 
 
+def test_explicit_policy_overrides_the_project_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    policy = ModelPricePolicy(
+        input_usd_per_million_tokens=9.0,
+        output_usd_per_million_tokens=18.0,
+        source="operator-reviewed",
+        as_of="2026-08-18",
+    )
+
+    translator = OpenRouterTranslator(model=MODEL, price_policy=policy)
+
+    assert translator.price_policy is policy
+
+
 def test_default_prompt_version_tracks_milestone_two_contract() -> None:
     assert DEFAULT_PROMPT_VERSION == "origami-translation-v7"
 
@@ -568,6 +584,37 @@ def test_http_error_is_precise_and_redacts_secret_and_image(
     assert IMAGE_BODY not in message
     assert "<redacted-api-key>" in message
     assert "<redacted-image-data>" in message
+
+
+def test_max_price_route_failure_names_the_hidden_request_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "code": 404,
+                    "message": "No endpoints found that satisfy the max price for this request",
+                }
+            },
+        )
+
+    translator = OpenRouterTranslator(
+        model=MODEL,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        zdr=True,
+    )
+
+    with pytest.raises(TranslationHTTPError) as caught:
+        translator.translate(make_request())
+
+    message = str(caught.value)
+    assert "provider.max_price prompt=2.31 and completion=7.26" in message
+    assert "provider.zdr=true" in message
+    assert "Advanced settings" in message
 
 
 def test_absent_api_key_and_model_fail_before_network(

@@ -175,26 +175,22 @@ def resolve_model_price_policy(
     allow_unpriced_model: bool,
     price_policy: ModelPricePolicy | None,
 ) -> ModelPricePolicy:
-    """Resolve the immutable pricing ceiling used for routing and estimation."""
+    """Resolve the explicit or project-default policy sent as a routing ceiling."""
 
+    if price_policy is not None:
+        return price_policy
     normalized_model = model.strip().lower()
     pinned_policy = PINNED_MODEL_PRICING.get(normalized_model)
     if pinned_policy is not None:
-        if price_policy is not None:
-            raise TranslationConfigurationError(
-                "a custom price policy cannot override pinned model pricing"
-            )
         return pinned_policy
     if not allow_unpriced_model:
         raise TranslationConfigurationError(
             "model has no pinned price metadata; explicitly allow an unpriced "
             "model and supply a price policy"
         )
-    if price_policy is None:
-        raise TranslationConfigurationError(
-            "an explicitly allowed unpriced model requires a price policy"
-        )
-    return price_policy
+    raise TranslationConfigurationError(
+        "an explicitly allowed unpriced model requires a price policy"
+    )
 
 
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+", flags=re.IGNORECASE)
@@ -1076,6 +1072,21 @@ class OpenRouterTranslator:
             message = f"OpenRouter HTTP {response.status_code}"
             if provider_detail:
                 message += f": {provider_detail}"
+            if (
+                provider_detail
+                and "no endpoints found that satisfy the max price"
+                in provider_detail.lower()
+            ):
+                message += (
+                    ". The request sent provider.max_price "
+                    f"prompt={self.price_policy.input_usd_per_million_tokens:g} "
+                    "and completion="
+                    f"{self.price_policy.output_usd_per_million_tokens:g} "
+                    "USD per million tokens, with "
+                    f"provider.zdr={str(self.zdr).lower()}. Edit Advanced settings "
+                    "→ OpenRouter request price ceilings, or select a model with "
+                    "an eligible ZDR route"
+                )
             if _is_context_length_rejection(response.status_code, provider_detail):
                 # The provider refused the exact request before generating
                 # anything, so its builder may retry narrower chunks. Nothing is

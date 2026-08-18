@@ -37,6 +37,7 @@ from .rendering.typeset import TypesetConfig
 from .translation.openrouter import (
     INPUT_TOKEN_ESTIMATOR_VERSION,
     MAX_MODEL_CONTEXT_TOKENS,
+    PINNED_MODEL_PRICING,
     ModelPricePolicy,
     ModelReasoningCapability,
 )
@@ -660,6 +661,38 @@ def bind_run_request(
     return bound
 
 
+def materialize_pinned_price_policies(
+    workflow: BookWorkflowConfig,
+) -> BookWorkflowConfig:
+    """Expose every implicit project price ceiling in the persisted request."""
+
+    def effective(
+        model: str | None,
+        configured: ModelPricePolicy | None,
+    ) -> ModelPricePolicy | None:
+        if configured is not None or model is None:
+            return configured
+        return PINNED_MODEL_PRICING.get(model.strip().lower())
+
+    updates = {
+        "translation_price_policy": effective(
+            workflow.translation_model,
+            workflow.translation_price_policy,
+        ),
+        "review_price_policy": effective(
+            workflow.review_model,
+            workflow.review_price_policy,
+        ),
+        "fallback_price_policy": effective(
+            workflow.fallback_model,
+            workflow.fallback_price_policy,
+        ),
+    }
+    if all(getattr(workflow, field) == value for field, value in updates.items()):
+        return workflow
+    return workflow.model_copy(update=updates)
+
+
 def default_run_request(
     *,
     document_id: str,
@@ -681,7 +714,9 @@ def default_run_request(
     invents configuration: it edits an already-runnable request.
     """
 
-    resolved_workflow = workflow or BookWorkflowConfig()
+    resolved_workflow = materialize_pinned_price_policies(
+        workflow or BookWorkflowConfig()
+    )
     references = tuple(
         page for page in resolved_workflow.reference_pages if page < page_count
     )
@@ -824,6 +859,9 @@ def run_request_for_run(
             source_sha256=(source_sha256 if source_sha256 is not None else document_id),
             page_count=page_count,
         )
+        workflow = materialize_pinned_price_policies(request.workflow)
+        if workflow is not request.workflow:
+            request = request.model_copy(update={"workflow": workflow})
         return request
     return default_run_request(
         document_id=document_id,

@@ -262,19 +262,25 @@ def _ensure_default_glossary(run_dir: Path, manifest: DocumentManifest) -> bool:
 def _ensure_view_request(
     run_dir: Path, manifest: DocumentManifest
 ) -> tuple[RunRequest, bool]:
-    """Persist the default-equivalent request for one pre-6.5 run exactly once."""
+    """Expose and persist every default that affects an outbound request."""
 
-    path = run_request_path(run_dir)
-    existed = path.is_file()
-    request = run_request_for_run(
-        run_dir,
-        document_id=manifest.document_id,
-        source_sha256=manifest.source_sha256,
-        page_count=manifest.page_count,
-    )
-    if not existed:
-        write_run_request(path, request)
-    return request, not existed
+    def load() -> RunRequest:
+        return run_request_for_run(
+            run_dir,
+            document_id=manifest.document_id,
+            source_sha256=manifest.source_sha256,
+            page_count=manifest.page_count,
+        )
+
+    request = load()
+    try:
+        with run_mutation_lock(run_dir, operation="materialize-run-request"):
+            request = load()
+            return request, write_run_request(run_request_path(run_dir), request)
+    except RunMutationBusy:
+        # An active owner already bound its request. Project the same effective
+        # defaults now and persist them at the next idle read or save.
+        return request, False
 
 
 def _job_state(
@@ -874,12 +880,7 @@ class _RootHandler(RunRequestHandler):
         try:
             run_dir = resolve_run_dir(self.server.run_root, document_id)
             manifest = read_manifest(run_dir)
-            request = run_request_for_run(
-                run_dir,
-                document_id=manifest.document_id,
-                source_sha256=manifest.source_sha256,
-                page_count=manifest.page_count,
-            )
+            request, _ = _ensure_view_request(run_dir, manifest)
         except RunLookupError as error:
             self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=send_body)
             return

@@ -196,14 +196,57 @@ def test_streamed_upload_creates_and_reopens_one_content_addressed_run(
     assert created["run"]["page_count"] == BLANK_PAGE_COUNT
     assert created["run"]["filename"] == "Real Origami.pdf"
     assert created["request"]["document_id"] == document_id
+    assert created["request"]["workflow"]["translation_price_policy"] == {
+        "input_usd_per_million_tokens": 2.31,
+        "output_usd_per_million_tokens": 7.26,
+        "source": "https://openrouter.ai/api/v1/models/z-ai/glm-5.2/endpoints",
+        "as_of": "2026-08-15",
+    }
     assert reopened["run"]["document_id"] == document_id
 
     run_dir = run_root / document_id
     source = run_dir / "source.pdf"
     assert source.read_bytes() == payload
     assert oct(source.stat().st_mode)[-3:] == "400"
-    assert read_run_request(run_request_path(run_dir)).page_count == BLANK_PAGE_COUNT
+    stored = read_run_request(run_request_path(run_dir))
+    assert stored.page_count == BLANK_PAGE_COUNT
+    assert stored.workflow.translation_price_policy is not None
     assert sorted(entry.name for entry in run_root.iterdir()) == [document_id]
+
+
+def test_opening_legacy_request_materializes_hidden_price_ceilings(
+    tmp_path: Path,
+) -> None:
+    run_root = tmp_path / "runs"
+    payload = build_pdf()
+    document_id = hashlib.sha256(payload).hexdigest()
+    request_path = run_request_path(run_root / document_id)
+
+    with running_server(run_root) as server:
+        upload(server, payload, "legacy-price-policy.pdf")
+        legacy = json.loads(request_path.read_text(encoding="utf-8"))
+        legacy["workflow"]["translation_price_policy"] = None
+        legacy["workflow"]["review_price_policy"] = None
+        legacy["workflow"]["fallback_price_policy"] = None
+        request_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+        status, _, body = request(server, f"/api/runs/{document_id}/request")
+
+    assert status == 200
+    projected = json.loads(body)["request"]["workflow"]
+    assert projected["translation_price_policy"][
+        "input_usd_per_million_tokens"
+    ] == pytest.approx(2.31)
+    assert projected["review_price_policy"]["output_usd_per_million_tokens"] == (
+        pytest.approx(7.26)
+    )
+    assert projected["fallback_price_policy"][
+        "output_usd_per_million_tokens"
+    ] == pytest.approx(6.0)
+    stored = read_run_request(request_path)
+    assert stored.workflow.translation_price_policy is not None
+    assert stored.workflow.review_price_policy is not None
+    assert stored.workflow.fallback_price_policy is not None
 
 
 def test_the_real_coordinator_projection_reaches_the_api(tmp_path: Path) -> None:
@@ -1148,6 +1191,20 @@ def test_workbench_progress_attention_is_accessible_and_deduplicated(
     assert b"text(detail, group.detail);" in script
     assert b"element.textContent = value" in script
     assert b'.run-attention[data-state="running-with-failures"]' in styles
+
+
+def test_workbench_names_every_outbound_price_ceiling(tmp_path: Path) -> None:
+    with running_server(tmp_path / "runs") as server:
+        index = request(server, "/")[2]
+        script = request(server, "/app.js")[2]
+
+    assert b"OpenRouter request price ceilings" in index
+    assert b"provider.max_price" in index
+    assert b"no routing cap is hidden" in index
+    assert b"Use this explicit ceiling" in script
+    assert b"workflow.translation_price_policy" in script
+    assert b"workflow.review_price_policy" in script
+    assert b"workflow.fallback_price_policy" in script
 
 
 def test_upload_labels_are_reduced_to_safe_display_names() -> None:

@@ -271,8 +271,9 @@ class BookWorkflowConfig(StrictModel):
     Scheduling settings (`max_page_workers`, `max_attempts`,
     `max_api_concurrency`) are carried here for convenience but are excluded
     from every stage configuration hash: they change when work happens, never
-    what the work produces. Cost is recorded, never enforced, so no budget
-    setting exists to hash.
+    what the work produces. No total dollar budget rejects work. Per-token
+    OpenRouter routing ceilings are explicit persisted price policies and enter
+    each affected stage identity.
     """
 
     schema_version: Literal[1] = 1

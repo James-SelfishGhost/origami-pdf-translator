@@ -163,6 +163,11 @@ against those maxima, asks OpenRouter to sort eligible providers by throughput,
 and sends the same maxima as `provider.max_price`. This favors usable latency
 without silently routing to a more expensive endpoint. Those pinned prices also
 drive the reported per-request estimate; no dollar ceiling rejects a request.
+As of v0.1.4 these routing ceilings are explicit persisted request fields and
+may be changed by the operator for a pinned model. A `No endpoints ... max
+price` response records both the exact `provider.max_price` values and the ZDR
+constraint because endpoint eligibility can disappear even when currently
+listed prices remain below the ceiling.
 
 ### Controlled crop-vision benchmark — 2026-08-16
 

@@ -142,6 +142,12 @@ printf 'OPENROUTER_API_KEY=replace-me\n' \
 ```
 
 Replace `replace-me` locally. The installer never logs or sends the key.
+Every translation, semantic-review, and fallback request sends a hard
+`provider.max_price` routing ceiling. The workbench exposes the exact
+USD-per-million input/output values under **Advanced settings → OpenRouter
+request price ceilings**. Project defaults are materialized into the persisted
+request instead of remaining hidden, and an explicit reviewed policy can
+override a pinned default.
 
 ### Updates
 

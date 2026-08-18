@@ -1068,7 +1068,7 @@ function renderPricePolicies() {
     section.className = 'price-policy';
     text(heading, label);
     toggle.className = 'toggle-field compact-toggle';
-    text(toggleText, 'Use custom policy');
+    text(toggleText, 'Use this explicit ceiling');
     enabled.type = 'checkbox';
     enabled.checked = Boolean(value);
     enabled.dataset.priceToggle = path;
