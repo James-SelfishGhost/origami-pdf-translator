@@ -25,6 +25,7 @@ from origami_pdf.full_book import (
     BookStage,
     FullBookCancelled,
     FullBookRunSpec,
+    PageRole,
     StageOutcomeStatus,
     StageTask,
     stage_config_identity,
@@ -713,8 +714,7 @@ def test_transient_primary_with_dead_fallback_retries_only_three_shared_epochs(
 
     assert len(calls) == 3
     assert all(
-        call == [run.paths(index).ocr_json for index in (0, 1, 2)]
-        for call in calls
+        call == [run.paths(index).ocr_json for index in (0, 1, 2)] for call in calls
     )
     recovered = stage_worker(run.task(BookStage.TRANSLATE, 0, attempt=4))
     assert recovered.status is StageOutcomeStatus.COMPLETE
@@ -838,6 +838,7 @@ class FakeReviewPage:
     estimated_cost: float
     actual_cost: float | None
     needs_review: int
+    consumed_dependencies: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1420,11 +1421,7 @@ def test_only_a_rejected_model_response_becomes_a_corrective_review_blocker(
         prepared,
         correct_vision=fake_corrective_report(["p0001-r0001"]),
         review_with_vision=review_correction,
-    )(
-        prepared.task(
-            BookStage.VISION_CORRECT, 0, attempt=prepared.spec.max_attempts
-        )
-    )
+    )(prepared.task(BookStage.VISION_CORRECT, 0, attempt=prepared.spec.max_attempts))
 
     assert outcome.status is StageOutcomeStatus.FAILED
     assert outcome.detail == f"{type(error).__name__}: {error}"
@@ -1450,11 +1447,7 @@ def test_exhausted_verification_retains_the_first_corrective_review(
         prepared,
         correct_vision=fake_corrective_report(["p0001-r0001"]),
         review_with_vision=review_correction,
-    )(
-        prepared.task(
-            BookStage.VISION_CORRECT, 0, attempt=prepared.spec.max_attempts
-        )
-    )
+    )(prepared.task(BookStage.VISION_CORRECT, 0, attempt=prepared.spec.max_attempts))
 
     assert len(calls) == 2
     assert outcome.status is StageOutcomeStatus.NEEDS_REVIEW
@@ -2024,3 +2017,74 @@ def test_a_cooperative_stop_persists_the_responses_it_already_paid_for(
     assert receipt.estimated_cost == pytest.approx(0.0075)
     assert manifest.actual_cost == pytest.approx(0.0042)
     assert manifest.estimated_cost == pytest.approx(0.0075)
+
+
+def test_pages_one_to_ten_name_exact_reference_prerequisite_consumers() -> None:
+    deliverables = tuple(range(10))
+    prerequisites = (12, 73, 80, 111)
+    spec = build_full_book_spec(
+        BookWorkflowConfig(),
+        document_id=DOCUMENT_ID,
+        page_count=114,
+        glossary=accepted_glossary(),
+        deliverable_pages=deliverables,
+        prerequisite_pages=prerequisites,
+    )
+
+    assert spec.deliverable_pages == deliverables
+    assert spec.prerequisite_pages == prerequisites
+    assert all(
+        spec.requirement_for(page).role is PageRole.CONTEXT_PREREQUISITE
+        and spec.requirement_for(page).terminal_stage is BookStage.OCR
+        for page in prerequisites
+    )
+    for page in deliverables:
+        dependencies = spec.requirement_for(page).dependencies
+        assert (
+            tuple(dependency.prerequisite_page_index for dependency in dependencies)
+            == prerequisites
+        )
+        assert all(
+            dependency.consumer_stage is BookStage.TRANSLATE
+            and dependency.required_stage is BookStage.OCR
+            for dependency in dependencies
+        )
+
+
+def test_translation_manifest_must_attest_exact_planned_dependencies(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "runs" / DOCUMENT_ID
+    root.mkdir(parents=True)
+    source_pdf = root / "source.pdf"
+    source_pdf.write_bytes(b"%PDF-1.7 fake")
+    config = BookWorkflowConfig(reference_pages=(2,))
+    glossary = accepted_glossary()
+    spec = build_full_book_spec(
+        config,
+        document_id=DOCUMENT_ID,
+        page_count=3,
+        glossary=glossary,
+        deliverable_pages=(0,),
+        prerequisite_pages=(2,),
+        proof_config_sha256="b" * 64,
+    )
+    prepared = Run(
+        root=root,
+        source_pdf=source_pdf,
+        config=config,
+        spec=spec,
+        glossary=glossary,
+    )
+    digests = prepared.prepare_pages([0, 2])
+
+    def translate(ocr_paths, **kwargs):
+        assert kwargs["context_ocr_paths_by_page"] == {0: (prepared.paths(2).ocr_json,)}
+        return packet_manifest(kwargs["output_dir"], [0], digests)
+
+    outcome = worker(prepared, translate_packet=translate)(
+        prepared.task(BookStage.TRANSLATE, 0)
+    )
+
+    assert outcome.status is StageOutcomeStatus.FAILED
+    assert "dependency evidence does not match" in (outcome.detail or "")

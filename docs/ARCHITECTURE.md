@@ -795,6 +795,35 @@ translation, meaning review, limited crop correction, proof, and the separate
 document-finalization boundary. A deterministic saved review review list blocks
 accepted assembly on P0/P1 findings.
 
+Milestone 6.8 adds a strict repair and acceptance layer above the same ledger.
+`RunRequest` version 2 binds an exact whole/subset output scope, dependency
+edges, per-document vision-upload scope, and optional `RepairConfig`. Context
+prerequisite pages may produce consumed stage evidence but are never deliverable
+pages and never satisfy output completeness by themselves.
+
+Repair is proposal-first. Text, crop-vision, and layout calls persist
+content-addressed success or billed-failure receipts before canonical mutation.
+Every applied proposal revalidates the current document, run request, repair
+config, source request, evidence hashes, preserve tokens, geometry, and attempt
+identity. Exact reruns follow the supported stage sequence; no-op, unchanged
+finding set, repeated proof hash, attempt cap, cycle cap, and cooperative stop
+all settle as explicit states. Vision never mutates OCR truth.
+
+`book_repair_coordinator.py` orders context prerequisites before their dependent
+deliverables, rebuilds the canonical queue after each settled attempt, and
+invokes strict whole/subset finalization only after repair settles.
+`book_acceptance.py` then revalidates the exact current finalization, ledger,
+queue, PDFs, audits, repair summary, and every consumed hash under the run
+mutation lock. Acceptance is immutable and freezes upstream writes. External
+delivery is a separate acknowledged, atomic, hash-verified copy of the
+transaction-bound PDF.
+
+The 2026-08-18 full-page benchmark saved fail decisions for both tested exact
+candidates. Full-page observations therefore cannot enter normal repair.
+The production vision route remains crop-only unless a future candidate,
+provider, prompt, image preparation, privacy setting, and reviewed truth package
+produce a new matching passing gate.
+
 `build-review-draft` is a separate non-acceptance boundary. It assembles one
 page for every source page, choosing a hash-verified accepted proof only when
 the review list has no blocker for that page and otherwise using the immutable
@@ -823,6 +852,7 @@ origami-pdf benchmark-ocr SOURCE.pdf --pages ...
 origami-pdf translate-page OCR.json ...
 origami-pdf translate-packet OCR.json... ...
 origami-pdf benchmark-vision-crops OCR.json SOURCE.png --page ... --region ... --candidate ... --no-zdr
+origami-pdf benchmark-vision-pages REQUEST.json TRUTH.json --page-image ... --candidate ...
 origami-pdf apply-revisions TRANSLATION.json REVISIONS.json ...
 origami-pdf render-page-proof SOURCE.pdf SOURCE.png OCR.json REVIEWED.json ...
 origami-pdf render-packet SOURCE.pdf SPEC.json --output-dir ...
@@ -831,6 +861,7 @@ origami-pdf serve-run RUN_DIR --port ...
 origami-pdf run-book RUN_DIR ...
 origami-pdf review-book RUN_DIR
 origami-pdf build-review-draft RUN_DIR
+origami-pdf approve-run RUN_DIR --reviewer ... --comment ...
 ```
 
 `render-packet` is the packet boundary. Its strict spec names 6–10 unique source

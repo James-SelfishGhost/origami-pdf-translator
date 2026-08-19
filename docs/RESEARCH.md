@@ -202,17 +202,34 @@ successes, 39 failures, and $0.04309195 actual network cost.
 
 On 2026-08-18, the user confirmed that the current 114-page sample is not
 private and authorized both relevant crops and individual full-page images on
-configured vision endpoints, including non-ZDR routes. This does not authorize
-the PDF or a multi-page upload. Full-page support is not implemented yet, so
-existing requests remain crop-only.
+configured vision endpoints, including non-ZDR routes. This did not authorize
+the PDF or a multi-page upload. The product now persists **No vision images**,
+**Crops only**, or **Crops + full pages** per document; new documents default
+to no images and the choice never carries to another document.
 
-The final product is not sample-limited. For every imported document it must
-offer **No vision images**, **Crops only**, and **Crops + full pages**. The
-choice defaults to no images, belongs only to that document, and may be changed
-by a user who is allowed to process it. `plan_final.md` still requires a
-reviewed comparison and an exact saved pass/fail decision before a model may use
-full pages during normal repair. Permission allows the upload; it does not prove
-model quality.
+The full-page route was implemented behind an exact saved benchmark gate and
+tested on pages 1, 8, 9, 10, 13, 29, 74, 81, and 112. No candidate passed:
+
+| Exact candidate route | Strict pages | Measured cost | Key result |
+|---|---:|---:|---|
+| `openai/gpt-5.6-terra` / OpenAI | 0/9 | $0 | OpenRouter returned HTTP 404/no available endpoint for every page |
+| `google/gemini-3.7-flash` / Google AI Studio | 6/9 | $0.1849635 | Task-weighted CER 0.5660, polygon F1 0.3777, all three hard cases failed |
+
+The final config ID is
+`7525d63ce70474fb1c74db5afb36bd5827126ac54f292c87db5bd6ce3fc2ddcb`.
+Gemini used 58,462 total tokens over 107.465 seconds. Its three failed pages
+were one provider 503 and two strict content/geometry rejections; failures were
+persisted rather than repaired or clamped. Both exact identities have saved
+fail decisions for repair evidence and OCR/layout use. Normal repair therefore
+remains crop-only.
+
+The persisted full-page reports total `$0.31847625` in measured network cost
+across calibration and final runs. One successful manual schema probe preceded
+receipt persistence; its exact cost and generation ID could not be recovered
+because OpenRouter's account-activity endpoint requires a management key. A
+`needs_review` exception artifact records that accounting gap. The final report
+cost in the table is therefore exact for that config, not a claim about the
+complete account charge.
 
 | Route | Crop result | Actual cost | Interpretation |
 |---|---:|---:|---|

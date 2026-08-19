@@ -8,6 +8,7 @@ runnable configuration, and no route reveals a filesystem path or a secret.
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import re
@@ -20,33 +21,67 @@ from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import BaseModel, ValidationError
 
+from . import review_editor
+from .book_acceptance import (
+    AcceptancePreflight,
+    AcceptanceRefused,
+    acceptance_applicability,
+    acceptance_preflight,
+    acceptance_summary,
+    approve_run,
+    export_accepted_pdf,
+)
+from .book_repair import BookRepairError, RepairProposalDecisionRequest
+from .book_repair_coordinator import (
+    read_repair_coordinator_record,
+    repair_coordinator_path,
+    write_repair_coordinator_record,
+)
 from .book_service import (
+    FINALIZATION_RESULT_NAME,
     BookServiceError,
+    FinalizationResult,
     build_full_book_review_draft,
+    finalize_subset_run,
+    finalize_whole_book_run,
+    read_finalization_result,
     review_draft_availability,
     review_queue_summary,
 )
 from .book_setup import ensure_book_decision
 from .book_workflow import BookWorkflowConfig
 from .dashboard import HOST, RunRequestHandler, render_pdf_page_png
-from .manifest import DocumentManifest, atomic_write_bytes
+from .manifest import (
+    DocumentManifest,
+    NonEmptyString,
+    Sha256,
+    StrictModel,
+    atomic_write_bytes,
+)
 from .model_catalog import ModelCatalogCache
-from .mutation_lock import RunMutationBusy, RunMutationLockError, run_mutation_lock
+from .mutation_lock import (
+    RunAcceptedMutationError,
+    RunMutationBusy,
+    RunMutationLockError,
+    run_mutation_lock,
+)
 from .pdf import MAX_PAGE_COUNT, MAX_SOURCE_BYTES, PDFError
 from .rendering import ReviewDraftError
 from .review_queue import (
     ReviewQueueError,
     build_review_queue,
+    read_review_queue,
     review_queue_path,
     write_review_queue,
 )
 from .run import SourceChangedError, import_source_pdf
 from .run_coordinator import (
+    ACTIVE_JOB_STATES,
     CoordinatorError,
     JobAlreadyRunning,
     JobBusy,
@@ -54,6 +89,8 @@ from .run_coordinator import (
     JobStateConflict,
     RunCoordinator,
     credentials_available,
+    read_run_job,
+    run_job_path,
 )
 from .run_request import (
     RUN_REQUEST_ARTIFACT_NAME,
@@ -117,6 +154,32 @@ _STATIC_MIME_TYPES = {
 }
 
 _ACTIONS = ("start", "stop", "resume", "retry")
+
+
+class EmptyMutationRequest(StrictModel):
+    schema_version: Literal[1] = 1
+
+
+class AcceptanceRequest(StrictModel):
+    schema_version: Literal[1] = 1
+    reviewer: NonEmptyString | None = None
+    comment: NonEmptyString | None = None
+    selected_output_roles: tuple[
+        Literal["translated_pdf", "source_reference_pdf"], ...
+    ] = ("translated_pdf", "source_reference_pdf")
+    expected_preflight: AcceptancePreflight
+    acknowledge_immutable_transaction: Literal[True]
+    delivery_destination: NonEmptyString | None = None
+    acknowledge_external_destination: bool = False
+
+
+class AcceptanceExportRequest(StrictModel):
+    schema_version: Literal[1] = 1
+    transaction_id: Sha256
+    translated_pdf_sha256: Sha256
+    destination: NonEmptyString
+    acknowledge_external_destination: Literal[True]
+
 
 #: The review editor is mounted per run, so its absolute API calls need a base.
 _MOUNT_BASE_SCRIPT = (
@@ -322,18 +385,13 @@ def _run_summary(
     document_id = manifest.document_id
     _, migrated = _ensure_view_request(run_dir, manifest)
     state, state_warning = _job_state(coordinator, run_dir, run_root)
-    if state is not None:
-        with suppress(CoordinatorError, OSError, ValueError, ValidationError):
-            projected = coordinator.progress(run_dir)
-            finish = next(
-                stage for stage in projected.document if stage.name == "finish"
-            )
-            if finish.state == "complete" and finish.artifact is not None:
-                state = "accepted"
+    applicability = acceptance_applicability(run_dir)
+    if applicability.applicable:
+        state = "accepted"
+    elif state == "complete":
+        state = "finalized"
     warnings = [
-        warning
-        for warning in (glossary_warning, state_warning)
-        if warning is not None
+        warning for warning in (glossary_warning, state_warning) if warning is not None
     ]
     if migrated:
         warnings.append(
@@ -497,6 +555,47 @@ def build_run_view(
         "request": request.model_dump(mode="json"),
         "progress": progress,
     }
+
+
+def _matching_finalization_result(
+    run_dir: Path,
+    *,
+    request_sha256: str,
+    input_sha256: str | None,
+) -> FinalizationResult | None:
+    """Read only a strict finalization result matching the current coordinator pin."""
+
+    root = run_dir.resolve(strict=True)
+    book_root = root / "full-book"
+    candidates = [book_root / FINALIZATION_RESULT_NAME]
+    subsets = book_root / "subsets"
+    if subsets.is_dir() and not subsets.is_symlink():
+        candidates.extend(subsets.glob(f"*/{FINALIZATION_RESULT_NAME}"))
+        candidates.extend(subsets.glob(f"*/*/{FINALIZATION_RESULT_NAME}"))
+    matches: list[FinalizationResult] = []
+    for candidate in candidates:
+        try:
+            relative_parts = candidate.relative_to(root).parts
+            cursor = root
+            symlinked = False
+            for part in relative_parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    symlinked = True
+                    break
+            resolved = candidate.resolve(strict=True)
+            if symlinked or not resolved.is_relative_to(root) or not resolved.is_file():
+                continue
+            result = read_finalization_result(resolved)
+        except (OSError, ValueError, ValidationError):
+            continue
+        if result.request_sha256 == request_sha256 and (
+            input_sha256 is None or result.input_sha256 == input_sha256
+        ):
+            matches.append(result)
+    if len(matches) > 1:
+        raise ValueError("multiple current finalization results match one exact input")
+    return matches[0] if matches else None
 
 
 # --------------------------------------------------------------------------- #
@@ -762,7 +861,59 @@ class _RootHandler(RunRequestHandler):
             elif self._require(method, ("GET", "HEAD", "POST"), send_body=send_body):
                 self._handle_review_draft(document_id, build=False)
             return
+        if rest == "/review":
+            if self._require(method, ("GET", "HEAD"), send_body=send_body):
+                self._delegate(
+                    document_id,
+                    "/api/review",
+                    query,
+                    send_body=send_body,
+                    mounted=True,
+                )
+            return
+        if rest == "/repair":
+            if method == "POST":
+                self._handle_repair_action(document_id)
+            elif self._require(method, ("GET", "HEAD", "POST"), send_body=send_body):
+                self._send_repair_state(document_id, None, send_body=send_body)
+            return
+        if rest.startswith("/repair/pages/"):
+            if self._require(method, ("GET", "HEAD"), send_body=send_body):
+                self._send_repair_page(
+                    document_id,
+                    rest[len("/repair/pages/") :],
+                    send_body=send_body,
+                )
+            return
+        if rest == "/repair/proposals/decision":
+            if self._require(method, ("POST",), send_body=send_body):
+                self._handle_repair_proposal_decision(document_id)
+            return
+        if rest == "/coordinator":
+            if self._require(method, ("GET", "HEAD"), send_body=send_body):
+                self._send_coordinator(document_id, send_body=send_body)
+            return
+        if rest == "/finalize":
+            if method == "POST":
+                self._handle_finalize(document_id)
+            elif self._require(method, ("GET", "HEAD", "POST"), send_body=send_body):
+                self._send_approval(document_id, send_body=send_body)
+            return
+        if rest == "/approval":
+            if self._require(method, ("GET", "HEAD"), send_body=send_body):
+                self._send_approval(document_id, send_body=send_body)
+            return
+        if rest == "/acceptance":
+            if method == "PUT":
+                self._handle_acceptance(document_id)
+            elif self._require(method, ("GET", "HEAD", "PUT"), send_body=send_body):
+                self._send_approval(document_id, send_body=send_body)
+            return
         action = rest[1:]
+        if rest == "/export":
+            if self._require(method, ("POST",), send_body=send_body):
+                self._handle_accepted_export(document_id)
+            return
         if action in _ACTIONS:
             if self._require(method, ("POST",), send_body=send_body):
                 self._handle_action(document_id, action)
@@ -965,6 +1116,433 @@ class _RootHandler(RunRequestHandler):
             "image/png",
             cache_control="public, max-age=31536000, immutable",
             send_body=send_body,
+        )
+
+    def _send_repair_state(
+        self, document_id: str, page_index: int | None, *, send_body: bool
+    ) -> None:
+        try:
+            run_dir = resolve_run_dir(self.server.run_root, document_id)
+            value = review_editor.build_repair_review_state(run_dir, page_index)
+        except RunLookupError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=send_body)
+            return
+        except IndexError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=send_body)
+            return
+        except (BookRepairError, OSError, ValidationError, ValueError) as error:
+            self._send_failure(
+                HTTPStatus.UNPROCESSABLE_ENTITY, error, send_body=send_body
+            )
+            return
+        self._send_api_json(
+            HTTPStatus.OK,
+            {"ok": True, "repair": _redacted_tree(value, self.server.run_root)},
+            send_body=send_body,
+        )
+
+    def _send_repair_page(
+        self, document_id: str, encoded_page: str, *, send_body: bool
+    ) -> None:
+        if not _PAGE_INDEX.fullmatch(encoded_page):
+            self._send_failure(
+                HTTPStatus.BAD_REQUEST,
+                "repair page must be one zero-based decimal index",
+                send_body=send_body,
+            )
+            return
+        self._send_repair_state(document_id, int(encoded_page), send_body=send_body)
+
+    def _send_coordinator(self, document_id: str, *, send_body: bool) -> None:
+        try:
+            run_dir = resolve_run_dir(self.server.run_root, document_id)
+            path = repair_coordinator_path(run_dir)
+            record = (
+                None if not path.is_file() else read_repair_coordinator_record(path)
+            )
+        except RunLookupError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=send_body)
+            return
+        except (OSError, ValidationError, ValueError) as error:
+            self._send_failure(
+                HTTPStatus.UNPROCESSABLE_ENTITY, error, send_body=send_body
+            )
+            return
+        self._send_api_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "coordinator": {
+                    "configured": record is not None,
+                    "record": (
+                        None if record is None else record.model_dump(mode="json")
+                    ),
+                },
+            },
+            send_body=send_body,
+        )
+
+    def _approval_projection(self, document_id: str) -> dict[str, object]:
+        run_dir = resolve_run_dir(self.server.run_root, document_id)
+        manifest = read_manifest(run_dir)
+        request, _ = _ensure_view_request(run_dir, manifest)
+        job_path = run_job_path(run_dir)
+        job = read_run_job(job_path) if job_path.is_file() else None
+        coordinator_path = repair_coordinator_path(run_dir)
+        coordinator = (
+            read_repair_coordinator_record(coordinator_path)
+            if coordinator_path.is_file()
+            else None
+        )
+        job_state = None if job is None else job.state.value
+        current_input_sha256 = (
+            None
+            if coordinator is None
+            or coordinator.run_request_sha256 != request.request_sha256()
+            else coordinator.finalization_input_sha256
+        )
+        finalization_result = _matching_finalization_result(
+            run_dir,
+            request_sha256=request.request_sha256(),
+            input_sha256=current_input_sha256,
+        )
+        applicability = acceptance_applicability(run_dir)
+        accepted = applicability.applicable and applicability.transaction is not None
+        preflight_value: AcceptancePreflight | None = None
+        preflight_error: str | None = None
+        if not accepted:
+            try:
+                preflight_value = acceptance_preflight(run_dir)
+            except AcceptanceRefused as error:
+                preflight_error = error.detail
+        finalization_status = (
+            "pass"
+            if preflight_value is not None
+            else (
+                finalization_result.status
+                if finalization_result is not None
+                else coordinator.finalization_status
+                if coordinator is not None
+                and coordinator.run_request_sha256 == request.request_sha256()
+                else "failed"
+                if job_state == "failed"
+                else None
+            )
+        )
+        acceptance_value = None
+        if applicability.transaction is not None:
+            acceptance_value = acceptance_summary(run_dir, applicability.transaction)
+            acceptance_value.pop("transaction", None)
+        residue_eligibility = (
+            () if finalization_result is None else finalization_result.residue_eligible
+        )
+        blockers = (
+            []
+            if finalization_result is None
+            else [
+                *finalization_result.stage_blockers,
+                *(item.rationale for item in finalization_result.blocking_findings),
+                *finalization_result.blocking_checks,
+            ]
+        )
+        return {
+            "schema_version": 1,
+            "document_id": document_id,
+            "run_request_sha256": request.request_sha256(),
+            "job_state": job_state,
+            "finalization_status": finalization_status,
+            "finalization_input_sha256": current_input_sha256,
+            "queue_sha256": (
+                preflight_value.queue_sha256
+                if preflight_value is not None
+                else None
+                if finalization_result is None or finalization_result.queue is None
+                else finalization_result.queue.sha256
+            ),
+            "can_accept": preflight_value is not None and not accepted,
+            "reason": (
+                "Current strict finalization passes and is eligible for approval."
+                if preflight_value is not None and not accepted
+                else "This exact finalization already has an immutable acceptance."
+                if accepted
+                else preflight_error
+                or (
+                    coordinator.finalization_detail
+                    if coordinator is not None
+                    else "Acceptance requires the current strict finalization to pass."
+                )
+            ),
+            "preflight": (
+                None
+                if preflight_value is None
+                else preflight_value.model_dump(mode="json")
+            ),
+            "residue_eligible_only": bool(
+                finalization_result is not None
+                and finalization_result.residue_eligible_only
+            ),
+            "residue_eligibility": [
+                item.model_dump(mode="json") for item in residue_eligibility
+            ],
+            "blockers": blockers,
+            "acceptance_applicability": applicability.model_dump(mode="json"),
+            "acceptance": _redacted_tree(acceptance_value, self.server.run_root),
+        }
+
+    def _send_approval(self, document_id: str, *, send_body: bool) -> None:
+        try:
+            projection = self._approval_projection(document_id)
+        except RunLookupError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=send_body)
+            return
+        except (AcceptanceRefused, OSError, ValidationError, ValueError) as error:
+            self._send_failure(
+                HTTPStatus.UNPROCESSABLE_ENTITY, error, send_body=send_body
+            )
+            return
+        self._send_api_json(
+            HTTPStatus.OK,
+            {"ok": True, "approval": projection},
+            send_body=send_body,
+        )
+
+    def _read_exact_model[Model: BaseModel](self, model_type: type[Model]) -> Model:
+        return model_type.model_validate_json(self._read_json_bytes())
+
+    def _handle_repair_action(self, document_id: str) -> None:
+        try:
+            self._read_exact_model(EmptyMutationRequest)
+            run_dir = resolve_run_dir(self.server.run_root, document_id)
+            manifest = read_manifest(run_dir)
+            request, _ = _ensure_view_request(run_dir, manifest)
+            repair = request.workflow.repair
+            if repair is None or not repair.enabled:
+                raise ValueError("bounded repair is not configured for this run")
+            progress = self.server.coordinator.progress(run_dir)
+            current_job = progress.job
+            current_state = (
+                getattr(current_job, "state", None)
+                if not isinstance(current_job, dict)
+                else current_job.get("state")
+            )
+            job = (
+                self.server.coordinator.start(run_dir, request)
+                if str(current_state) == "ready"
+                else self.server.coordinator.resume(run_dir, request)
+            )
+            projected = self.server.coordinator.progress(run_dir)
+        except RunLookupError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=True)
+            return
+        except (
+            JobAlreadyRunning,
+            JobBusy,
+            JobStateConflict,
+            RunAcceptedMutationError,
+            RunMutationBusy,
+        ) as error:
+            self._send_failure(HTTPStatus.CONFLICT, error, send_body=True)
+            return
+        except (RunRequestError, ValidationError, ValueError) as error:
+            self._send_failure(HTTPStatus.UNPROCESSABLE_ENTITY, error, send_body=True)
+            return
+        except (CoordinatorError, OSError, RunMutationLockError) as error:
+            self._send_failure(HTTPStatus.INTERNAL_SERVER_ERROR, error, send_body=True)
+            return
+        self._send_api_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "job": job.model_dump(mode="json"),
+                "progress": _redacted_tree(
+                    projected.model_dump(mode="json"), self.server.run_root
+                ),
+            },
+            send_body=True,
+        )
+
+    def _handle_repair_proposal_decision(self, document_id: str) -> None:
+        try:
+            command = self._read_exact_model(RepairProposalDecisionRequest)
+            run_dir = resolve_run_dir(self.server.run_root, document_id)
+            result = review_editor.decide_repair_proposal(
+                run_dir, command.model_dump(mode="json")
+            )
+        except RunLookupError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=True)
+            return
+        except (RunAcceptedMutationError, RunMutationBusy) as error:
+            self._send_failure(HTTPStatus.CONFLICT, error, send_body=True)
+            return
+        except (BookRepairError, ValidationError, ValueError) as error:
+            self._send_failure(HTTPStatus.UNPROCESSABLE_ENTITY, error, send_body=True)
+            return
+        except (OSError, RunMutationLockError) as error:
+            self._send_failure(HTTPStatus.INTERNAL_SERVER_ERROR, error, send_body=True)
+            return
+        self._send_api_json(
+            HTTPStatus.OK,
+            _redacted_tree(result, self.server.run_root),
+            send_body=True,
+        )
+
+    def _handle_finalize(self, document_id: str) -> None:
+        try:
+            self._read_exact_model(EmptyMutationRequest)
+            run_dir = resolve_run_dir(self.server.run_root, document_id)
+            current_job = self.server.coordinator.job(run_dir)
+            if current_job.state in ACTIVE_JOB_STATES:
+                raise JobAlreadyRunning(
+                    f"manual finalization is unavailable while the run is {current_job.state.value}"
+                )
+            manifest = read_manifest(run_dir)
+            request, _ = _ensure_view_request(run_dir, manifest)
+            pages = request.requested_pages
+            whole = pages is None or pages == tuple(range(request.page_count))
+            result = (
+                finalize_whole_book_run(run_dir, request)
+                if whole
+                else finalize_subset_run(run_dir, request)
+            )
+            reconciled_job = self.server.coordinator.reconcile_finalization(
+                run_dir, result.model_dump(mode="json")
+            )
+            coordinator_path = repair_coordinator_path(run_dir)
+            if coordinator_path.is_file():
+                coordinator = read_repair_coordinator_record(coordinator_path)
+                if coordinator.run_request_sha256 == request.request_sha256():
+                    detail = result.error or (
+                        "strict finalization passed"
+                        if result.status == "pass"
+                        else "strict finalization remains blocked"
+                    )
+                    write_repair_coordinator_record(
+                        run_dir,
+                        coordinator.model_copy(
+                            update={
+                                "phase": "finalized",
+                                "finalization_status": result.status,
+                                "finalization_input_sha256": result.input_sha256,
+                                "finalization_detail": detail,
+                                "updated_at": reconciled_job.updated_at,
+                            }
+                        ),
+                    )
+        except RunLookupError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=True)
+            return
+        except (JobAlreadyRunning, RunAcceptedMutationError, RunMutationBusy) as error:
+            self._send_failure(HTTPStatus.CONFLICT, error, send_body=True)
+            return
+        except (
+            BookServiceError,
+            RunRequestError,
+            ValidationError,
+            ValueError,
+        ) as error:
+            self._send_failure(HTTPStatus.UNPROCESSABLE_ENTITY, error, send_body=True)
+            return
+        except (OSError, RunMutationLockError) as error:
+            self._send_failure(HTTPStatus.INTERNAL_SERVER_ERROR, error, send_body=True)
+            return
+        self._send_api_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "finalization": result.model_dump(mode="json"),
+                "job": reconciled_job.model_dump(mode="json"),
+            },
+            send_body=True,
+        )
+
+    def _handle_acceptance(self, document_id: str) -> None:
+        try:
+            command = self._read_exact_model(AcceptanceRequest)
+            run_dir = resolve_run_dir(self.server.run_root, document_id)
+            reviewer = command.reviewer or getpass.getuser().strip() or "local-user"
+            comment = command.comment or "Looks good."
+            transaction = approve_run(
+                run_dir,
+                reviewer=reviewer,
+                comment=comment,
+                selected_output_roles=command.selected_output_roles,
+                delivery_destination=command.delivery_destination,
+                acknowledge_external_destination=command.acknowledge_external_destination,
+                expected_preflight=command.expected_preflight,
+            )
+            summary = acceptance_summary(run_dir, transaction)
+            summary.pop("transaction", None)
+        except RunLookupError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=True)
+            return
+        except AcceptanceRefused as error:
+            status = (
+                HTTPStatus.CONFLICT
+                if error.code.value
+                in {
+                    "mutation_locked",
+                    "acceptance_not_current",
+                    "finalization_stale",
+                    "artifact_changed",
+                }
+                else HTTPStatus.UNPROCESSABLE_ENTITY
+            )
+            self._send_api_json(
+                status,
+                {"ok": False, "error": error.detail, "code": error.code.value},
+                send_body=True,
+            )
+            return
+        except (ValidationError, ValueError) as error:
+            self._send_failure(HTTPStatus.UNPROCESSABLE_ENTITY, error, send_body=True)
+            return
+        except OSError as error:
+            self._send_failure(HTTPStatus.INTERNAL_SERVER_ERROR, error, send_body=True)
+            return
+        self._send_api_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "acceptance": _redacted_tree(summary, self.server.run_root),
+            },
+            send_body=True,
+        )
+
+    def _handle_accepted_export(self, document_id: str) -> None:
+        try:
+            command = self._read_exact_model(AcceptanceExportRequest)
+            run_dir = resolve_run_dir(self.server.run_root, document_id)
+            result = export_accepted_pdf(
+                run_dir,
+                destination=command.destination,
+                expected_transaction_id=command.transaction_id,
+                expected_pdf_sha256=command.translated_pdf_sha256,
+                acknowledge_external_destination=(
+                    command.acknowledge_external_destination
+                ),
+            )
+        except RunLookupError as error:
+            self._send_failure(HTTPStatus.NOT_FOUND, error, send_body=True)
+            return
+        except AcceptanceRefused as error:
+            status = (
+                HTTPStatus.CONFLICT
+                if error.code.value in {"acceptance_not_current", "artifact_changed"}
+                else HTTPStatus.UNPROCESSABLE_ENTITY
+            )
+            self._send_api_json(
+                status,
+                {"ok": False, "error": error.detail, "code": error.code.value},
+                send_body=True,
+            )
+            return
+        except (OSError, ValidationError, ValueError) as error:
+            self._send_failure(HTTPStatus.UNPROCESSABLE_ENTITY, error, send_body=True)
+            return
+        self._send_api_json(
+            HTTPStatus.OK,
+            {"ok": True, "export": result.model_dump(mode="json")},
+            send_body=True,
         )
 
     # -- mutation ---------------------------------------------------------- #
@@ -1201,12 +1779,20 @@ class _RootHandler(RunRequestHandler):
             return
         try:
             with run_mutation_lock(run_dir, operation="derive-review-queue"):
-                queue = build_review_queue(
+                rebuilt = build_review_queue(
                     run_dir,
                     include_informational=request.include_informational_queue_items,
                 )
                 queue_path = review_queue_path(run_dir)
-                write_review_queue(queue_path, queue)
+                queue = rebuilt
+                if queue_path.is_file():
+                    existing = read_review_queue(queue_path)
+                    if existing.model_dump(
+                        mode="json", exclude={"generated_at"}
+                    ) == rebuilt.model_dump(mode="json", exclude={"generated_at"}):
+                        queue = existing
+                if queue is rebuilt:
+                    write_review_queue(queue_path, queue)
         except RunMutationBusy as error:
             self._send_failure(HTTPStatus.CONFLICT, error, send_body=True)
             return

@@ -30,7 +30,14 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from origami_pdf.full_book import MAX_BOOK_PAGES
+from origami_pdf.full_book import (
+    LEDGER_ARTIFACT_NAME,
+    MAX_BOOK_PAGES,
+    BookStage,
+    ConsumedArtifactDependency,
+    FullBookLedger,
+    read_ledger,
+)
 from origami_pdf.manifest import (
     DocumentManifest,
     NonEmptyString,
@@ -43,7 +50,7 @@ from origami_pdf.ocr import OCRBackend, write_ocr_page
 from origami_pdf.pdf import MAX_DPI, preflight_pdf, render_pdf_pages
 from origami_pdf.run import create_run, sha256_file
 
-from .assembly import AssemblyError, assemble_pdf
+from .assembly import AssemblyError, AssemblyWriteError, assemble_pdf
 from .audit import (
     AuditCheck,
     AuditStatus,
@@ -102,6 +109,12 @@ BOOK_ARTIFACT_NAME = "book.audit.json"
 BOOK_REPORT_NAME = "book.report.html"
 BOOK_PDF_NAME = "book.translated.pdf"
 BOOK_SOURCE_PDF_NAME = "book.source-reference.pdf"
+SUBSET_ROOT_DIR = "subsets"
+SUBSET_PDF_NAME = "subset.translated.pdf"
+SUBSET_SOURCE_PDF_NAME = "subset.source-reference.pdf"
+SUBSET_MANIFEST_NAME = "subset.manifest.json"
+SUBSET_AUDIT_NAME = "subset.audit.json"
+SUBSET_REPORT_NAME = "subset.report.json"
 BOOK_POST_CLEAN_OCR_BACKEND = "yomitoku"
 
 # One page's evidence stays small; the whole-book audit carries every page's
@@ -298,6 +311,124 @@ class BookAuditArtifact(StrictModel):
         raise KeyError(name)
 
 
+class SubsetProofArtifact(StrictModel):
+    """Every page artifact consumed by subset assembly and audit."""
+
+    page_index: Annotated[int, Field(ge=0)]
+    artifact_path: NonEmptyString
+    artifact_sha256: Sha256
+    page_evidence_path: NonEmptyString
+    page_evidence_sha256: Sha256
+    source_reference_pdf_path: NonEmptyString
+    source_reference_pdf_sha256: Sha256
+
+    @field_validator("artifact_path", "page_evidence_path", "source_reference_pdf_path")
+    @classmethod
+    def path_is_relative(cls, value: str) -> str:
+        relative = PurePosixPath(value)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("subset proof paths must be run-relative")
+        return relative.as_posix()
+
+
+class ScopedArtifactDependency(StrictModel):
+    """One consumer-bound prerequisite digest entering subset identity."""
+
+    consumer_page_index: Annotated[int, Field(ge=0)]
+    consumer_stage: BookStage
+    dependency: ConsumedArtifactDependency
+
+
+class SubsetScope(StrictModel):
+    """Strict identity inputs for one ordered selected-page deliverable."""
+
+    schema_version: Literal[1] = 1
+    document_id: Sha256
+    page_indexes: Annotated[
+        tuple[Annotated[int, Field(ge=0)], ...],
+        Field(min_length=1, max_length=MAX_BOOK_PAGES),
+    ]
+    finalizer_config_sha256: Sha256
+    proofs: Annotated[
+        tuple[SubsetProofArtifact, ...],
+        Field(min_length=1, max_length=MAX_BOOK_PAGES),
+    ]
+    consumed_dependencies: tuple[ScopedArtifactDependency, ...] = ()
+
+    @model_validator(mode="after")
+    def scope_is_exact(self) -> SubsetScope:
+        indexes = list(self.page_indexes)
+        if indexes != sorted(set(indexes)):
+            raise ValueError(
+                "subset page_indexes must be unique and in source document order"
+            )
+        proof_indexes = [proof.page_index for proof in self.proofs]
+        if proof_indexes != indexes:
+            raise ValueError(
+                "subset proofs must cover ordered selected pages exactly once"
+            )
+        dependency_keys = [
+            (
+                dependency.consumer_page_index,
+                dependency.consumer_stage.value,
+                dependency.dependency.prerequisite_page_index,
+                dependency.dependency.required_stage.value,
+                dependency.dependency.artifact_path,
+            )
+            for dependency in self.consumed_dependencies
+        ]
+        if dependency_keys != sorted(set(dependency_keys)):
+            raise ValueError(
+                "subset dependencies must be unique and in consumer/source order"
+            )
+        if any(
+            dependency.consumer_page_index not in set(indexes)
+            for dependency in self.consumed_dependencies
+        ):
+            raise ValueError("subset dependencies must belong to selected consumers")
+        return self
+
+
+class SubsetManifest(StrictModel):
+    """Digest-bound paths for one assembled subset."""
+
+    schema_version: Literal[1] = 1
+    scope_id: Sha256
+    scope: SubsetScope
+    translated_pdf: NonEmptyString | None = None
+    translated_pdf_sha256: Sha256 | None = None
+    source_reference_pdf: NonEmptyString | None = None
+    source_reference_pdf_sha256: Sha256 | None = None
+    audit_json: NonEmptyString
+    audit_sha256: Sha256
+    report_json: NonEmptyString
+
+    @model_validator(mode="after")
+    def output_pairs_are_complete(self) -> SubsetManifest:
+        if (self.translated_pdf is None) != (self.translated_pdf_sha256 is None):
+            raise ValueError("subset translated PDF path and digest must be paired")
+        if (self.source_reference_pdf is None) != (
+            self.source_reference_pdf_sha256 is None
+        ):
+            raise ValueError(
+                "subset source-reference PDF path and digest must be paired"
+            )
+        return self
+
+
+class SubsetReport(StrictModel):
+    """Machine-readable projection of one strict subset audit."""
+
+    schema_version: Literal[1] = 1
+    scope_id: Sha256
+    document_id: Sha256
+    status: AuditStatus
+    page_indexes: tuple[Annotated[int, Field(ge=0)], ...]
+    manifest_sha256: Sha256
+    audit_sha256: Sha256
+    blocking_checks: tuple[NonEmptyString, ...] = ()
+
+
 class BookError(RuntimeError):
     """Raised after an incomplete or non-passing book's evidence is persisted."""
 
@@ -327,6 +458,145 @@ class BookPageProof:
     output_pdf: str | None
     post_clean_ocr_json: str | None
     detail: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SubsetArtifactPaths:
+    root: Path
+    translated_pdf: Path
+    source_reference_pdf: Path
+    manifest_json: Path
+    audit_json: Path
+    report_json: Path
+
+
+def subset_scope_id(scope: SubsetScope) -> str:
+    """Return the deterministic content identity for one exact subset."""
+
+    canonical = json.dumps(
+        scope.model_dump(mode="json"),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def subset_artifact_paths(
+    run_root: str | Path, scope: SubsetScope
+) -> SubsetArtifactPaths:
+    """Return the confined canonical paths for one subset identity."""
+
+    scope_id = subset_scope_id(scope)
+    root = (
+        Path(run_root).expanduser().resolve()
+        / BOOK_ROOT_DIR
+        / SUBSET_ROOT_DIR
+        / scope_id
+    )
+    return SubsetArtifactPaths(
+        root=root,
+        translated_pdf=root / SUBSET_PDF_NAME,
+        source_reference_pdf=root / SUBSET_SOURCE_PDF_NAME,
+        manifest_json=root / SUBSET_MANIFEST_NAME,
+        audit_json=root / SUBSET_AUDIT_NAME,
+        report_json=root / SUBSET_REPORT_NAME,
+    )
+
+
+def build_subset_proof_artifact(
+    run_root: str | Path, page_index: int
+) -> SubsetProofArtifact:
+    """Derive one scope input from the exact persisted page evidence it binds."""
+
+    root = Path(run_root).expanduser().resolve()
+    evidence_path = book_page_dir(root, page_index) / BOOK_PAGE_EVIDENCE_NAME
+    evidence = read_book_page_evidence(evidence_path)
+    translated = evidence.result.output_pdf
+    reference = evidence.result.source_reference_pdf
+    if translated is None or evidence.result.output_pdf_sha256 is None:
+        raise ValueError(f"page {page_index + 1} has no assembled proof PDF")
+    if reference is None:
+        raise ValueError(f"page {page_index + 1} has no source-reference proof PDF")
+    translated_path = candidate(root, Path(translated)).resolve()
+    reference_path = candidate(root, Path(reference)).resolve()
+    translated_sha256 = sha256_file(translated_path)
+    if (
+        translated_sha256 != evidence.result.output_pdf_sha256
+        or translated_sha256 != evidence.proof_pdf_sha256
+    ):
+        raise ValueError(
+            f"page {page_index + 1} translated proof does not match page evidence"
+        )
+    return SubsetProofArtifact(
+        page_index=page_index,
+        artifact_path=_required_relative(root, translated_path),
+        artifact_sha256=translated_sha256,
+        page_evidence_path=_required_relative(root, evidence_path),
+        page_evidence_sha256=sha256_file(evidence_path),
+        source_reference_pdf_path=_required_relative(root, reference_path),
+        source_reference_pdf_sha256=sha256_file(reference_path),
+    )
+
+
+def subset_dependencies_from_ledger(
+    ledger: FullBookLedger, page_indexes: Sequence[int]
+) -> tuple[ScopedArtifactDependency, ...]:
+    """Return every exact dependency persisted by the selected consumers."""
+
+    selected = tuple(page_indexes)
+    if list(selected) != sorted(set(selected)):
+        raise ValueError("subset dependency consumers must be unique and ordered")
+    pages = {page.page_index: page for page in ledger.pages}
+    if not set(selected).issubset(ledger.spec.deliverable_pages):
+        raise ValueError("subset pages must be deliverables in the persisted ledger")
+    dependencies: list[ScopedArtifactDependency] = []
+    for page_index in selected:
+        page = pages.get(page_index)
+        if page is None:
+            raise ValueError(f"ledger has no selected consumer page {page_index}")
+        for entry in page.stages:
+            dependencies.extend(
+                ScopedArtifactDependency(
+                    consumer_page_index=page_index,
+                    consumer_stage=entry.stage,
+                    dependency=dependency,
+                )
+                for dependency in entry.consumed_dependencies
+            )
+    return tuple(dependencies)
+
+
+def build_subset_scope(
+    *,
+    document_id: str,
+    page_indexes: Sequence[int],
+    finalizer_config_sha256: str,
+    proofs: Sequence[SubsetProofArtifact],
+    consumed_dependencies: Sequence[ScopedArtifactDependency] = (),
+) -> SubsetScope:
+    """Build one strict subset scope without reading or writing ambient state."""
+
+    return SubsetScope(
+        document_id=document_id,
+        page_indexes=tuple(page_indexes),
+        finalizer_config_sha256=finalizer_config_sha256,
+        proofs=tuple(proofs),
+        consumed_dependencies=tuple(consumed_dependencies),
+    )
+
+
+def read_subset_manifest(path: str | Path) -> SubsetManifest:
+    return SubsetManifest.model_validate_json(
+        read_bounded(Path(path), limit=_MAX_BOOK_JSON_BYTES, label="subset manifest")
+    )
+
+
+def read_subset_report(path: str | Path) -> SubsetReport:
+    return SubsetReport.model_validate_json(
+        read_bounded(Path(path), limit=_MAX_BOOK_JSON_BYTES, label="subset report")
+    )
 
 
 def read_book_decision_file(path: str | Path) -> BookDecisionFile:
@@ -695,7 +965,6 @@ def finalize_book(
     *,
     decision_json: str | Path | None = None,
     decision: BookDecisionFile | None = None,
-    page_indexes: Sequence[int] | None = None,
     artifact_json: str | Path | None = None,
     report_html: str | Path | None = None,
 ) -> BookAuditArtifact:
@@ -718,16 +987,14 @@ def finalize_book(
         ).hexdigest()
     if resolved_decision.document_id != document_id:
         raise ValueError("book decision document_id does not match the source PDF")
-    declared = (
-        tuple(resolved_decision.page_indexes)
-        if page_indexes is None
-        else tuple(page_indexes)
-    )
-    if list(declared) != sorted(set(declared)):
-        raise ValueError("book page indexes must be unique and in source order")
-    outside = sorted(set(declared) - set(resolved_decision.page_indexes))
-    if outside:
-        raise ValueError(f"pages outside the decided book: {outside}")
+    source_page_count = preflight_pdf(source).page_count
+    declared = tuple(resolved_decision.page_indexes)
+    expected = tuple(range(source_page_count))
+    if declared != expected:
+        raise ValueError(
+            "whole-book finalization requires page indexes exactly "
+            f"0..{source_page_count - 1} in source order"
+        )
 
     book_root = root / BOOK_ROOT_DIR
     artifact_path = (
@@ -740,14 +1007,209 @@ def finalize_book(
         if report_html is None
         else Path(report_html).expanduser()
     )
-    book_pdf_path = book_root / BOOK_PDF_NAME
-    reference_pdf_path = book_root / BOOK_SOURCE_PDF_NAME
+    return _finalize_scoped(
+        source=source,
+        run_root=root,
+        document_id=document_id,
+        declared=declared,
+        decision=resolved_decision,
+        decision_sha256=decision_sha256,
+        artifact_path=artifact_path,
+        report_path=report_path,
+        translated_pdf_path=book_root / BOOK_PDF_NAME,
+        source_reference_pdf_path=book_root / BOOK_SOURCE_PDF_NAME,
+        write_html_report=True,
+        raise_on_failure=True,
+        label="book",
+    )
 
+
+def finalize_subset(
+    source_pdf: str | Path,
+    run_root: str | Path,
+    *,
+    scope: SubsetScope,
+    decision_json: str | Path | None = None,
+    decision: BookDecisionFile | None = None,
+) -> BookAuditArtifact:
+    """Finalize one strict selected-page scope under its content identity."""
+
+    source = Path(source_pdf).expanduser().resolve(strict=True)
+    root = Path(run_root).expanduser().resolve(strict=True)
+    document_id = sha256_file(source)
+    if scope.document_id != document_id:
+        raise ValueError("subset scope document_id does not match the source PDF")
+    page_count = preflight_pdf(source).page_count
+    if any(page_index >= page_count for page_index in scope.page_indexes):
+        raise ValueError("subset scope references a page outside the source PDF")
+    try:
+        ledger = read_ledger(root / LEDGER_ARTIFACT_NAME)
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            "subset finalization requires a valid full-book ledger"
+        ) from error
+    if ledger.spec.document_id != document_id:
+        raise ValueError("subset ledger belongs to another document")
+    expected_dependencies = subset_dependencies_from_ledger(ledger, scope.page_indexes)
+    if scope.consumed_dependencies != expected_dependencies:
+        raise ValueError(
+            "subset scope must include every exact persisted consumer dependency"
+        )
+    if (decision_json is None) == (decision is None):
+        raise ValueError("supply exactly one of decision_json or decision")
+    if decision_json is not None:
+        decision_path = Path(decision_json).expanduser().resolve(strict=True)
+        resolved_decision = read_book_decision_file(decision_path)
+        decision_sha256 = sha256_file(decision_path)
+    else:
+        assert decision is not None
+        resolved_decision = decision
+        decision_sha256 = hashlib.sha256(
+            decision.model_dump_json().encode("utf-8")
+        ).hexdigest()
+    if resolved_decision.document_id != document_id:
+        raise ValueError("subset decision document_id does not match the source PDF")
+    if tuple(resolved_decision.page_indexes) != scope.page_indexes:
+        raise ValueError("subset decision must cover the exact ordered subset scope")
+    _validate_subset_scope_inputs(root, scope)
+    paths = subset_artifact_paths(root, scope)
+    artifact = _finalize_scoped(
+        source=source,
+        run_root=root,
+        document_id=document_id,
+        declared=scope.page_indexes,
+        decision=resolved_decision,
+        decision_sha256=decision_sha256,
+        artifact_path=paths.audit_json,
+        report_path=paths.report_json,
+        translated_pdf_path=paths.translated_pdf,
+        source_reference_pdf_path=paths.source_reference_pdf,
+        write_html_report=False,
+        raise_on_failure=False,
+        label="subset",
+    )
+    manifest = SubsetManifest(
+        scope_id=subset_scope_id(scope),
+        scope=scope,
+        translated_pdf=(
+            None
+            if artifact.book_pdf is None
+            else _required_relative(root, Path(artifact.book_pdf))
+        ),
+        translated_pdf_sha256=artifact.book_pdf_sha256,
+        source_reference_pdf=(
+            None
+            if artifact.source_reference_pdf is None
+            else _required_relative(root, Path(artifact.source_reference_pdf))
+        ),
+        source_reference_pdf_sha256=artifact.source_reference_pdf_sha256,
+        audit_json=_required_relative(root, paths.audit_json),
+        audit_sha256=sha256_file(paths.audit_json),
+        report_json=_required_relative(root, paths.report_json),
+    )
+    atomic_write_json(paths.manifest_json, manifest)
+    report = SubsetReport(
+        scope_id=subset_scope_id(scope),
+        document_id=document_id,
+        status=artifact.status,
+        page_indexes=scope.page_indexes,
+        manifest_sha256=sha256_file(paths.manifest_json),
+        audit_sha256=sha256_file(paths.audit_json),
+        blocking_checks=tuple(
+            check.name
+            for check in artifact.checks
+            if check.blocking and check.status is not AuditStatus.PASS
+        ),
+    )
+    atomic_write_json(paths.report_json, report)
+    if artifact.status is not AuditStatus.PASS:
+        raise BookError(artifact, paths.audit_json)
+    return artifact
+
+
+def _validate_subset_scope_inputs(root: Path, scope: SubsetScope) -> None:
+    for proof in scope.proofs:
+        translated_path = (root / proof.artifact_path).resolve()
+        evidence_path = (root / proof.page_evidence_path).resolve()
+        reference_path = (root / proof.source_reference_pdf_path).resolve()
+        for label, path, digest in (
+            ("translated proof", translated_path, proof.artifact_sha256),
+            ("page evidence", evidence_path, proof.page_evidence_sha256),
+            (
+                "source-reference proof",
+                reference_path,
+                proof.source_reference_pdf_sha256,
+            ),
+        ):
+            if (
+                not path.is_relative_to(root)
+                or not path.is_file()
+                or sha256_file(path) != digest
+            ):
+                raise ValueError(
+                    f"subset {label} for page {proof.page_index + 1} "
+                    "is missing or changed"
+                )
+        canonical_evidence = (
+            book_page_dir(root, proof.page_index) / BOOK_PAGE_EVIDENCE_NAME
+        ).resolve()
+        if evidence_path != canonical_evidence:
+            raise ValueError("subset page evidence path is not canonical")
+        evidence = read_book_page_evidence(evidence_path)
+        if (
+            evidence.document_id != scope.document_id
+            or evidence.page_index != proof.page_index
+            or evidence.result.output_pdf is None
+            or candidate(root, Path(evidence.result.output_pdf)).resolve()
+            != translated_path
+            or evidence.result.output_pdf_sha256 != proof.artifact_sha256
+            or evidence.proof_pdf_sha256 != proof.artifact_sha256
+            or evidence.result.source_reference_pdf is None
+            or candidate(root, Path(evidence.result.source_reference_pdf)).resolve()
+            != reference_path
+        ):
+            raise ValueError(
+                f"subset artifacts for page {proof.page_index + 1} do not match "
+                "the persisted audited page evidence"
+            )
+    for scoped in scope.consumed_dependencies:
+        dependency = scoped.dependency
+        path = (root / dependency.artifact_path).resolve()
+        if (
+            not path.is_relative_to(root)
+            or not path.is_file()
+            or sha256_file(path) != dependency.artifact_sha256
+        ):
+            raise ValueError(
+                "subset prerequisite artifact for consumer page "
+                f"{scoped.consumer_page_index + 1} is missing or changed"
+            )
+
+
+def _finalize_scoped(
+    *,
+    source: Path,
+    run_root: Path,
+    document_id: str,
+    declared: Sequence[int],
+    decision: BookDecisionFile,
+    decision_sha256: str,
+    artifact_path: Path,
+    report_path: Path,
+    translated_pdf_path: Path,
+    source_reference_pdf_path: Path,
+    write_html_report: bool,
+    raise_on_failure: bool,
+    label: str,
+) -> BookAuditArtifact:
+    """Private shared assembly/audit implementation for strict public boundaries."""
+
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
     evidence: dict[int, BookPageEvidence] = {}
     input_problems: list[str] = []
     guarded_inputs: list[Path] = [source]
     for page_index in declared:
-        path = book_page_dir(root, page_index) / BOOK_PAGE_EVIDENCE_NAME
+        path = book_page_dir(run_root, page_index) / BOOK_PAGE_EVIDENCE_NAME
         try:
             evidence[page_index] = read_book_page_evidence(path)
         except (OSError, ValueError) as error:
@@ -765,23 +1227,28 @@ def finalize_book(
             continue
         guarded_inputs.append(path)
         guarded_inputs.extend(
-            candidate(root, Path(artifact.path)) for artifact in item.input_artifacts
+            candidate(run_root, Path(artifact.path))
+            for artifact in item.input_artifacts
         )
         input_problems.extend(
             f"page {page_index + 1}: {problem}" for problem in item.input_problems
         )
-        input_problems.extend(_confinement_problems(root, page_index, item))
+        input_problems.extend(_confinement_problems(run_root, page_index, item))
     reject_output_collisions(
         guarded_inputs,
-        (artifact_path, report_path, book_pdf_path, reference_pdf_path),
-        label="book",
+        (
+            artifact_path,
+            report_path,
+            translated_pdf_path,
+            source_reference_pdf_path,
+        ),
+        label=label,
     )
-
     results = tuple(
         evidence[page_index].result for page_index in declared if page_index in evidence
     )
     missing = tuple(index for index in declared if index not in evidence)
-    book_pdf: Path | None = None
+    translated_pdf: Path | None = None
     reference_pdf: Path | None = None
     assembly_error: str | None = None
     incomplete = [
@@ -800,11 +1267,10 @@ def finalize_book(
             "page PDF"
         )
     else:
-        book_root.mkdir(parents=True, exist_ok=True)
         try:
-            book_pdf = assemble_pdf(
+            translated_pdf = assemble_pdf(
                 [str(result.output_pdf) for result in results],
-                book_pdf_path,
+                translated_pdf_path,
                 metadata={
                     "Title": "Private Machine-Assisted English Translation",
                     "Subject": "Private machine-assisted English translation",
@@ -815,40 +1281,43 @@ def finalize_book(
             )
             reference_pdf = assemble_pdf(
                 [str(result.source_reference_pdf) for result in results],
-                reference_pdf_path,
+                source_reference_pdf_path,
             )
+        except AssemblyWriteError:
+            raise
         except AssemblyError as error:
-            book_pdf = None
+            translated_pdf = None
             reference_pdf = None
             assembly_error = str(error)
-
     checks = _book_checks(
         declared=declared,
         evidence=evidence,
         results=results,
         missing=missing,
-        decision=resolved_decision,
+        decision=decision,
         input_problems=tuple(input_problems),
-        book_pdf=book_pdf,
+        book_pdf=translated_pdf,
         reference_pdf=reference_pdf,
         assembly_error=assembly_error,
         source=source,
         document_id=document_id,
-        run_root=root,
+        run_root=run_root,
     )
     artifact = BookAuditArtifact(
         document_id=document_id,
         decision_sha256=decision_sha256,
-        reviewer=resolved_decision.reviewer,
-        reviewed_at=resolved_decision.reviewed_at,
+        reviewer=decision.reviewer,
+        reviewed_at=decision.reviewed_at,
         status=proof_status(checks),
-        page_indexes=declared,
+        page_indexes=tuple(declared),
         pages=results,
         missing_pages=missing,
-        residue_waivers=resolved_decision.residue_waivers,
-        layout_revisions=resolved_decision.layout_revisions,
-        book_pdf=None if book_pdf is None else str(book_pdf),
-        book_pdf_sha256=None if book_pdf is None else sha256_file(book_pdf),
+        residue_waivers=decision.residue_waivers,
+        layout_revisions=decision.layout_revisions,
+        book_pdf=None if translated_pdf is None else str(translated_pdf),
+        book_pdf_sha256=(
+            None if translated_pdf is None else sha256_file(translated_pdf)
+        ),
         source_reference_pdf=(None if reference_pdf is None else str(reference_pdf)),
         source_reference_pdf_sha256=(
             None if reference_pdf is None else sha256_file(reference_pdf)
@@ -857,12 +1326,20 @@ def finalize_book(
         checks=checks,
     )
     atomic_write_json(artifact_path, artifact)
-    atomic_write_bytes(
-        report_path, render_book_report(artifact, report_path).encode("utf-8")
-    )
-    if artifact.status is not AuditStatus.PASS:
+    if write_html_report:
+        atomic_write_bytes(
+            report_path, render_book_report(artifact, report_path).encode("utf-8")
+        )
+    if raise_on_failure and artifact.status is not AuditStatus.PASS:
         raise BookError(artifact, artifact_path)
     return artifact
+
+
+def _required_relative(root: Path, path: Path) -> str:
+    relative = _relative(root, path)
+    if relative is None:
+        raise ValueError(f"subset artifact escapes the run root: {path}")
+    return relative
 
 
 def render_book_report(artifact: BookAuditArtifact, report_path: str | Path) -> str:

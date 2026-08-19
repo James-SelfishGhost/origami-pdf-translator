@@ -51,11 +51,12 @@ $0.04309195 in measured network cost. This says nothing about local vision
 inference, Linux, ROCm, or the AMD GPU.
 
 On 2026-08-18, the user also authorized individual full-page images from the
-current sample. The final product offers **No vision images**, **Crops only**,
-and **Crops + full pages** for every imported document. The planned full-page
-comparison still runs inference remotely, so this product choice adds no local
-accelerator claim. Each request must save image preparation, model/provider,
-privacy setting, tokens, latency, cost, and the matching comparison decision.
+current sample. The product now persists **No vision images**, **Crops only**,
+or **Crops + full pages** per document. The nine-page comparison ran inference
+remotely, so it adds no local accelerator claim. Both tested exact candidates
+failed their saved gates; normal repair remains crop-only. Every attempted
+request records image preparation, model/provider, privacy, cost, and failure
+or success receipts.
 
 ## Environment detection
 
@@ -92,6 +93,16 @@ missing-glossary block. The same loopback server opened the strict review
 editor and exposed HEAD-verified review-draft and accepted-PDF routes for the
 existing audited full-book run. This is browser/workflow control evidence, not a
 new OCR, translation, or human-quality claim.
+
+On 2026-08-18 the Milestone 6.8 Workbench was exercised again in Chromium at
+1600×1000, 1024×900, and 768×900 with the real sample run. The final build had
+no horizontal overflow and distinguished finalized from accepted output. The
+current finalization now exposes **Open final PDF**, **Retry**, and **Looks
+good** directly below the run title; the accepted download stays hidden until
+the user clicks **Looks good**. A final wheel was also installed into a new
+Python 3.12 environment: 137 core contract tests passed from the installed
+package, and the installed CLI inspected all 114 sample pages. This is macOS
+packaging/browser evidence only.
 
 Linux x86_64, Windows, and additional browser setups remain unverified until
 the same import, preview, settings, controller restart, file confinement,

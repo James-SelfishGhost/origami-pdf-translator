@@ -16,6 +16,19 @@ from reportlab.pdfgen import canvas
 
 import origami_pdf.rendering.book as book_module
 from origami_pdf.dashboard import build_run_state
+from origami_pdf.full_book import (
+    LEDGER_ARTIFACT_NAME,
+    BookStage,
+    ConsumedArtifactDependency,
+    FullBookRunSpec,
+    PageLedger,
+    StageConfiguration,
+    StageEntry,
+    StageState,
+    create_ledger,
+    read_ledger,
+    write_ledger,
+)
 from origami_pdf.manifest import (
     DocumentManifest,
     PageArtifact,
@@ -53,14 +66,20 @@ from origami_pdf.rendering import (
     RegionDisposition,
     ReviewDraftDisposition,
     ReviewDraftError,
+    ScopedArtifactDependency,
     book_page_dir,
     book_proof_config_sha256,
     build_review_draft,
+    build_subset_proof_artifact,
+    build_subset_scope,
     finalize_book,
+    finalize_subset,
     read_book_audit_artifact,
     read_book_page_evidence,
     read_review_draft_manifest,
     render_book_page_proof,
+    subset_artifact_paths,
+    subset_scope_id,
 )
 from origami_pdf.rendering.models import NormalizedBox, ResolvedTextPlacement
 from origami_pdf.review_queue import (
@@ -1458,4 +1477,165 @@ def test_review_draft_cannot_be_accepted_and_does_not_open_finalizer_gate(
             run_root / "source.pdf",
             run_root,
             decision=decision(document_id, (0, 1)),
+        )
+
+
+def test_whole_book_finalizer_rejects_partial_and_reordered_boundaries(
+    tmp_path: Path,
+) -> None:
+    source_pdf = tmp_path / "source.pdf"
+    document_id = make_source_pdf(source_pdf, pages=3)
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+
+    with pytest.raises(ValueError, match="requires page indexes exactly"):
+        finalize_book(
+            source_pdf,
+            run_root,
+            decision=decision(document_id, (0, 1)),
+        )
+    reordered = BookDecisionFile.model_construct(
+        schema_version=1,
+        document_id=document_id,
+        reviewer="reviewer@example.test",
+        reviewed_at=REVIEWED_AT,
+        page_indexes=(1, 0, 2),
+        layout_revisions=(),
+        residue_waivers=(),
+        notes=None,
+    )
+    with pytest.raises(ValueError, match="requires page indexes exactly"):
+        finalize_book(source_pdf, run_root, decision=reordered)
+
+
+def test_subset_scope_identity_and_outputs_are_strict_and_deterministic(
+    tmp_path: Path,
+) -> None:
+    source_pdf = tmp_path / "source.pdf"
+    document_id = make_source_pdf(source_pdf, pages=5)
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    selected = (1, 3)
+    build_book_evidence(run_root, document_id, selected)
+    spec = FullBookRunSpec(
+        document_id=document_id,
+        source_sha256=document_id,
+        page_count=5,
+        stages=(BookStage.PROOF,),
+        stage_configs=(
+            StageConfiguration(
+                stage=BookStage.PROOF,
+                adapter_id="fixture-proof",
+                config_sha256="a" * 64,
+            ),
+        ),
+    )
+    write_ledger(
+        run_root / LEDGER_ARTIFACT_NAME,
+        create_ledger(spec, clock=lambda: REVIEWED_AT),
+    )
+    proofs = tuple(
+        build_subset_proof_artifact(run_root, page_index) for page_index in selected
+    )
+    context = run_root / "context" / "p0001.ocr.json"
+    context.parent.mkdir(parents=True)
+    context.write_text('{"context":"v1"}', encoding="utf-8")
+    dependency = ScopedArtifactDependency(
+        consumer_page_index=1,
+        consumer_stage=BookStage.TRANSLATE,
+        dependency=ConsumedArtifactDependency(
+            prerequisite_page_index=0,
+            required_stage=BookStage.OCR,
+            artifact_path=context.relative_to(run_root).as_posix(),
+            artifact_sha256=hashlib.sha256(context.read_bytes()).hexdigest(),
+        ),
+    )
+    scope = build_subset_scope(
+        document_id=document_id,
+        page_indexes=selected,
+        finalizer_config_sha256="f" * 64,
+        proofs=proofs,
+        consumed_dependencies=(),
+    )
+    same = build_subset_scope(
+        document_id=document_id,
+        page_indexes=selected,
+        finalizer_config_sha256="f" * 64,
+        proofs=proofs,
+        consumed_dependencies=(),
+    )
+
+    assert subset_scope_id(scope) == subset_scope_id(same)
+    changed_evidence_proof = proofs[0].model_copy(
+        update={"page_evidence_sha256": "d" * 64}
+    )
+    changed_evidence_scope = build_subset_scope(
+        document_id=document_id,
+        page_indexes=selected,
+        finalizer_config_sha256="f" * 64,
+        proofs=(changed_evidence_proof, proofs[1]),
+    )
+    changed_reference_proof = proofs[0].model_copy(
+        update={"source_reference_pdf_sha256": "c" * 64}
+    )
+    changed_reference_scope = build_subset_scope(
+        document_id=document_id,
+        page_indexes=selected,
+        finalizer_config_sha256="f" * 64,
+        proofs=(changed_reference_proof, proofs[1]),
+    )
+    assert subset_scope_id(changed_evidence_scope) != subset_scope_id(scope)
+    assert subset_scope_id(changed_reference_scope) != subset_scope_id(scope)
+    artifact = finalize_subset(
+        source_pdf,
+        run_root,
+        scope=scope,
+        decision=decision(document_id, selected),
+    )
+    assert artifact.status == "pass"
+    paths = subset_artifact_paths(run_root, scope)
+    assert len(PdfReader(paths.translated_pdf, strict=True).pages) == 2
+    assert paths.manifest_json.is_file()
+    assert paths.audit_json.is_file()
+    assert paths.report_json.is_file()
+    changed_dependency = dependency.model_copy(
+        update={
+            "dependency": dependency.dependency.model_copy(
+                update={"artifact_sha256": "e" * 64}
+            )
+        }
+    )
+    changed_scope = build_subset_scope(
+        document_id=document_id,
+        page_indexes=selected,
+        finalizer_config_sha256="f" * 64,
+        proofs=proofs,
+        consumed_dependencies=(changed_dependency,),
+    )
+    assert subset_scope_id(changed_scope) != subset_scope_id(scope)
+    ledger = read_ledger(run_root / LEDGER_ARTIFACT_NAME)
+    pages = list(ledger.pages)
+    proof_path = book_page_dir(run_root, 1) / "proof.pdf"
+    consumed_entry = StageEntry(
+        stage=BookStage.PROOF,
+        state=StageState.COMPLETE,
+        attempts=1,
+        updated_at=ledger.updated_at,
+        input_identity="b" * 64,
+        config_identity="c" * 64,
+        output_artifact=proof_path.relative_to(run_root).as_posix(),
+        output_sha256=hashlib.sha256(proof_path.read_bytes()).hexdigest(),
+        consumed_dependencies=(dependency.dependency,),
+    )
+    pages[1] = PageLedger(page_index=1, stages=(consumed_entry,))
+    write_ledger(
+        run_root / LEDGER_ARTIFACT_NAME,
+        ledger.model_copy(update={"pages": tuple(pages)}),
+    )
+    with pytest.raises(ValueError, match="every exact persisted"):
+        finalize_subset(
+            source_pdf,
+            run_root,
+            scope=scope,
+            decision=decision(document_id, selected),
         )

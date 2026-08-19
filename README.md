@@ -28,7 +28,8 @@ changing the document.
 - resumes content-addressed runs without repeating completed or billable work;
 - audits Japanese residue, geometry, readability, searchability, and unintended
   raster changes; and
-- provides a loopback-only browser workspace for setup, progress, and review.
+- provides a loopback-only browser workspace for setup, progress, strict repair
+  review, finalization, and immutable acceptance.
 
 ## Current evidence boundary
 
@@ -62,9 +63,12 @@ Metal/MPS support, ROCm, or CUDA.
 
 PDF inspection, rendering, deterministic cleanup, assembly, and most audits are
 local. Translation sends extracted text to the configured OpenRouter route.
-Optional vision correction sends only bounded source/diagram crops after an
-explicit configuration decision; it never sends an entire PDF or full page.
-This project is therefore **local-first, not fully offline**.
+Optional vision correction sends bounded source/diagram crops only after an
+explicit document setting. A single-page upload path exists behind both that
+permission and an exact passing benchmark gate; no current full-page candidate
+passed, so normal repair remains crop-only. The tool never sends an entire PDF
+or a multi-page image payload. This project is therefore **local-first, not
+fully offline**.
 
 ## Important OCR license notice
 
@@ -129,6 +133,18 @@ resets only work classified as retryable or invalidated before dispatch, so old
 failures do not remain presented as current work.
 Context-fit failures name the exact output-token ceiling that can fit the
 configured model window.
+
+The **Evidence workbench** shows the canonical finding queue, synchronized
+source/proof evidence, inert repair proposals, exact reruns, provider receipts,
+and measured costs. Text or layout changes are written only through the strict
+review services. A PDF is labelled accepted and downloadable only after a
+current finalization pass and an immutable human acceptance transaction.
+Accepted runs reject every upstream mutation. An external copy is a separate,
+explicitly acknowledged, hash-verified export of that accepted PDF.
+When the final checks pass, the top of the workspace shows only three decision
+controls: **Open final PDF**, **Retry**, and **Looks good**. **Looks good**
+records the local OS account, accepts the exact displayed snapshot, and locks
+the run. It does not require a separate reviewer-name or comment form.
 
 ### Configure OpenRouter
 

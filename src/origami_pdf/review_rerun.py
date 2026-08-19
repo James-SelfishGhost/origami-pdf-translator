@@ -35,7 +35,13 @@ from typing import Annotated, Literal
 
 from pydantic import Field, ValidationError, field_validator, model_validator
 
-from .book_workflow import BookPagePaths, RenderBookPageProof, book_page_paths
+from .book_workflow import (
+    BookPagePaths,
+    BookVisionCorrectiveStageArtifact,
+    RenderBookPageProof,
+    RepairConfig,
+    book_page_paths,
+)
 from .full_book import (
     LEDGER_ARTIFACT_NAME,
     BookStage,
@@ -73,7 +79,14 @@ from .review_queue import (
     write_review_queue,
 )
 from .run import sha256_file
-from .run_request import read_run_request, run_request_path
+from .run_request import RunRequestError, read_run_request, run_request_path
+from .translation.corrective_vision import (
+    VISION_CORRECTIVE_QUEUE_NAME,
+    VisionCorrectiveConfig,
+    VisionCorrectiveReport,
+    read_vision_corrective_queue,
+    run_vision_corrective_stage,
+)
 from .translation.glossary import GlossaryArtifact
 from .translation.openrouter import (
     MAX_OUTPUT_TOKENS,
@@ -90,16 +103,17 @@ BOOK_DECISION_RELATIVE_PATH = "full-book/book.decision.json"
 GLOSSARY_RELATIVE_PATH = "glossary/accepted.json"
 SOURCE_PDF_NAME = "source.pdf"
 
-#: A rerun record identity is versioned so a future identity rule can never
-#: silently reinterpret a record written under this one.
-RERUN_ID_VERSION = "origami-page-rerun:v1"
+#: Rerun identity v2 includes initiator and repair provenance, so a legacy human
+#: request can never collide with an automated repair transition.
+RERUN_ID_VERSION = "origami-page-rerun:v2"
 
 MAX_RERUN_REQUEST_BYTES = 256 * 1024
 MAX_RERUN_RECORD_BYTES = 4 * 1024 * 1024
 MAX_TEXT_REVIEW_CONFIG_BYTES = 64 * 1024
 MAX_GLOSSARY_BYTES = 16 * 1024 * 1024
-MAX_DECLARED_INPUTS = 32
+MAX_DECLARED_INPUTS = 64
 MAX_PROMOTED_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_VISION_OBSERVATIONS = 64
 
 RelativePath = Annotated[str, Field(min_length=1)]
 
@@ -152,12 +166,15 @@ class ReviewRerunBusy(ReviewRerunError):
 class ReviewRerunAction(StrEnum):
     """One explicitly requested unit of one-page rerun work."""
 
-    #: Apply the persisted human `TranslationRevisionFile` deterministically.
     APPLY_REVISION = "apply_revision"
-    #: Re-run semantic model review, revisions, and the scorecard.
     REVIEW = "review"
-    #: Re-run cleanup, typesetting, the page proof, and its audit.
+    VISION_CORRECT = "vision_correct"
+    APPLY_BOOK_DECISION = "apply_book_decision"
     PROOF = "proof"
+
+
+type ReviewRerunInitiator = Literal["human", "repair_session"]
+type ReviewRerunVisionKind = Literal["crop", "full_page"]
 
 
 class ReviewRerunState(StrEnum):
@@ -169,24 +186,39 @@ class ReviewRerunState(StrEnum):
     FAILED = "failed"
 
 
-#: The one order requested actions may run in. A request lists a subset of this
-#: sequence, in this order, so a rerun can never chain work backwards.
-ACTION_ORDER: tuple[ReviewRerunAction, ...] = (
-    ReviewRerunAction.APPLY_REVISION,
-    ReviewRerunAction.REVIEW,
-    ReviewRerunAction.PROOF,
+# Human requests retain every v1 sequence. Automated repair is deliberately a
+# closed allowlist: its provenance does not grant an arbitrary stage scheduler.
+HUMAN_ACTION_SEQUENCES = frozenset(
+    {
+        (ReviewRerunAction.APPLY_REVISION,),
+        (ReviewRerunAction.REVIEW,),
+        (ReviewRerunAction.PROOF,),
+        (ReviewRerunAction.APPLY_REVISION, ReviewRerunAction.PROOF),
+        (ReviewRerunAction.REVIEW, ReviewRerunAction.PROOF),
+    }
 )
-_ACTION_POSITION = {action: index for index, action in enumerate(ACTION_ORDER)}
-#: Both of these settle the same reviewed translation, so requesting them
-#: together would make one silently discard the other's output.
-_EXCLUSIVE_ACTIONS = frozenset(
-    {ReviewRerunAction.APPLY_REVISION, ReviewRerunAction.REVIEW}
+REPAIR_ACTION_SEQUENCES = frozenset(
+    {
+        (
+            ReviewRerunAction.APPLY_REVISION,
+            ReviewRerunAction.REVIEW,
+            ReviewRerunAction.PROOF,
+        ),
+        (ReviewRerunAction.APPLY_BOOK_DECISION, ReviewRerunAction.PROOF),
+        (
+            ReviewRerunAction.VISION_CORRECT,
+            ReviewRerunAction.REVIEW,
+            ReviewRerunAction.PROOF,
+        ),
+        (
+            ReviewRerunAction.VISION_CORRECT,
+            ReviewRerunAction.REVIEW,
+            ReviewRerunAction.APPLY_REVISION,
+            ReviewRerunAction.PROOF,
+        ),
+    }
 )
-_ACTION_STAGE: Mapping[ReviewRerunAction, BookStage] = {
-    ReviewRerunAction.APPLY_REVISION: BookStage.REVISE,
-    ReviewRerunAction.REVIEW: BookStage.REVISE,
-    ReviewRerunAction.PROOF: BookStage.PROOF,
-}
+ACTION_ORDER: tuple[ReviewRerunAction, ...] = tuple(ReviewRerunAction)
 _SETTLED_STATES: Mapping[StageState, ReviewRerunState] = {
     StageState.COMPLETE: ReviewRerunState.COMPLETE,
     StageState.NEEDS_REVIEW: ReviewRerunState.NEEDS_REVIEW,
@@ -226,7 +258,7 @@ class TextReviewConfig(StrictModel):
 
 
 class ReviewRerunArtifact(StrictModel):
-    """One run-relative artifact and the digest it carried, or None when absent."""
+    """One run-relative artifact and its observed digest, including absence."""
 
     artifact: RelativePath
     sha256: Sha256 | None = None
@@ -237,8 +269,74 @@ class ReviewRerunArtifact(StrictModel):
         return normalize_relative_path(value)
 
 
-class ReviewRerunRequest(StrictModel):
-    """One reviewer's bounded, digest-pinned request to rerun exactly one page."""
+class ReviewRerunPinnedArtifact(StrictModel):
+    """One existing run-relative artifact bound to its exact bytes."""
+
+    artifact: RelativePath
+    sha256: Sha256
+
+    @field_validator("artifact")
+    @classmethod
+    def artifact_is_relative(cls, value: str) -> str:
+        return normalize_relative_path(value)
+
+
+class ReviewRerunVisionObservation(StrictModel):
+    """A crop or full-page input and the exact observation produced from it."""
+
+    kind: ReviewRerunVisionKind
+    input: ReviewRerunPinnedArtifact
+    output: ReviewRerunPinnedArtifact
+
+    @model_validator(mode="after")
+    def artifacts_are_distinct(self) -> ReviewRerunVisionObservation:
+        if self.input.artifact == self.output.artifact:
+            raise ValueError("vision input and observation output must be distinct")
+        return self
+
+
+class ReviewRerunVisionExecution(StrictModel):
+    """Generic adapter result for crop or full-page observation producers."""
+
+    status: StageOutcomeStatus
+    output_artifact: ReviewRerunPinnedArtifact
+    observations: Annotated[
+        tuple[ReviewRerunVisionObservation, ...],
+        Field(min_length=1, max_length=MAX_VISION_OBSERVATIONS),
+    ]
+    detail: NonEmptyString | None = None
+
+    @model_validator(mode="after")
+    def detail_matches_status(self) -> ReviewRerunVisionExecution:
+        if self.status is StageOutcomeStatus.COMPLETE and self.detail is not None:
+            raise ValueError("complete vision execution cannot carry failure detail")
+        if self.status is not StageOutcomeStatus.COMPLETE and self.detail is None:
+            raise ValueError("unsettled vision execution requires exact detail")
+        return self
+
+
+class ReviewRerunInvalidation(StrictModel):
+    """One superseded downstream artifact preserved outside its canonical path."""
+
+    action: ReviewRerunAction
+    stage: BookStage
+    artifact: ReviewRerunPinnedArtifact
+    preserved_as: ReviewRerunPinnedArtifact
+    reason: NonEmptyString
+
+    @model_validator(mode="after")
+    def preserved_bytes_match(self) -> ReviewRerunInvalidation:
+        if self.artifact.artifact == self.preserved_as.artifact:
+            raise ValueError(
+                "an invalidated artifact must move out of its canonical path"
+            )
+        if self.artifact.sha256 != self.preserved_as.sha256:
+            raise ValueError("an invalidated artifact must preserve its exact bytes")
+        return self
+
+
+class _ReviewRerunRequestV1(StrictModel):
+    """The exact legacy request shape, accepted only by the migration reader."""
 
     schema_version: Literal[1] = 1
     page_index: Annotated[int, Field(ge=0)]
@@ -247,7 +345,46 @@ class ReviewRerunRequest(StrictModel):
     requested_at: datetime
     actions: Annotated[
         tuple[ReviewRerunAction, ...],
-        Field(min_length=1, max_length=len(ACTION_ORDER)),
+        Field(min_length=1, max_length=3),
+    ]
+    expected_queue_sha256: Sha256
+    expected_ledger_sha256: Sha256
+    expected_inputs: Annotated[
+        tuple[ReviewRerunArtifact, ...],
+        Field(min_length=1, max_length=32),
+    ]
+
+    @field_validator("requested_at")
+    @classmethod
+    def timestamp_is_aware(cls, value: datetime) -> datetime:
+        return aware_timestamp(value)
+
+    @model_validator(mode="after")
+    def legacy_request_is_exact(self) -> _ReviewRerunRequestV1:
+        if not self.reviewer.strip() or not self.reason.strip():
+            raise ValueError("reviewer and reason must not be blank")
+        if self.actions not in HUMAN_ACTION_SEQUENCES:
+            raise ValueError("v1 supports only the original human rerun sequences")
+        artifacts = [entry.artifact for entry in self.expected_inputs]
+        if len(artifacts) != len(set(artifacts)):
+            raise ValueError("expected_inputs must name each artifact exactly once")
+        return self
+
+
+class ReviewRerunRequest(StrictModel):
+    """A v2 digest-pinned request to rerun exactly one page."""
+
+    schema_version: Literal[2] = 2
+    initiator: ReviewRerunInitiator
+    repair_session: ReviewRerunPinnedArtifact | None = None
+    proposal: ReviewRerunPinnedArtifact | None = None
+    page_index: Annotated[int, Field(ge=0)]
+    reviewer: NonEmptyString
+    reason: NonEmptyString
+    requested_at: datetime
+    actions: Annotated[
+        tuple[ReviewRerunAction, ...],
+        Field(min_length=1, max_length=5),
     ]
     expected_queue_sha256: Sha256
     expected_ledger_sha256: Sha256
@@ -263,21 +400,29 @@ class ReviewRerunRequest(StrictModel):
 
     @model_validator(mode="after")
     def request_is_exact(self) -> ReviewRerunRequest:
-        if not self.reviewer.strip():
-            raise ValueError("reviewer must not be blank")
-        if not self.reason.strip():
-            raise ValueError("reason must not be blank")
-        positions = [_ACTION_POSITION[action] for action in self.actions]
-        if positions != sorted(set(positions)):
-            raise ValueError(
-                "actions must be unique and listed in canonical rerun order: "
-                + ", ".join(action.value for action in ACTION_ORDER)
-            )
-        if _EXCLUSIVE_ACTIONS.issubset(self.actions):
-            raise ValueError(
-                "apply_revision and review both settle the reviewed translation; "
-                "request exactly one of them"
-            )
+        if not self.reviewer.strip() or not self.reason.strip():
+            raise ValueError("reviewer and reason must not be blank")
+        actions = tuple(self.actions)
+        if self.initiator == "human":
+            if self.repair_session is not None or self.proposal is not None:
+                raise ValueError("human reruns cannot claim repair provenance")
+            if actions not in HUMAN_ACTION_SEQUENCES:
+                raise ValueError(
+                    "human reruns support only the original action sequences"
+                )
+        else:
+            if self.repair_session is None or self.proposal is None:
+                raise ValueError(
+                    "repair-session reruns require exact session and proposal artifacts"
+                )
+            if self.repair_session.artifact == self.proposal.artifact:
+                raise ValueError(
+                    "repair session and proposal artifacts must be distinct"
+                )
+            if actions not in REPAIR_ACTION_SEQUENCES:
+                raise ValueError(
+                    "repair-session rerun actions are not an allowed sequence"
+                )
         artifacts = [entry.artifact for entry in self.expected_inputs]
         if len(artifacts) != len(set(artifacts)):
             raise ValueError("expected_inputs must name each artifact exactly once")
@@ -295,6 +440,11 @@ class ReviewRerunActionRecord(StrictModel):
     attempts: Annotated[int, Field(ge=1)]
     before: tuple[ReviewRerunArtifact, ...]
     after: tuple[ReviewRerunArtifact, ...] = ()
+    invalidations: tuple[ReviewRerunInvalidation, ...] = ()
+    vision_observations: Annotated[
+        tuple[ReviewRerunVisionObservation, ...],
+        Field(max_length=MAX_VISION_OBSERVATIONS),
+    ] = ()
     detail: NonEmptyString | None = None
 
     @field_validator("started_at", "updated_at")
@@ -321,15 +471,44 @@ class ReviewRerunActionRecord(StrictModel):
             entry.artifact for entry in self.after
         ]:
             raise ValueError("before and after evidence must describe one artifact set")
+        if self.vision_observations and self.action is not (
+            ReviewRerunAction.VISION_CORRECT
+        ):
+            raise ValueError("only vision_correct may produce vision observations")
+        invalidated = [item.artifact.artifact for item in self.invalidations]
+        if len(invalidated) != len(set(invalidated)):
+            raise ValueError("an action may invalidate each downstream artifact once")
         return self
 
 
-class ReviewRerunRecord(StrictModel):
-    """The versioned, restart-visible record of exactly one page rerun."""
+def _stage_for_action(
+    initiator: ReviewRerunInitiator,
+    actions: Sequence[ReviewRerunAction],
+    position: int,
+) -> BookStage:
+    action = actions[position]
+    if action is ReviewRerunAction.PROOF:
+        return BookStage.PROOF
+    if action is ReviewRerunAction.APPLY_BOOK_DECISION:
+        return BookStage.PROOF
+    if action is ReviewRerunAction.VISION_CORRECT:
+        return BookStage.VISION_CORRECT
+    if initiator == "repair_session" and actions[0] is (
+        ReviewRerunAction.VISION_CORRECT
+    ):
+        return BookStage.VISION_CORRECT
+    return BookStage.REVISE
 
-    schema_version: Literal[1] = 1
+
+class ReviewRerunRecord(StrictModel):
+    """The v2, restart-visible record of exactly one page rerun."""
+
+    schema_version: Literal[2] = 2
     rerun_id: Sha256
     document_id: Sha256
+    initiator: ReviewRerunInitiator = "human"
+    repair_session: ReviewRerunPinnedArtifact | None = None
+    proposal: ReviewRerunPinnedArtifact | None = None
     page_index: Annotated[int, Field(ge=0)]
     reviewer: NonEmptyString
     reason: NonEmptyString
@@ -344,10 +523,11 @@ class ReviewRerunRecord(StrictModel):
     ]
     requested_actions: Annotated[
         tuple[ReviewRerunAction, ...],
-        Field(min_length=1, max_length=len(ACTION_ORDER)),
+        Field(min_length=1, max_length=5),
     ]
     state: ReviewRerunState
     actions: tuple[ReviewRerunActionRecord, ...] = ()
+    invalidations: tuple[ReviewRerunInvalidation, ...] = ()
     queue_sha256: Sha256 | None = None
     queue_error: NonEmptyString | None = None
     detail: NonEmptyString | None = None
@@ -359,17 +539,28 @@ class ReviewRerunRecord(StrictModel):
 
     @model_validator(mode="after")
     def record_is_consistent(self) -> ReviewRerunRecord:
-        if not self.reviewer.strip():
-            raise ValueError("reviewer must not be blank")
-        if not self.reason.strip():
-            raise ValueError("reason must not be blank")
+        if not self.reviewer.strip() or not self.reason.strip():
+            raise ValueError("reviewer and reason must not be blank")
+        if self.initiator == "human":
+            if self.repair_session is not None or self.proposal is not None:
+                raise ValueError("human rerun records cannot claim repair provenance")
+            if tuple(self.requested_actions) not in HUMAN_ACTION_SEQUENCES:
+                raise ValueError("human rerun record has a repair-only sequence")
+        else:
+            if self.repair_session is None or self.proposal is None:
+                raise ValueError("repair rerun record lacks exact provenance")
+            if tuple(self.requested_actions) not in REPAIR_ACTION_SEQUENCES:
+                raise ValueError("repair rerun record has an unsupported sequence")
         if self.updated_at < self.started_at:
             raise ValueError("a rerun cannot settle before it started")
         performed = [record.action for record in self.actions]
         if performed != list(self.requested_actions[: len(performed)]):
             raise ValueError("recorded actions must follow the requested action order")
-        for record in self.actions:
-            if _ACTION_STAGE[record.action] is not record.stage:
+        for position, record in enumerate(self.actions):
+            expected_stage = _stage_for_action(
+                self.initiator, self.requested_actions, position
+            )
+            if expected_stage is not record.stage:
                 raise ValueError(
                     f"action {record.action.value} does not settle stage "
                     f"{record.stage.value}"
@@ -385,9 +576,20 @@ class ReviewRerunRecord(StrictModel):
             if state is ReviewRerunState.RUNNING:
                 raise ValueError("only the newest action may still be running")
         if self.state is not _aggregate_state(
-            self.requested_actions, tuple(self.actions)
+            self.requested_actions,
+            tuple(self.actions),
+            initiator=self.initiator,
         ):
             raise ValueError("the rerun state must follow its recorded actions")
+        flattened = tuple(
+            invalidation
+            for action in self.actions
+            for invalidation in action.invalidations
+        )
+        if self.invalidations != flattened:
+            raise ValueError(
+                "record invalidations must exactly flatten action evidence"
+            )
         needs_detail = self.state in {
             ReviewRerunState.NEEDS_REVIEW,
             ReviewRerunState.FAILED,
@@ -399,17 +601,66 @@ class ReviewRerunRecord(StrictModel):
         return self
 
 
+class _ReviewRerunActionRecordV1(StrictModel):
+    action: ReviewRerunAction
+    stage: BookStage
+    state: ReviewRerunState
+    started_at: datetime
+    updated_at: datetime
+    attempts: Annotated[int, Field(ge=1)]
+    before: tuple[ReviewRerunArtifact, ...]
+    after: tuple[ReviewRerunArtifact, ...] = ()
+    detail: NonEmptyString | None = None
+
+
+class _ReviewRerunRecordV1(StrictModel):
+    """The exact v1 record shape, read only for equivalent human projection."""
+
+    schema_version: Literal[1] = 1
+    rerun_id: Sha256
+    document_id: Sha256
+    page_index: Annotated[int, Field(ge=0)]
+    reviewer: NonEmptyString
+    reason: NonEmptyString
+    requested_at: datetime
+    started_at: datetime
+    updated_at: datetime
+    expected_queue_sha256: Sha256
+    expected_ledger_sha256: Sha256
+    inputs: Annotated[
+        tuple[ReviewRerunArtifact, ...],
+        Field(min_length=1, max_length=32),
+    ]
+    requested_actions: Annotated[
+        tuple[ReviewRerunAction, ...],
+        Field(min_length=1, max_length=3),
+    ]
+    state: ReviewRerunState
+    actions: tuple[_ReviewRerunActionRecordV1, ...] = ()
+    queue_sha256: Sha256 | None = None
+    queue_error: NonEmptyString | None = None
+    detail: NonEmptyString | None = None
+
+    @model_validator(mode="after")
+    def legacy_record_is_human(self) -> _ReviewRerunRecordV1:
+        if tuple(self.requested_actions) not in HUMAN_ACTION_SEQUENCES:
+            raise ValueError("v1 records support only original human sequences")
+        return self
+
+
 def _aggregate_state(
     requested: Sequence[ReviewRerunAction],
     performed: Sequence[ReviewRerunActionRecord],
+    *,
+    initiator: ReviewRerunInitiator = "human",
 ) -> ReviewRerunState:
-    """Return the one rerun state a settled action sequence implies."""
-
     states = [record.state for record in performed]
     if ReviewRerunState.FAILED in states:
         return ReviewRerunState.FAILED
     if ReviewRerunState.RUNNING in states or len(performed) < len(requested):
         return ReviewRerunState.RUNNING
+    if initiator == "repair_session":
+        return performed[-1].state
     if ReviewRerunState.NEEDS_REVIEW in states:
         return ReviewRerunState.NEEDS_REVIEW
     return ReviewRerunState.COMPLETE
@@ -442,15 +693,85 @@ def review_rerun_staging_dir(run_root: str | Path, page_index: int) -> Path:
     return review_rerun_dir(run_root) / f"p{page_index + 1:04d}" / "semantic-review"
 
 
+def _decode_json_object(payload: bytes, *, label: str) -> Mapping[str, object]:
+    try:
+        document = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label} must be one JSON object: {error}") from error
+    if not isinstance(document, Mapping):
+        raise TypeError(f"{label} must be one JSON object")
+    return document
+
+
+def _migrate_request_document(document: Mapping[str, object]) -> ReviewRerunRequest:
+    version = document.get("schema_version", 1)
+    if version == 2:
+        return ReviewRerunRequest.model_validate_json(json.dumps(document))
+    if version != 1:
+        return ReviewRerunRequest.model_validate_json(json.dumps(document))
+    legacy = _ReviewRerunRequestV1.model_validate_json(json.dumps(document))
+    migrated = legacy.model_dump(mode="json")
+    migrated.update(
+        {
+            "schema_version": 2,
+            "initiator": "human",
+            "repair_session": None,
+            "proposal": None,
+        }
+    )
+    return ReviewRerunRequest.model_validate_json(json.dumps(migrated))
+
+
+def _migrate_record_document(document: Mapping[str, object]) -> ReviewRerunRecord:
+    version = document.get("schema_version", 1)
+    if version == 2:
+        return ReviewRerunRecord.model_validate_json(json.dumps(document))
+    if version != 1:
+        return ReviewRerunRecord.model_validate_json(json.dumps(document))
+    legacy = _ReviewRerunRecordV1.model_validate_json(json.dumps(document))
+    migrated = legacy.model_dump(mode="json")
+    migrated.update(
+        {
+            "schema_version": 2,
+            "initiator": "human",
+            "repair_session": None,
+            "proposal": None,
+            "invalidations": [],
+            "actions": [
+                {
+                    **action.model_dump(mode="json"),
+                    "invalidations": [],
+                    "vision_observations": [],
+                }
+                for action in legacy.actions
+            ],
+        }
+    )
+    return ReviewRerunRecord.model_validate_json(json.dumps(migrated))
+
+
+def read_review_rerun_request(path: str | Path) -> ReviewRerunRequest:
+    """Read and explicitly migrate one bounded v1 or v2 rerun request."""
+
+    artifact = Path(path)
+    with artifact.open("rb") as stream:
+        payload = stream.read(MAX_RERUN_REQUEST_BYTES + 1)
+    if len(payload) > MAX_RERUN_REQUEST_BYTES:
+        raise ValueError(f"rerun request exceeds {MAX_RERUN_REQUEST_BYTES} bytes")
+    return _migrate_request_document(
+        _decode_json_object(payload, label="rerun request")
+    )
+
+
 def read_review_rerun_record(path: str | Path) -> ReviewRerunRecord:
-    """Read one bounded, strictly validated persisted rerun record."""
+    """Read and explicitly migrate one bounded v1 or v2 rerun record."""
 
     artifact = Path(path)
     with artifact.open("rb") as stream:
         payload = stream.read(MAX_RERUN_RECORD_BYTES + 1)
     if len(payload) > MAX_RERUN_RECORD_BYTES:
         raise ValueError(f"rerun record exceeds {MAX_RERUN_RECORD_BYTES} bytes")
-    return ReviewRerunRecord.model_validate_json(payload)
+    return _migrate_record_document(_decode_json_object(payload, label="rerun record"))
 
 
 # --------------------------------------------------------------------------- #
@@ -518,17 +839,49 @@ def _neighbor_ocr_paths(root: Path, page_index: int, page_count: int) -> list[Pa
 
 
 def _action_input_paths(
-    root: Path, paths: BookPagePaths, action: ReviewRerunAction, page_count: int
+    root: Path,
+    paths: BookPagePaths,
+    actions: Sequence[ReviewRerunAction],
+    position: int,
+    page_count: int,
+    *,
+    initiator: ReviewRerunInitiator,
 ) -> list[Path]:
+    action = actions[position]
     if action is ReviewRerunAction.APPLY_REVISION:
         return [paths.translation_json, paths.revision_json]
+    if action is ReviewRerunAction.APPLY_BOOK_DECISION:
+        return [root / PurePosixPath(BOOK_DECISION_RELATIVE_PATH)]
     if action is ReviewRerunAction.REVIEW:
+        translation = (
+            paths.reviewed_translation_json
+            if initiator == "repair_session"
+            else paths.translation_json
+        )
+        evidence = (
+            [paths.vision_corrective_report_json]
+            if initiator == "repair_session"
+            and actions[0] is ReviewRerunAction.VISION_CORRECT
+            else []
+        )
         return [
             paths.ocr_json,
-            paths.translation_json,
+            translation,
+            *evidence,
             *_neighbor_ocr_paths(root, paths.page_index, page_count),
             root / PurePosixPath(GLOSSARY_RELATIVE_PATH),
             root / PurePosixPath(TEXT_REVIEW_CONFIG_RELATIVE_PATH),
+        ]
+    if action is ReviewRerunAction.VISION_CORRECT:
+        return [
+            run_request_path(root),
+            _source_image_path(paths),
+            paths.ocr_json,
+            paths.reviewed_translation_json,
+            paths.scorecard_json,
+            paths.vision_corrective_dir / VISION_CORRECTIVE_QUEUE_NAME,
+            paths.vision_corrective_report_json,
+            paths.vision_corrective_stage_json,
         ]
     return [
         root / SOURCE_PDF_NAME,
@@ -541,16 +894,35 @@ def _action_input_paths(
     ]
 
 
-def _action_output_paths(paths: BookPagePaths, action: ReviewRerunAction) -> list[Path]:
+def _action_output_paths(
+    paths: BookPagePaths,
+    action: ReviewRerunAction,
+    *,
+    bind_vision_stage: bool = False,
+) -> list[Path]:
     if action is ReviewRerunAction.APPLY_REVISION:
-        return [paths.reviewed_translation_json]
+        outputs = [paths.reviewed_translation_json]
+        if bind_vision_stage:
+            outputs.append(paths.vision_corrective_stage_json)
+        return outputs
     if action is ReviewRerunAction.REVIEW:
-        return [
+        outputs = [
             paths.review_json,
             paths.revision_json,
             paths.reviewed_translation_json,
             paths.scorecard_json,
         ]
+        if bind_vision_stage:
+            outputs.append(paths.vision_corrective_stage_json)
+        return outputs
+    if action is ReviewRerunAction.VISION_CORRECT:
+        return [
+            paths.vision_corrective_dir / VISION_CORRECTIVE_QUEUE_NAME,
+            paths.vision_corrective_report_json,
+            paths.vision_corrective_stage_json,
+        ]
+    if action is ReviewRerunAction.APPLY_BOOK_DECISION:
+        return [paths.run_root / PurePosixPath(BOOK_DECISION_RELATIVE_PATH)]
     return [paths.proof_evidence_json, paths.proof_artifact_json, paths.proof_pdf]
 
 
@@ -559,11 +931,20 @@ def _required_inputs(
     page_index: int,
     actions: Sequence[ReviewRerunAction],
     page_count: int,
+    *,
+    initiator: ReviewRerunInitiator,
 ) -> tuple[ReviewRerunArtifact, ...]:
     paths = book_page_paths(root, page_index)
     ordered: dict[str, Path] = {}
-    for action in actions:
-        for path in _action_input_paths(root, paths, action, page_count):
+    for position in range(len(actions)):
+        for path in _action_input_paths(
+            root,
+            paths,
+            actions,
+            position,
+            page_count,
+            initiator=initiator,
+        ):
             ordered.setdefault(_relative(root, path), path)
     return tuple(
         ReviewRerunArtifact(artifact=relative, sha256=_digest(root, path))
@@ -575,22 +956,29 @@ def page_rerun_inputs(
     run_dir: str | Path,
     page_index: int,
     actions: Sequence[ReviewRerunAction | str],
+    *,
+    initiator: ReviewRerunInitiator = "human",
 ) -> tuple[ReviewRerunArtifact, ...]:
-    """Return the exact artifact set a rerun request must pin, with its digests.
-
-    The set is derived only from the page index, the document page count, and
-    the requested actions, so a reviewer can compute it before asking. An
-    artifact that does not exist yet is reported with a null digest and must be
-    declared that way.
-    """
+    """Return the exact artifact set a v1-human or v2 rerun must pin."""
 
     root = _run_root(run_dir)
     ledger = _read_ledger(root)
     _require_page(ledger, page_index)
     requested = tuple(ReviewRerunAction(action) for action in actions)
-    if not requested:
-        raise ReviewRerunValidationError("at least one rerun action is required")
-    return _required_inputs(root, page_index, requested, ledger.spec.page_count)
+    allowed = (
+        HUMAN_ACTION_SEQUENCES if initiator == "human" else REPAIR_ACTION_SEQUENCES
+    )
+    if requested not in allowed:
+        raise ReviewRerunValidationError(
+            f"{initiator} rerun actions are not an allowed sequence"
+        )
+    return _required_inputs(
+        root,
+        page_index,
+        requested,
+        ledger.spec.page_count,
+        initiator=initiator,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -705,6 +1093,50 @@ def _read_book_decision(root: Path, document_id: str) -> BookDecisionFile | None
     return decision
 
 
+def _read_vision_config(
+    root: Path,
+    document_id: str,
+    *,
+    repair_adapter: bool = False,
+) -> tuple[VisionCorrectiveConfig | RepairConfig, bool]:
+    """Read the persisted run's exact vision route and document privacy choice."""
+
+    path = run_request_path(root)
+    if not path.is_file():
+        raise ReviewRerunUnavailable(
+            "vision_correct requires the persisted run request; no provider, model, "
+            "privacy, or price setting is inferred",
+            missing=_relative(root, path),
+        )
+    try:
+        request = read_run_request(path)
+    except (OSError, ValueError, ValidationError, RunRequestError) as error:
+        raise ReviewRerunValidationError(
+            f"the persisted run request cannot configure vision safely: {error}"
+        ) from error
+    if request.document_id != document_id:
+        raise ReviewRerunValidationError(
+            "the persisted run request belongs to another document"
+        )
+    repair = request.workflow.repair
+    if repair_adapter and repair is not None and repair.enabled:
+        config: VisionCorrectiveConfig | RepairConfig = repair
+    else:
+        corrective = request.workflow.vision_corrective
+        if corrective is None:
+            raise ReviewRerunUnavailable(
+                "vision_correct is not explicitly configured in the persisted run request",
+                missing=_relative(root, path),
+            )
+        config = corrective
+    if not request.privacy.allows_crops:
+        raise ReviewRerunUnavailable(
+            "the persisted run request does not permit crop vision uploads",
+            missing=_relative(root, path),
+        )
+    return config, request.privacy.allows_full_pages
+
+
 # --------------------------------------------------------------------------- #
 # Request validation
 # --------------------------------------------------------------------------- #
@@ -724,7 +1156,8 @@ def _parse_request(request: Mapping[str, object]) -> ReviewRerunRequest:
             f"the rerun request exceeds {MAX_RERUN_REQUEST_BYTES} bytes"
         )
     try:
-        return ReviewRerunRequest.model_validate_json(encoded)
+        document = _decode_json_object(encoded.encode("utf-8"), label="rerun request")
+        return _migrate_request_document(document)
     except (ValueError, ValidationError) as error:
         raise ReviewRerunValidationError(
             f"the rerun request failed strict schema validation: {error}"
@@ -741,8 +1174,19 @@ def _rerun_id(document_id: str, request: ReviewRerunRequest) -> str:
         "expected_ledger_sha256": request.expected_ledger_sha256,
         "expected_queue_sha256": request.expected_queue_sha256,
         "identity_version": RERUN_ID_VERSION,
+        "initiator": request.initiator,
         "page_index": request.page_index,
+        "proposal": (
+            None
+            if request.proposal is None
+            else [request.proposal.artifact, request.proposal.sha256]
+        ),
         "reason": request.reason,
+        "repair_session": (
+            None
+            if request.repair_session is None
+            else [request.repair_session.artifact, request.repair_session.sha256]
+        ),
         "requested_at": request.requested_at.isoformat(),
         "reviewer": request.reviewer,
     }
@@ -757,19 +1201,21 @@ def _rerun_id(document_id: str, request: ReviewRerunRequest) -> str:
 
 
 def _require_supported_run(ledger: FullBookLedger, request: ReviewRerunRequest) -> None:
-    if BookStage.VISION_CORRECT in ledger.spec.stages:
-        raise ReviewRerunValidationError(
-            "this run configures the crop-vision corrective stage, whose semantic "
-            "outputs supersede the canonical review artifacts; one-page rerun does "
-            "not support it"
-        )
-    for action in request.actions:
-        stage = _ACTION_STAGE[action]
+    for position, action in enumerate(request.actions):
+        stage = _stage_for_action(request.initiator, request.actions, position)
         if stage not in ledger.spec.stages:
             raise ReviewRerunValidationError(
                 f"action {action.value} settles stage {stage.value}, which this run "
                 "does not configure"
             )
+
+
+def _bound_artifact_conflict(
+    root: Path, binding: ReviewRerunPinnedArtifact
+) -> str | None:
+    path = root.joinpath(*PurePosixPath(binding.artifact).parts)
+    observed = _digest(root, path)
+    return None if observed == binding.sha256 else observed
 
 
 def _require_pinned_state(
@@ -798,6 +1244,12 @@ def _require_pinned_state(
     for entry in required:
         if declared[entry.artifact] != entry.sha256:
             conflicts[entry.artifact] = entry.sha256
+    for binding in (request.repair_session, request.proposal):
+        if binding is None:
+            continue
+        observed = _bound_artifact_conflict(root, binding)
+        if observed is not None:
+            conflicts[binding.artifact] = observed
     if conflicts:
         raise ReviewRerunConflict(conflicts, required=required)
 
@@ -937,9 +1389,384 @@ def _settle_stage(
     return updated, entry
 
 
+def _files_under(path: Path) -> tuple[Path, ...]:
+    if path.is_file():
+        return (path,)
+    if not path.is_dir():
+        return ()
+    return tuple(
+        sorted(candidate for candidate in path.rglob("*") if candidate.is_file())
+    )
+
+
+def _invalidation_sources(
+    paths: BookPagePaths,
+    stage: BookStage,
+) -> tuple[Path, ...]:
+    if stage is BookStage.VISION_CORRECT:
+        return _files_under(paths.vision_corrective_dir)
+    if stage is BookStage.PROOF:
+        return _files_under(paths.proof_dir)
+    return ()
+
+
+def _stages_to_invalidate(
+    ledger: FullBookLedger,
+    stage: BookStage,
+    action: ReviewRerunAction,
+) -> tuple[BookStage, ...]:
+    configured = tuple(ledger.spec.stages)
+    if action in {ReviewRerunAction.APPLY_BOOK_DECISION, ReviewRerunAction.PROOF}:
+        return (BookStage.PROOF,)
+    position = configured.index(stage)
+    return tuple(
+        candidate
+        for candidate in configured[position + 1 :]
+        if candidate in {BookStage.VISION_CORRECT, BookStage.PROOF}
+    )
+
+
+def _planned_invalidations(
+    root: Path,
+    paths: BookPagePaths,
+    *,
+    rerun_id: str,
+    action: ReviewRerunAction,
+    stage: BookStage,
+    action_position: int,
+    stages: Sequence[BookStage],
+) -> tuple[tuple[ReviewRerunInvalidation, Path, Path], ...]:
+    planned: list[tuple[ReviewRerunInvalidation, Path, Path]] = []
+    invalidation_root = (
+        review_rerun_dir(root)
+        / f"p{paths.page_index + 1:04d}"
+        / "invalidated"
+        / rerun_id
+        / f"{action_position + 1:02d}-{action.value}"
+    )
+    for downstream in stages:
+        for source in _invalidation_sources(paths, downstream):
+            relative = _relative(root, source)
+            digest = sha256_file(source)
+            destination = invalidation_root.joinpath(*PurePosixPath(relative).parts)
+            preserved = ReviewRerunPinnedArtifact(
+                artifact=_relative(root, destination),
+                sha256=digest,
+            )
+            planned.append(
+                (
+                    ReviewRerunInvalidation(
+                        action=action,
+                        stage=downstream,
+                        artifact=ReviewRerunPinnedArtifact(
+                            artifact=relative,
+                            sha256=digest,
+                        ),
+                        preserved_as=preserved,
+                        reason=(
+                            f"{action.value} superseded downstream "
+                            f"{downstream.value} evidence"
+                        ),
+                    ),
+                    source,
+                    destination,
+                )
+            )
+    return tuple(planned)
+
+
+def _apply_invalidations(
+    planned: Sequence[tuple[ReviewRerunInvalidation, Path, Path]],
+) -> None:
+    for invalidation, source, destination in planned:
+        if destination.exists():
+            raise ReviewRerunError(
+                "invalidation destination already exists: "
+                f"{invalidation.preserved_as.artifact}"
+            )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source.replace(destination)
+        if sha256_file(destination) != invalidation.preserved_as.sha256:
+            raise ReviewRerunError(
+                "invalidated artifact changed while being preserved: "
+                f"{invalidation.artifact.artifact}"
+            )
+
+
+def _reset_invalidated_stages(
+    root: Path,
+    ledger: FullBookLedger,
+    page_index: int,
+    stages: Sequence[BookStage],
+    now: datetime,
+) -> FullBookLedger:
+    updated = ledger
+    for stage in stages:
+        pending = StageEntry(
+            stage=stage,
+            state=StageState.PENDING,
+            attempts=0,
+            updated_at=max(now, updated.started_at),
+        )
+        updated = _with_entry(updated, page_index, pending, now)
+    if stages:
+        write_ledger(root / LEDGER_ARTIFACT_NAME, updated)
+    return updated
+
+
 # --------------------------------------------------------------------------- #
 # Action adapters
 # --------------------------------------------------------------------------- #
+
+
+def _pinned_artifact(
+    root: Path, path: Path, *, expected_sha256: str | None = None
+) -> ReviewRerunPinnedArtifact:
+    observed = _digest(root, path)
+    if observed is None:
+        raise ReviewRerunError(
+            f"required rerun artifact is absent: {_relative(root, path)}"
+        )
+    if expected_sha256 is not None and observed != expected_sha256:
+        raise ReviewRerunConflict(
+            {_relative(root, path): observed},
+            required=(_observed(root, path),),
+        )
+    return ReviewRerunPinnedArtifact(
+        artifact=_relative(root, path),
+        sha256=observed,
+    )
+
+
+def _confined_child(root: Path, parent: Path, relative: str) -> Path:
+    normalized = normalize_relative_path(relative)
+    candidate = parent.joinpath(*PurePosixPath(normalized).parts).resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_relative_to(
+        parent.resolve()
+    ):
+        raise ReviewRerunValidationError(
+            f"vision evidence escaped its persisted output directory: {relative}"
+        )
+    return candidate
+
+
+def _write_vision_stage_evidence(root: Path, paths: BookPagePaths) -> Path:
+    """Bind the fresh report to the exact semantic artifacts proof may consume."""
+
+    report = _pinned_artifact(root, paths.vision_corrective_report_json)
+    semantic = _pinned_artifact(root, paths.review_json)
+    revision = _pinned_artifact(root, paths.revision_json)
+    reviewed = _pinned_artifact(root, paths.reviewed_translation_json)
+    scorecard = _pinned_artifact(root, paths.scorecard_json)
+    stage = BookVisionCorrectiveStageArtifact(
+        document_id=TranslationArtifact.model_validate_json(
+            paths.reviewed_translation_json.read_text(encoding="utf-8")
+        ).document_id,
+        page_index=paths.page_index,
+        vision_report=report.artifact,
+        vision_report_sha256=report.sha256,
+        semantic_review=semantic.artifact,
+        semantic_review_sha256=semantic.sha256,
+        revision=revision.artifact,
+        revision_sha256=revision.sha256,
+        reviewed_translation=reviewed.artifact,
+        reviewed_translation_sha256=reviewed.sha256,
+        scorecard=scorecard.artifact,
+        scorecard_sha256=scorecard.sha256,
+        needs_review=sum(
+            result.needs_review
+            for result in TranslationArtifact.model_validate_json(
+                paths.reviewed_translation_json.read_text(encoding="utf-8")
+            ).result.results
+        ),
+    )
+    atomic_write_json(paths.vision_corrective_stage_json, stage)
+    return paths.vision_corrective_stage_json
+
+
+def _validate_generic_vision_execution(
+    root: Path,
+    execution: ReviewRerunVisionExecution,
+    *,
+    allow_full_pages: bool,
+) -> None:
+    if (
+        any(observation.kind == "full_page" for observation in execution.observations)
+        and not allow_full_pages
+    ):
+        raise ReviewRerunUnavailable(
+            "full-page observation requires persisted full-page upload permission",
+            missing=_relative(root, run_request_path(root)),
+        )
+    for binding in (
+        execution.output_artifact,
+        *(
+            artifact
+            for observation in execution.observations
+            for artifact in (observation.input, observation.output)
+        ),
+    ):
+        observed = _bound_artifact_conflict(root, binding)
+        if observed is not None:
+            raise ReviewRerunConflict({binding.artifact: observed})
+
+
+def _validate_crop_vision_report(
+    root: Path,
+    paths: BookPagePaths,
+    report: VisionCorrectiveReport,
+    config: VisionCorrectiveConfig,
+) -> tuple[ReviewRerunVisionObservation, ...]:
+    report_path = paths.vision_corrective_report_json
+    persisted = VisionCorrectiveReport.model_validate_json(
+        report_path.read_text(encoding="utf-8")
+    )
+    if persisted != report:
+        raise ReviewRerunError(
+            "the vision adapter result differs from its persisted report"
+        )
+    queue_path = _confined_child(root, paths.vision_corrective_dir, report.queue_path)
+    queue = read_vision_corrective_queue(queue_path)
+    _pinned_artifact(root, queue_path, expected_sha256=report.queue_sha256)
+    current = {
+        "source_ocr_sha256": sha256_file(paths.ocr_json),
+        "source_image_sha256": sha256_file(_source_image_path(paths)),
+        "reviewed_translation_sha256": sha256_file(paths.reviewed_translation_json),
+        "scorecard_sha256": sha256_file(paths.scorecard_json),
+    }
+    mismatches = {
+        name: value for name, value in current.items() if getattr(queue, name) != value
+    }
+    if (
+        queue.document_id
+        != TranslationArtifact.model_validate_json(
+            paths.reviewed_translation_json.read_text(encoding="utf-8")
+        ).document_id
+        or queue.page_index != paths.page_index
+        or queue.request_sha256 != report.request_sha256
+        or queue.candidate != config.candidate
+        or queue.fallback_candidate != config.fallback_candidate
+        or queue.zdr != config.zdr
+        or queue.max_output_tokens != config.max_output_tokens
+        or queue.prompt_version != config.prompt_version
+    ):
+        mismatches["vision_config_or_identity"] = report.request_sha256
+    if mismatches:
+        raise ReviewRerunConflict(
+            {
+                _relative(root, queue_path): sha256_file(queue_path),
+                **{name: value for name, value in mismatches.items()},
+            }
+        )
+    if not report.requested_region_ids:
+        return ()
+    if (
+        report.crop_manifest_path is None
+        or report.crop_manifest_sha256 is None
+        or report.benchmark_report_path is None
+        or report.benchmark_report_sha256 is None
+    ):
+        raise ReviewRerunError("non-empty crop vision lacks strict artifacts")
+    manifest_path = _confined_child(
+        root, paths.vision_corrective_dir, report.crop_manifest_path
+    )
+    benchmark_path = _confined_child(
+        root, paths.vision_corrective_dir, report.benchmark_report_path
+    )
+    _pinned_artifact(root, manifest_path, expected_sha256=report.crop_manifest_sha256)
+    output = _pinned_artifact(
+        root, benchmark_path, expected_sha256=report.benchmark_report_sha256
+    )
+    observations: list[ReviewRerunVisionObservation] = []
+    seen: set[str] = set()
+    for entry in queue.entries:
+        for relative, expected in (
+            (entry.confined_region_crop_path, entry.confined_region_crop_sha256),
+            (entry.adjacent_diagram_crop_path, entry.adjacent_diagram_crop_sha256),
+        ):
+            crop_path = _confined_child(root, paths.vision_corrective_dir, relative)
+            input_artifact = _pinned_artifact(root, crop_path, expected_sha256=expected)
+            if input_artifact.artifact in seen:
+                continue
+            seen.add(input_artifact.artifact)
+            observations.append(
+                ReviewRerunVisionObservation(
+                    kind="crop",
+                    input=input_artifact,
+                    output=output,
+                )
+            )
+    return tuple(observations)
+
+
+def _vision_correct(
+    root: Path,
+    paths: BookPagePaths,
+    *,
+    config: VisionCorrectiveConfig | RepairConfig,
+    allow_full_pages: bool,
+    correct_vision: Callable[..., object],
+) -> tuple[StageOutcome, tuple[ReviewRerunVisionObservation, ...]]:
+    report = correct_vision(
+        paths.ocr_json,
+        _source_image_path(paths),
+        paths.reviewed_translation_json,
+        paths.scorecard_json,
+        paths.vision_corrective_dir,
+        config=config,
+    )
+    if isinstance(report, ReviewRerunVisionExecution):
+        _validate_generic_vision_execution(
+            root,
+            report,
+            allow_full_pages=allow_full_pages,
+        )
+        stage_path = _write_vision_stage_evidence(root, paths)
+        return (
+            StageOutcome(
+                status=report.status,
+                output_artifact=_relative(root, stage_path),
+                detail=report.detail,
+            ),
+            report.observations,
+        )
+    if not isinstance(report, VisionCorrectiveReport):
+        raise ReviewRerunError("vision adapter returned an unsupported result")
+    if not isinstance(config, VisionCorrectiveConfig):
+        raise ReviewRerunError(
+            "repair vision adapters must return generic digest-bound execution evidence"
+        )
+    observations = _validate_crop_vision_report(root, paths, report, config)
+    stage_path = _write_vision_stage_evidence(root, paths)
+    if report.needs_review:
+        return (
+            StageOutcome(
+                status=StageOutcomeStatus.NEEDS_REVIEW,
+                output_artifact=_relative(root, stage_path),
+                detail=(f"{report.needs_review} vision decision(s) remain unresolved"),
+            ),
+            observations,
+        )
+    return (
+        StageOutcome(
+            status=StageOutcomeStatus.COMPLETE,
+            output_artifact=_relative(root, stage_path),
+        ),
+        observations,
+    )
+
+
+def _apply_book_decision(root: Path, decision: BookDecisionFile | None) -> StageOutcome:
+    if decision is None:
+        return StageOutcome(
+            status=StageOutcomeStatus.FAILED,
+            detail="layout repair has no persisted strict book decision to apply",
+        )
+    path = root / PurePosixPath(BOOK_DECISION_RELATIVE_PATH)
+    return StageOutcome(
+        status=StageOutcomeStatus.COMPLETE,
+        output_artifact=_relative(root, path),
+    )
 
 
 def _apply_revision(root: Path, paths: BookPagePaths) -> StageOutcome:
@@ -1002,6 +1829,8 @@ def _review(
     glossary: GlossaryArtifact,
     review_packet: Callable[..., object],
     page_count: int,
+    translation_input: Path,
+    vision_evidence_path: Path | None,
     promote_guard: Callable[[], None],
 ) -> StageOutcome:
     """Re-review one page into an isolated directory, then promote its outputs.
@@ -1013,7 +1842,7 @@ def _review(
 
     for label, path in (
         ("OCR", paths.ocr_json),
-        ("draft translation", paths.translation_json),
+        ("translation", translation_input),
     ):
         if not path.is_file():
             return StageOutcome(
@@ -1026,9 +1855,14 @@ def _review(
         for path in _neighbor_ocr_paths(root, paths.page_index, page_count)
         if path.is_file()
     ]
+    review_kwargs: dict[str, object] = {}
+    if vision_evidence_path is not None:
+        review_kwargs["vision_evidence_paths"] = {
+            paths.page_index: vision_evidence_path
+        }
     manifest = review_packet(
         [paths.ocr_json],
-        [paths.translation_json],
+        [translation_input],
         output_dir=staging,
         glossary=glossary,
         model=config.review_model,
@@ -1040,6 +1874,7 @@ def _review(
         max_regions_per_review_request=config.max_regions_per_review_request,
         allow_unpriced_model=config.allow_unpriced_model,
         price_policy=config.review_price_policy,
+        **review_kwargs,
     )
     page = next(
         (
@@ -1065,7 +1900,10 @@ def _review(
         (page.scorecard_path, page.scorecard_sha256, paths.scorecard_json),
     ):
         _promote(staging / staged_name, destination, staged_sha256)
-    relative = _relative(root, paths.reviewed_translation_json)
+    output_path = paths.reviewed_translation_json
+    if vision_evidence_path is not None:
+        output_path = _write_vision_stage_evidence(root, paths)
+    relative = _relative(root, output_path)
     if page.needs_review:
         return StageOutcome(
             status=StageOutcomeStatus.NEEDS_REVIEW,
@@ -1176,6 +2014,9 @@ class _RecordBuilder:
     path: Path
     rerun_id: str
     document_id: str
+    initiator: ReviewRerunInitiator
+    repair_session: ReviewRerunPinnedArtifact | None
+    proposal: ReviewRerunPinnedArtifact | None
     page_index: int
     reviewer: str
     reason: str
@@ -1191,7 +2032,11 @@ class _RecordBuilder:
     queue_error: str | None = None
 
     def build(self) -> ReviewRerunRecord:
-        state = _aggregate_state(self.requested_actions, tuple(self.actions))
+        state = _aggregate_state(
+            self.requested_actions,
+            tuple(self.actions),
+            initiator=self.initiator,
+        )
         detail = None
         if state in {ReviewRerunState.NEEDS_REVIEW, ReviewRerunState.FAILED}:
             detail = next(
@@ -1205,6 +2050,9 @@ class _RecordBuilder:
         return ReviewRerunRecord(
             rerun_id=self.rerun_id,
             document_id=self.document_id,
+            initiator=self.initiator,
+            repair_session=self.repair_session,
+            proposal=self.proposal,
             page_index=self.page_index,
             reviewer=self.reviewer,
             reason=self.reason,
@@ -1217,6 +2065,11 @@ class _RecordBuilder:
             requested_actions=self.requested_actions,
             state=state,
             actions=tuple(self.actions),
+            invalidations=tuple(
+                invalidation
+                for action in self.actions
+                for invalidation in action.invalidations
+            ),
             queue_sha256=self.queue_sha256,
             queue_error=self.queue_error,
             detail=detail,
@@ -1235,6 +2088,7 @@ def run_page_rerun(
     request: Mapping[str, object],
     *,
     review_packet: Callable[..., object] | None = None,
+    correct_vision: Callable[..., object] | None = None,
     render_proof: RenderBookPageProof | None = None,
     ocr_backend: OCRBackend | None = None,
     clock: Clock = utc_now,
@@ -1254,6 +2108,7 @@ def run_page_rerun(
                 page_index,
                 request,
                 review_packet=review_packet,
+                correct_vision=correct_vision,
                 render_proof=render_proof,
                 ocr_backend=ocr_backend,
                 clock=clock,
@@ -1272,6 +2127,7 @@ def _run_page_rerun(
     *,
     review_packet: Callable[..., object] | None,
     render_proof: RenderBookPageProof | None,
+    correct_vision: Callable[..., object] | None,
     ocr_backend: OCRBackend | None,
     clock: Clock,
 ) -> dict[str, object]:
@@ -1291,29 +2147,49 @@ def _run_page_rerun(
             "the derived review queue belongs to another document"
         )
     required = _required_inputs(
-        root, page_index, parsed.actions, ledger.spec.page_count
+        root,
+        page_index,
+        parsed.actions,
+        ledger.spec.page_count,
+        initiator=parsed.initiator,
     )
     _require_pinned_state(
         root, root / LEDGER_ARTIFACT_NAME, queue_path, parsed, required
     )
 
-    # Explicit configuration is proven before the first byte is written, so an
-    # unconfigured semantic review can never leave a half-mutated page behind.
+    # Every remote setting is loaded from a caller-pinned persisted artifact
+    # before the running record or any canonical page output is written.
     config: TextReviewConfig | None = None
     glossary: GlossaryArtifact | None = None
     if ReviewRerunAction.REVIEW in parsed.actions:
         config = _read_text_review_config(root, document_id)
         glossary = _read_glossary(root, document_id)
+    vision_config: VisionCorrectiveConfig | RepairConfig | None = None
+    allow_full_pages = False
+    if ReviewRerunAction.VISION_CORRECT in parsed.actions:
+        vision_config, allow_full_pages = _read_vision_config(
+            root,
+            document_id,
+            repair_adapter=parsed.initiator == "repair_session"
+            and correct_vision is not None,
+        )
     decision: BookDecisionFile | None = None
-    if ReviewRerunAction.PROOF in parsed.actions:
+    if (
+        ReviewRerunAction.PROOF in parsed.actions
+        or ReviewRerunAction.APPLY_BOOK_DECISION in parsed.actions
+    ):
         decision = _read_book_decision(root, document_id)
 
     paths = book_page_paths(root, page_index)
     started_at = aware_timestamp(clock())
+    rerun_id = _rerun_id(document_id, parsed)
     builder = _RecordBuilder(
         path=review_rerun_record_path(root, page_index),
-        rerun_id=_rerun_id(document_id, parsed),
+        rerun_id=rerun_id,
         document_id=document_id,
+        initiator=parsed.initiator,
+        repair_session=parsed.repair_session,
+        proposal=parsed.proposal,
         page_index=page_index,
         reviewer=parsed.reviewer,
         reason=parsed.reason,
@@ -1328,35 +2204,52 @@ def _run_page_rerun(
     builder.persist(started_at)
 
     ledger_changed = False
-    for action in parsed.actions:
-        stage = _ACTION_STAGE[action]
-        outputs = _action_output_paths(paths, action)
+    for position, action in enumerate(parsed.actions):
+        stage = _stage_for_action(parsed.initiator, parsed.actions, position)
+        outputs = _action_output_paths(
+            paths,
+            action,
+            bind_vision_stage=stage is BookStage.VISION_CORRECT,
+        )
         before = tuple(_observed(root, path) for path in outputs)
-        action_started = _tick(builder, clock)
-        begun = _begin_stage(root, ledger, page_index, stage, action_started)
-        if begun is None:
-            # An unsettled upstream stage is this page's evidence, not a crash:
-            # nothing was written, and the record says exactly why.
-            builder.actions.append(
-                ReviewRerunActionRecord(
-                    action=action,
-                    stage=stage,
-                    state=ReviewRerunState.FAILED,
-                    started_at=action_started,
-                    updated_at=action_started,
-                    attempts=_entry(ledger, page_index, stage).attempts + 1,
-                    before=before,
-                    after=before,
-                    detail=(
-                        f"page {page_index + 1} cannot rerun {stage.value} while an "
-                        "earlier stage is unsettled"
-                    ),
-                )
+        action_inputs = tuple(
+            _observed(root, path)
+            for path in _action_input_paths(
+                root,
+                paths,
+                parsed.actions,
+                position,
+                ledger.spec.page_count,
+                initiator=parsed.initiator,
             )
-            builder.persist(action_started)
-            break
-        ledger, transition = begun
-        ledger_changed = True
+        )
+        if (
+            action is ReviewRerunAction.REVIEW
+            and parsed.initiator == "repair_session"
+            and parsed.actions[0] is ReviewRerunAction.VISION_CORRECT
+            and builder.actions
+        ):
+            action_inputs += tuple(
+                ReviewRerunArtifact(
+                    artifact=binding.artifact,
+                    sha256=binding.sha256,
+                )
+                for observation in builder.actions[-1].vision_observations
+                for binding in (observation.input, observation.output)
+            )
+        action_started = _tick(builder, clock)
+        invalidated_stages = _stages_to_invalidate(ledger, stage, action)
+        planned = _planned_invalidations(
+            root,
+            paths,
+            rerun_id=rerun_id,
+            action=action,
+            stage=stage,
+            action_position=position,
+            stages=invalidated_stages,
+        )
+        invalidations = tuple(item[0] for item in planned)
+        attempts = _entry(ledger, page_index, stage).attempts + 1
         builder.actions.append(
             ReviewRerunActionRecord(
                 action=action,
@@ -1364,31 +2257,87 @@ def _run_page_rerun(
                 state=ReviewRerunState.RUNNING,
                 started_at=action_started,
                 updated_at=action_started,
-                attempts=transition.attempts,
+                attempts=attempts,
                 before=before,
+                invalidations=invalidations,
             )
         )
+        ledger_changed = ledger_changed or bool(planned) or bool(invalidated_stages)
         builder.persist(action_started)
+        try:
+            _apply_invalidations(planned)
+            ledger = _reset_invalidated_stages(
+                root,
+                ledger,
+                page_index,
+                invalidated_stages,
+                action_started,
+            )
+            ledger_changed = ledger_changed or bool(invalidated_stages)
+            begun = _begin_stage(root, ledger, page_index, stage, action_started)
+        except Exception as error:  # noqa: BLE001 - persisted transition evidence
+            detail = f"{type(error).__name__}: {error}".strip()
+            builder.actions[-1] = ReviewRerunActionRecord(
+                action=action,
+                stage=stage,
+                state=ReviewRerunState.FAILED,
+                started_at=action_started,
+                updated_at=action_started,
+                attempts=attempts,
+                before=before,
+                after=tuple(_observed(root, path) for path in outputs),
+                invalidations=invalidations,
+                detail=detail,
+            )
+            builder.persist(action_started)
+            break
+        if begun is None:
+            builder.actions[-1] = ReviewRerunActionRecord(
+                action=action,
+                stage=stage,
+                state=ReviewRerunState.FAILED,
+                started_at=action_started,
+                updated_at=action_started,
+                attempts=attempts,
+                before=before,
+                after=tuple(_observed(root, path) for path in outputs),
+                invalidations=invalidations,
+                detail=(
+                    f"page {page_index + 1} cannot rerun {stage.value} while an "
+                    "earlier stage is unsettled"
+                ),
+            )
+            builder.persist(action_started)
+            break
+        ledger, transition = begun
+        ledger_changed = True
         expected_promotion_ledger_sha256 = sha256_file(root / LEDGER_ARTIFACT_NAME)
 
-        outcome = _invoke(
+        outcome, vision_observations = _invoke(
             action,
             root,
             paths,
             config=config,
+            vision_config=vision_config,
+            allow_full_pages=allow_full_pages,
             glossary=glossary,
             decision=decision,
             review_packet=review_packet,
+            correct_vision=correct_vision,
             render_proof=render_proof,
             ocr_backend=ocr_backend,
             page_count=ledger.spec.page_count,
-            promote_guard=lambda before=before, expected_promotion_ledger_sha256=expected_promotion_ledger_sha256: (
+            initiator=parsed.initiator,
+            actions=parsed.actions,
+            position=position,
+            prior_actions=tuple(builder.actions[:-1]),
+            promote_guard=lambda action_inputs=action_inputs, before=before, expected_promotion_ledger_sha256=expected_promotion_ledger_sha256: (
                 _require_semantic_promotion_state(
                     root,
                     root / LEDGER_ARTIFACT_NAME,
                     queue_path,
                     parsed,
-                    required,
+                    action_inputs,
                     before,
                     expected_ledger_sha256=expected_promotion_ledger_sha256,
                 )
@@ -1408,6 +2357,8 @@ def _run_page_rerun(
             attempts=transition.attempts,
             before=before,
             after=after,
+            invalidations=invalidations,
+            vision_observations=vision_observations,
             detail=entry.detail,
         )
         builder.persist(settled_at)
@@ -1433,45 +2384,122 @@ def _invoke(
     paths: BookPagePaths,
     *,
     config: TextReviewConfig | None,
+    vision_config: VisionCorrectiveConfig | RepairConfig | None,
+    allow_full_pages: bool,
     glossary: GlossaryArtifact | None,
     decision: BookDecisionFile | None,
     review_packet: Callable[..., object] | None,
+    correct_vision: Callable[..., object] | None,
     render_proof: RenderBookPageProof | None,
     ocr_backend: OCRBackend | None,
     page_count: int,
+    initiator: ReviewRerunInitiator,
+    actions: Sequence[ReviewRerunAction],
+    position: int,
+    prior_actions: Sequence[ReviewRerunActionRecord],
     promote_guard: Callable[[], None],
-) -> StageOutcome:
+) -> tuple[StageOutcome, tuple[ReviewRerunVisionObservation, ...]]:
     # One action's failure is this page's evidence, never an unhandled crash
     # that would leave the ledger stuck in `running`.
     try:
         if action is ReviewRerunAction.APPLY_REVISION:
-            return _apply_revision(root, paths)
+            outcome = _apply_revision(root, paths)
+            if (
+                initiator == "repair_session"
+                and actions[0] is ReviewRerunAction.VISION_CORRECT
+                and outcome.status is not StageOutcomeStatus.FAILED
+            ):
+                stage_path = _write_vision_stage_evidence(root, paths)
+                outcome = StageOutcome(
+                    status=outcome.status,
+                    output_artifact=_relative(root, stage_path),
+                    detail=outcome.detail,
+                )
+            return outcome, ()
+        if action is ReviewRerunAction.APPLY_BOOK_DECISION:
+            return _apply_book_decision(root, decision), ()
+        if action is ReviewRerunAction.VISION_CORRECT:
+            if vision_config is None:  # pragma: no cover - proven before mutation
+                raise ReviewRerunUnavailable(
+                    "vision_correct requires explicit persisted configuration",
+                    missing=_relative(root, run_request_path(root)),
+                )
+            return _vision_correct(
+                root,
+                paths,
+                config=vision_config,
+                allow_full_pages=allow_full_pages,
+                correct_vision=correct_vision or run_vision_corrective_stage,
+            )
         if action is ReviewRerunAction.REVIEW:
             if config is None or glossary is None:  # pragma: no cover - proven above
                 raise ReviewRerunUnavailable(
                     "a semantic review rerun requires explicit configuration",
                     missing=TEXT_REVIEW_CONFIG_RELATIVE_PATH,
                 )
-            return _review(
+            vision_flow = (
+                initiator == "repair_session"
+                and actions[0] is ReviewRerunAction.VISION_CORRECT
+            )
+            vision_evidence_path: Path | None = None
+            if vision_flow:
+                if (
+                    position == 0
+                    or not prior_actions
+                    or prior_actions[-1].action is not ReviewRerunAction.VISION_CORRECT
+                    or not prior_actions[-1].vision_observations
+                ):
+                    raise ReviewRerunConflict(
+                        {
+                            _relative(
+                                root, paths.vision_corrective_report_json
+                            ): _digest(root, paths.vision_corrective_report_json)
+                        }
+                    )
+                for observation in prior_actions[-1].vision_observations:
+                    for binding in (observation.input, observation.output):
+                        observed = _bound_artifact_conflict(root, binding)
+                        if observed is not None:
+                            raise ReviewRerunConflict({binding.artifact: observed})
+                vision_evidence_path = paths.vision_corrective_report_json
+            translation_input = (
+                paths.reviewed_translation_json
+                if initiator == "repair_session"
+                else paths.translation_json
+            )
+            return (
+                _review(
+                    root,
+                    paths,
+                    config=config,
+                    glossary=glossary,
+                    review_packet=review_packet or _default_review_packet(),
+                    page_count=page_count,
+                    translation_input=translation_input,
+                    vision_evidence_path=vision_evidence_path,
+                    promote_guard=promote_guard,
+                ),
+                (),
+            )
+        return (
+            _proof(
                 root,
                 paths,
-                config=config,
-                glossary=glossary,
-                review_packet=review_packet or _default_review_packet(),
-                page_count=page_count,
-                promote_guard=promote_guard,
-            )
-        return _proof(
-            root,
-            paths,
-            decision=decision,
-            render_proof=render_proof or _default_render_proof(),
-            ocr_backend=ocr_backend,
+                decision=decision,
+                render_proof=render_proof or _default_render_proof(),
+                ocr_backend=ocr_backend,
+            ),
+            (),
         )
     except Exception as error:  # noqa: BLE001 - the failure is persisted evidence
-        return StageOutcome(
-            status=StageOutcomeStatus.FAILED,
-            detail=f"{type(error).__name__}: {error}".strip() or type(error).__name__,
+        return (
+            StageOutcome(
+                status=StageOutcomeStatus.FAILED,
+                detail=(
+                    f"{type(error).__name__}: {error}".strip() or type(error).__name__
+                ),
+            ),
+            (),
         )
 
 

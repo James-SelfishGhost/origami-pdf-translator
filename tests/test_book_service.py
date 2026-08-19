@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from pypdf import PdfWriter
 
 from origami_pdf import book_service
@@ -24,9 +26,13 @@ from origami_pdf.book_service import (
     API_CREDENTIAL_ENV_VAR,
     LOCAL_STAGES,
     BookServiceError,
+    FinalizationArtifact,
+    FinalizationResult,
     build_run_spec,
     execute_book_run,
     finalization_blockers,
+    finalize_subset_run,
+    finalize_whole_book_run,
     probe_run_readiness,
     resolve_run_binding,
     review_draft_availability,
@@ -36,6 +42,15 @@ from origami_pdf.full_book import (
     LEDGER_ARTIFACT_NAME,
     REPORT_ARTIFACT_NAME,
     BookStage,
+    ConsumedArtifactDependency,
+    FullBookLedger,
+    FullBookRunSpec,
+    PageDependencyRequirement,
+    PageLedger,
+    PageRequirement,
+    PageRole,
+    StageConfiguration,
+    StageEntry,
     StageOutcome,
     StageOutcomeStatus,
     StageState,
@@ -46,8 +61,9 @@ from origami_pdf.full_book import (
 from origami_pdf.manifest import PageArtifact, RenderManifest, atomic_write_json
 from origami_pdf.mutation_lock import RunMutationBusy, run_mutation_lock
 from origami_pdf.progress import RunProgressState
+from origami_pdf.rendering import AssemblyWriteError
 from origami_pdf.rendering.book import BookDecisionFile
-from origami_pdf.review_queue import ReviewPriority
+from origami_pdf.review_queue import ReviewCategory, ReviewPriority
 from origami_pdf.run import import_source_pdf
 from origami_pdf.run_request import (
     RUN_REQUEST_ARTIFACT_NAME,
@@ -512,6 +528,41 @@ def test_missing_credentials_block_translation_without_a_retry_reset(
     assert all(stage not in LOCAL_STAGES for _, stage in log)
 
 
+def test_settled_ledger_finalizes_locally_without_current_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_CREDENTIAL_ENV_VAR, "test-key")
+    fixture = Fixture(tmp_path)
+    request = fixture.request()
+    install_worker(monkeypatch, [])
+    calls: list[str] = []
+
+    def finalize_run(root, request_arg, *, scope):  # type: ignore[no-untyped-def]
+        calls.append(scope)
+        return FinalizationResult(
+            status="failed",
+            scope="whole_book",
+            document_id=request_arg.document_id,
+            request_sha256=request_arg.request_sha256(),
+            input_sha256="d" * 64,
+            finalizer_config_sha256=request_arg.finalizer.config_sha256(),
+            page_indexes=tuple(range(request_arg.page_count)),
+            error_type="BookServiceError",
+            error="fixture finalizer failure",
+        )
+
+    monkeypatch.setattr(book_service, "_finalize_run", finalize_run)
+    execute_book_run(fixture.run_dir, request)
+    calls.clear()
+    monkeypatch.delenv(API_CREDENTIAL_ENV_VAR)
+
+    summary = execute_book_run(fixture.run_dir, request)
+
+    assert calls == ["whole_book"]
+    assert summary["blocked"] is None
+    assert summary["finalization_result"]["status"] == "failed"
+
+
 def test_a_blank_credential_is_treated_as_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -553,83 +604,163 @@ def test_a_ready_run_persists_its_request_before_dispatching(
     assert persisted.execute_pages == (0, 1, 4)
 
 
-def test_a_page_subset_never_reports_a_finalized_book(
+def test_a_page_subset_calls_and_reuses_only_the_strict_subset_service(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(API_CREDENTIAL_ENV_VAR, "test-key")
     fixture = Fixture(tmp_path)
     log: list[tuple[int, BookStage]] = []
     install_worker(monkeypatch, log)
+    request = fixture.request(requested_pages=(3,))
 
-    summary = execute_book_run(fixture.run_dir, fixture.request(requested_pages=(3,)))
+    summary = execute_book_run(fixture.run_dir, request)
+    result_path = (
+        fixture.run_dir
+        / "full-book"
+        / "subsets"
+        / "by-request"
+        / request.request_sha256()
+        / "finalization.result.json"
+    )
+    first_bytes = result_path.read_bytes()
+    repeated = finalize_subset_run(fixture.run_dir, request)
 
     assert sorted({page for page, _ in log}) == [0, 3, 4]
     assert summary["finalized"] is False
-    assert "finalization_skipped" in summary
+    assert summary["finalization_result"]["scope"] == "subset"
+    assert summary["finalization_result"]["status"] == "blocked"
+    assert repeated.model_dump(mode="json") == summary["finalization_result"]
+    assert result_path.read_bytes() == first_bytes
     assert summary["pages"]["subset"] is True
     assert summary["review_draft"]["scope"] == "page_subset"
     assert summary["review_draft"]["available"] is False
 
+    wrong_boundary = finalize_whole_book_run(fixture.run_dir, request)
+    assert wrong_boundary.status == "failed"
+    assert not wrong_boundary.blocking_findings
+    assert result_path.read_bytes() == first_bytes
 
-def test_a_settled_whole_book_run_finalizes_against_its_own_decision_file(
+
+def test_a_service_failure_never_replaces_a_prior_passing_transaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The finalizer keeps reading the persisted decision path, not a rebuilt one.
+    fixture = Fixture(tmp_path)
+    request = fixture.request(requested_pages=(3,))
+    atomic_write_json(fixture.run_dir / RUN_REQUEST_ARTIFACT_NAME, request)
+    output_dir = fixture.run_dir / "full-book" / "prior-pass"
+    artifacts: list[FinalizationArtifact] = []
+    for name in (
+        "book.pdf",
+        "book.manifest.json",
+        "book.audit.json",
+        "book.report.html",
+    ):
+        path = output_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode("utf-8"))
+        artifacts.append(
+            FinalizationArtifact(
+                artifact=path.relative_to(fixture.run_dir).as_posix(),
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+        )
+    prior = FinalizationResult(
+        status="pass",
+        scope="whole_book",
+        document_id=request.document_id,
+        request_sha256=request.request_sha256(),
+        input_sha256="c" * 64,
+        finalizer_config_sha256=request.finalizer.config_sha256(),
+        page_indexes=tuple(range(request.page_count)),
+        pdf=artifacts[0],
+        manifest=artifacts[1],
+        audit=artifacts[2],
+        report=artifacts[3],
+    )
+    result_path = fixture.run_dir / "full-book" / "finalization.result.json"
+    atomic_write_json(result_path, prior)
+    before = result_path.read_bytes()
 
-    `finalize_book` hashes a named decision file, and that digest is recorded in
-    the accepted book audit. Handing it a reconstructed object instead would
-    change the recorded provenance of an already accepted run.
-    """
+    prepared = SimpleNamespace(
+        result_path=result_path,
+        failure_path=fixture.run_dir / "full-book" / "finalization.failed.json",
+        root=fixture.run_dir,
+        input_sha256="e" * 64,
+        scope="whole_book",
+        page_indexes=tuple(range(request.page_count)),
+        scope_id=None,
+        stage_blockers=(),
+        blocking_findings=(),
+        residue_eligible=(),
+    )
 
+    def fail_after_replacing_outputs(prepared_arg):  # type: ignore[no-untyped-def]
+        for artifact in artifacts:
+            destination = fixture.run_dir / artifact.artifact
+            replacement = destination.with_name(f".{destination.name}.replacement")
+            replacement.write_bytes(b"changed")
+            os.replace(replacement, destination)
+        raise AssemblyWriteError("source-reference output is unwritable")
+
+    monkeypatch.setattr(
+        book_service, "_prepare_finalization", lambda *args, **kwargs: prepared
+    )
+    monkeypatch.setattr(
+        book_service, "_invoke_strict_finalizer", fail_after_replacing_outputs
+    )
+
+    failed = book_service._finalize_run(fixture.run_dir, request, scope="whole_book")
+    assert failed.status == "failed"
+    assert not failed.blocking_findings
+    assert result_path.read_bytes() == before
+    assert (fixture.run_dir / "full-book" / "finalization.failed.json").is_file()
+
+    assert [
+        (fixture.run_dir / artifact.artifact).read_bytes() for artifact in artifacts
+    ] == [
+        b"book.pdf",
+        b"book.manifest.json",
+        b"book.audit.json",
+        b"book.report.html",
+    ]
+
+
+def test_a_settled_run_calls_the_finalization_service_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv(API_CREDENTIAL_ENV_VAR, "test-key")
     fixture = Fixture(tmp_path)
     install_worker(monkeypatch, [])
+    request = fixture.request()
+    observed: list[tuple[Path, str, bool]] = []
 
-    queue = SimpleNamespace(
-        status="clear",
-        include_informational=False,
-        page_count=PAGE_COUNT,
-        reviewed_pages=(),
-        items=(),
-        counts=SimpleNamespace(
-            by_priority=dict.fromkeys(ReviewPriority, 0), by_category={}
-        ),
-        ledger=SimpleNamespace(artifact="full_book.ledger.json"),
-        report=None,
-    )
-    monkeypatch.setattr(
-        book_service, "build_review_queue", lambda root, **kwargs: queue
-    )
-    monkeypatch.setattr(book_service, "write_review_queue", lambda path, value: True)
-
-    finalized: list[tuple[Path, Path]] = []
-    audit = SimpleNamespace(
-        status="pass",
-        pages=tuple(range(PAGE_COUNT)),
-        missing_pages=(),
-        book_pdf="full-book/book.translated.pdf",
-        book_pdf_sha256="d" * 64,
-        source_reference_pdf="full-book/book.source-reference.pdf",
-        report_html="full-book/book.report.html",
-        checks=(),
-    )
-
-    def finalize(source_pdf, run_root, *, decision_json):  # type: ignore[no-untyped-def]
-        finalized.append((Path(source_pdf), Path(decision_json)))
-        return audit
-
-    monkeypatch.setattr(book_service, "finalize_book", finalize)
-    summary = execute_book_run(fixture.run_dir, fixture.request())
-
-    assert summary["blockers"] == []
-    assert summary["finalized"] is True
-    assert summary["final"]["book_pdf_sha256"] == "d" * 64
-    assert finalized == [
-        (
-            fixture.run_dir / "source.pdf",
-            fixture.run_dir / "full-book" / "book.decision.json",
+    def finalize_run(root, request_arg, *, scope):  # type: ignore[no-untyped-def]
+        observed.append(
+            (
+                Path(root),
+                scope,
+                (Path(root) / RUN_REQUEST_ARTIFACT_NAME).is_file(),
+            )
         )
-    ]
+        return FinalizationResult(
+            status="failed",
+            scope="whole_book",
+            document_id=request_arg.document_id,
+            request_sha256=request_arg.request_sha256(),
+            input_sha256="d" * 64,
+            finalizer_config_sha256=request_arg.finalizer.config_sha256(),
+            page_indexes=tuple(range(request_arg.page_count)),
+            error_type="BookServiceError",
+            error="fixture finalizer failure",
+        )
+
+    monkeypatch.setattr(book_service, "_finalize_run", finalize_run)
+    summary = execute_book_run(fixture.run_dir, request)
+
+    assert observed == [(fixture.run_dir, "whole_book", True)]
+    assert summary["finalized"] is False
+    assert summary["finalization_result"]["status"] == "failed"
+    assert summary["finalization_error"]["type"] == "BookServiceError"
 
 
 def test_cooperative_stop_leaves_a_resumable_incomplete_run(
@@ -751,19 +882,308 @@ def test_build_full_book_review_draft_refuses_an_uncovered_book(
 # --------------------------------------------------------------------------- #
 
 
-def test_finalization_uses_the_canonical_report_not_the_advisory_queue() -> None:
+def test_finalization_verifies_exact_dependency_bytes_and_terminal_stage(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 8, 18, 12, 0, tzinfo=UTC)
+
+    def output(relative: str, payload: bytes) -> tuple[str, str]:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        return relative, hashlib.sha256(payload).hexdigest()
+
+    prerequisite_path, prerequisite_sha256 = output(
+        "pages/p0001/ocr.json", b"prerequisite-v1"
+    )
+    deliverable_ocr = output("pages/p0002/ocr.json", b"deliverable-ocr")
+    deliverable_translation = output(
+        "pages/p0002/translation.json", b"deliverable-translation"
+    )
+    deliverable_proof = output("pages/p0002/proof.json", b"deliverable-proof")
+    dependency = ConsumedArtifactDependency(
+        prerequisite_page_index=0,
+        required_stage=BookStage.OCR,
+        artifact_path=prerequisite_path,
+        artifact_sha256=prerequisite_sha256,
+    )
+
+    def complete(
+        stage: BookStage,
+        artifact: tuple[str, str],
+        *,
+        dependencies: tuple[ConsumedArtifactDependency, ...] = (),
+    ) -> StageEntry:
+        return StageEntry(
+            stage=stage,
+            state=StageState.COMPLETE,
+            attempts=1,
+            updated_at=now,
+            input_identity="a" * 64,
+            config_identity="b" * 64,
+            output_artifact=artifact[0],
+            output_sha256=artifact[1],
+            consumed_dependencies=dependencies,
+        )
+
+    def pending(stage: BookStage) -> StageEntry:
+        return StageEntry(
+            stage=stage,
+            state=StageState.PENDING,
+            attempts=0,
+            updated_at=now,
+        )
+
+    spec = FullBookRunSpec(
+        document_id="d" * 64,
+        source_sha256="d" * 64,
+        page_count=2,
+        stages=(BookStage.OCR, BookStage.TRANSLATE, BookStage.PROOF),
+        stage_configs=tuple(
+            StageConfiguration(
+                stage=stage,
+                adapter_id=f"fixture-{stage.value}",
+                config_sha256="c" * 64,
+            )
+            for stage in (BookStage.OCR, BookStage.TRANSLATE, BookStage.PROOF)
+        ),
+        page_requirements=(
+            PageRequirement(
+                page_index=0,
+                role=PageRole.CONTEXT_PREREQUISITE,
+                terminal_stage=BookStage.OCR,
+            ),
+            PageRequirement(
+                page_index=1,
+                role=PageRole.DELIVERABLE,
+                terminal_stage=BookStage.PROOF,
+                dependencies=(
+                    PageDependencyRequirement(
+                        prerequisite_page_index=0,
+                        consumer_stage=BookStage.TRANSLATE,
+                        required_stage=BookStage.OCR,
+                    ),
+                ),
+            ),
+        ),
+        reference_pages=(0,),
+    )
+    prerequisite_page = PageLedger(
+        page_index=0,
+        stages=(
+            complete(
+                BookStage.OCR,
+                (prerequisite_path, prerequisite_sha256),
+            ),
+            pending(BookStage.TRANSLATE),
+            pending(BookStage.PROOF),
+        ),
+    )
+    proof_entry = complete(BookStage.PROOF, deliverable_proof)
+    deliverable_page = PageLedger(
+        page_index=1,
+        stages=(
+            complete(BookStage.OCR, deliverable_ocr),
+            complete(
+                BookStage.TRANSLATE,
+                deliverable_translation,
+                dependencies=(dependency,),
+            ),
+            proof_entry,
+        ),
+    )
+    ledger = FullBookLedger(
+        spec=spec,
+        started_at=now,
+        updated_at=now,
+        pages=(prerequisite_page, deliverable_page),
+    )
+
+    assert (
+        book_service._validate_stage_and_dependency_inputs(tmp_path, ledger, (1,)) == ()
+    )
+
+    consumed_identity = SimpleNamespace(
+        page_index=0,
+        stage=BookStage.OCR,
+        priority=ReviewPriority.P0,
+        category=ReviewCategory.ARTIFACT_IDENTITY,
+    )
+    prerequisite_proof = SimpleNamespace(
+        page_index=0,
+        stage=BookStage.PROOF,
+        priority=ReviewPriority.P1,
+        category=ReviewCategory.PROOF_AUDIT,
+    )
+    deliverable_blocker = SimpleNamespace(
+        page_index=1,
+        stage=BookStage.PROOF,
+        priority=ReviewPriority.P1,
+        category=ReviewCategory.PROOF_AUDIT,
+    )
+    scoped = book_service._scope_blocking_findings(
+        SimpleNamespace(
+            items=(
+                consumed_identity,
+                prerequisite_proof,
+                deliverable_blocker,
+            )
+        ),
+        ledger,
+        (1,),
+    )
+    assert scoped == (consumed_identity, deliverable_blocker)
+    (tmp_path / prerequisite_path).write_bytes(b"changed")
+    with pytest.raises(BookServiceError, match="recorded SHA-256"):
+        book_service._validate_stage_and_dependency_inputs(tmp_path, ledger, (1,))
+
+    (tmp_path / prerequisite_path).write_bytes(b"prerequisite-v1")
+    reviewed_proof = proof_entry.model_copy(
+        update={
+            "state": StageState.NEEDS_REVIEW,
+            "detail": "residue requires review",
+        }
+    )
+    reviewed_ledger = ledger.model_copy(
+        update={
+            "pages": (
+                prerequisite_page,
+                deliverable_page.model_copy(
+                    update={
+                        "stages": (
+                            deliverable_page.stages[0],
+                            deliverable_page.stages[1],
+                            reviewed_proof,
+                        )
+                    }
+                ),
+            )
+        }
+    )
+    blockers = book_service._validate_stage_and_dependency_inputs(
+        tmp_path, reviewed_ledger, (1,)
+    )
+    assert len(blockers) == 1
+    assert blockers[0].stage is BookStage.PROOF
+    assert blockers[0].state is StageState.NEEDS_REVIEW
+
+
+def test_residue_classification_requires_exact_existing_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evidence_path = tmp_path / "full-book" / "post-clean" / "p0001.json"
+    evidence_path.parent.mkdir(parents=True)
+    evidence_path.write_bytes(b'{"residue":"fixture"}')
+    evidence_sha256 = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    residue = SimpleNamespace(
+        page_index=0,
+        evidence_path=evidence_path.relative_to(tmp_path).as_posix(),
+        evidence_sha256=evidence_sha256,
+        residue_region_ids=("r2", "r1"),
+    )
+    monkeypatch.setattr(
+        book_service,
+        "read_book_page_evidence",
+        lambda path: SimpleNamespace(page_index=0, residue_evidence=residue),
+    )
+
+    eligible = book_service._classify_residue_eligibility(
+        tmp_path, (SimpleNamespace(page_index=0),)
+    )
+
+    assert len(eligible) == 1
+    assert eligible[0].region_ids == ("r1", "r2")
+    assert eligible[0].evidence.sha256 == evidence_sha256
+    saved = FinalizationResult(
+        status="blocked",
+        scope="whole_book",
+        document_id="d" * 64,
+        request_sha256="a" * 64,
+        input_sha256="b" * 64,
+        finalizer_config_sha256="c" * 64,
+        page_indexes=(0,),
+        blocking_checks=("book_raster_residue",),
+        residue_eligible=eligible,
+        residue_eligible_only=True,
+    )
+    result_path = tmp_path / "full-book" / "finalization.result.json"
+    atomic_write_json(result_path, saved)
+    prepared = SimpleNamespace(
+        input_sha256=saved.input_sha256,
+        scope=saved.scope,
+        page_indexes=saved.page_indexes,
+        scope_id=None,
+        root=tmp_path,
+    )
+    assert book_service._reusable_result(result_path, prepared) == saved
+
+    evidence_path.write_bytes(b"changed")
+    assert book_service._reusable_result(result_path, prepared) is None
+    assert (
+        book_service._classify_residue_eligibility(
+            tmp_path, (SimpleNamespace(page_index=0),)
+        )
+        == ()
+    )
+
+
+def test_service_errors_cannot_be_saved_as_review_or_audit_blockers() -> None:
+    common: dict[str, object] = {
+        "scope": "whole_book",
+        "document_id": "d" * 64,
+        "request_sha256": "a" * 64,
+        "input_sha256": "b" * 64,
+        "finalizer_config_sha256": "c" * 64,
+        "page_indexes": (0,),
+    }
+    blocked = FinalizationResult(
+        status="blocked",
+        blocking_checks=("book_page_geometry",),
+        **common,  # type: ignore[arg-type]
+    )
+    failed = FinalizationResult(
+        status="failed",
+        error_type="OSError",
+        error="disk unavailable",
+        **common,  # type: ignore[arg-type]
+    )
+
+    assert blocked.status == "blocked"
+    assert failed.status == "failed"
+    assert not failed.blocking_findings
+    with pytest.raises(ValidationError):
+        FinalizationResult(
+            status="failed",
+            blocking_checks=("book_page_geometry",),
+            error_type="OSError",
+            error="disk unavailable",
+            **common,  # type: ignore[arg-type]
+        )
+
+
+def test_finalization_refuses_canonical_p0_and_p1_queue_items() -> None:
     complete: Any = SimpleNamespace(
         status=RunProgressState.COMPLETE, failures=(), reviews=()
     )
-    advisory: Any = SimpleNamespace(status="blocked")
-    assert finalization_blockers(complete, advisory) == []
+    clear: Any = SimpleNamespace(items=())
+    assert finalization_blockers(complete, clear) == []
+
+    blocking: Any = SimpleNamespace(
+        items=(
+            SimpleNamespace(priority=ReviewPriority.P0),
+            SimpleNamespace(priority=ReviewPriority.P1),
+        )
+    )
+    assert finalization_blockers(complete, blocking) == [
+        "2 blocking P0/P1 review finding(s) remain"
+    ]
 
     incomplete: Any = SimpleNamespace(
         status=RunProgressState.NEEDS_REVIEW,
         failures=(object(),),
         reviews=(object(),),
     )
-    assert finalization_blockers(incomplete, advisory) == [
+    assert finalization_blockers(incomplete, clear) == [
         "full-book run status is needs_review",
         "1 failed stage outcome(s) remain",
         "1 review-blocked stage outcome(s) remain",

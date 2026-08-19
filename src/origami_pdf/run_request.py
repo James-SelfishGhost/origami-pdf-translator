@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 
 from .book_workflow import REFERENCE_PAGES, BookWorkflowConfig
 from .full_book import MAX_BOOK_PAGES
@@ -79,6 +79,117 @@ def _relative_artifact_path(value: str) -> str:
 
 RelativeArtifactPath = Annotated[NonEmptyString, Field(max_length=255)]
 PageIndex = Annotated[int, Field(ge=0, lt=MAX_BOOK_PAGES)]
+VisionUploadScope = Literal["none", "crops", "crops_and_full_pages"]
+RunVisionInputMode = Literal["crops", "adaptive"]
+
+
+_LEGACY_VISION_PERMISSION_FIELDS = frozenset(
+    {"allow_bounded_crop_uploads", "bounded_crop_upload_acknowledged"}
+)
+_LEGACY_ACKNOWLEDGEMENT_METADATA_FIELDS = frozenset(
+    {"non_zdr_route_acknowledged", "acknowledged_by", "acknowledged_at"}
+)
+
+
+def _migrate_run_request_document(value: object) -> object:
+    """Migrate an exact v1 request to the latest strict persisted shape."""
+
+    if not isinstance(value, Mapping):
+        return value
+    migrated = dict(value)
+    version = migrated.get("schema_version", 1)
+    privacy_value = migrated.get("privacy", {})
+    if version == 2:
+        if isinstance(privacy_value, Mapping):
+            privacy_fields = set(privacy_value)
+            if (
+                "vision_upload_scope" in privacy_fields
+                and privacy_fields & _LEGACY_VISION_PERMISSION_FIELDS
+            ):
+                raise ValueError(
+                    "v2 privacy may not mix vision_upload_scope with legacy "
+                    "vision permission fields"
+                )
+        return value
+    if version != 1 or not isinstance(privacy_value, Mapping):
+        return migrated
+
+    privacy = dict(privacy_value)
+    if "vision_upload_scope" in privacy:
+        if set(privacy) & _LEGACY_VISION_PERMISSION_FIELDS:
+            raise ValueError(
+                "privacy may not mix vision_upload_scope with legacy "
+                "vision permission fields"
+            )
+        raise ValueError("a v1 request may not contain vision_upload_scope")
+
+    for field in _LEGACY_VISION_PERMISSION_FIELDS:
+        if field in privacy and not isinstance(privacy[field], bool):
+            raise ValueError(
+                f"legacy vision permission field {field} must be a boolean"
+            )
+    legacy_allow_present = "allow_bounded_crop_uploads" in privacy
+    legacy_allow = privacy.pop("allow_bounded_crop_uploads", None)
+    legacy_acknowledged = privacy.pop("bounded_crop_upload_acknowledged", None)
+    for field in _LEGACY_ACKNOWLEDGEMENT_METADATA_FIELDS:
+        privacy.pop(field, None)
+    selected = legacy_allow if legacy_allow_present else legacy_acknowledged
+    privacy["vision_upload_scope"] = "crops" if selected is True else "none"
+    migrated["privacy"] = privacy
+    migrated["schema_version"] = 2
+    migrated.setdefault("vision_input_mode", "crops")
+    return migrated
+
+
+def _legacy_run_request_digest(document: Mapping[str, object]) -> str:
+    """Reproduce the canonical v1 model identity, including privacy migration."""
+
+    canonical = dict(document)
+    privacy_value = canonical.get("privacy", {})
+    if isinstance(privacy_value, Mapping):
+        if "allow_bounded_crop_uploads" in privacy_value:
+            allowed = privacy_value["allow_bounded_crop_uploads"]
+        else:
+            allowed = privacy_value.get("bounded_crop_upload_acknowledged", False)
+        canonical["privacy"] = {"allow_bounded_crop_uploads": allowed}
+    return _canonical_digest(
+        {key: value for key, value in canonical.items() if key != "model_snapshots"}
+    )
+
+
+def _validate_run_request_payload(
+    payload: bytes, *, preserve_v1_identity: bool = False
+) -> RunRequest:
+    """Decode, migrate, and strictly validate one bounded request payload."""
+
+    try:
+        document = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise RunRequestError(
+            f"a run request must be one JSON object: {error}"
+        ) from None
+    legacy_sha256: str | None = None
+    if (
+        preserve_v1_identity
+        and isinstance(document, Mapping)
+        and document.get("schema_version", 1) == 1
+    ):
+        legacy_sha256 = _legacy_run_request_digest(document)
+    request = RunRequest.model_validate_json(
+        json.dumps(
+            _migrate_run_request_document(document),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    )
+    if legacy_sha256 is not None:
+        object.__setattr__(request, "_legacy_request_sha256", legacy_sha256)
+        object.__setattr__(
+            request,
+            "_migrated_v2_request_sha256",
+            request.latest_request_sha256(),
+        )
+    return request
 
 
 def _canonical_digest(payload: Mapping[str, object]) -> str:
@@ -334,6 +445,9 @@ class ModelSnapshot(StrictModel):
     ) = None
     pricing: ModelPricingSnapshot | None = None
     reasoning: ModelReasoningCapability | None = None
+    input_modalities: Annotated[tuple[NonEmptyString, ...], Field(max_length=16)] = ()
+    output_modalities: Annotated[tuple[NonEmptyString, ...], Field(max_length=16)] = ()
+    image_input: bool | None = None
     route_available: bool | None = None
     zdr_route_available: bool | None = None
     capability_verified: bool = False
@@ -351,8 +465,37 @@ class ModelSnapshot(StrictModel):
     def unverified_capability_claims_nothing(self) -> ModelSnapshot:
         if self.model != self.model.strip():
             raise ValueError("model id must not have surrounding whitespace")
+        if (
+            self.input_modalities
+            or self.output_modalities
+            or self.image_input is not None
+        ) and not self.capability_verified:
+            raise ValueError(
+                "observed model modalities require verified capability metadata"
+            )
         if self.capability_verified and self.source is None:
             raise ValueError("a verified capability snapshot must name its source")
+        for label, modalities in (
+            ("input", self.input_modalities),
+            ("output", self.output_modalities),
+        ):
+            if modalities != tuple(sorted(set(modalities))):
+                raise ValueError(
+                    f"observed {label} modalities must be unique and ascending"
+                )
+            if any(
+                modality != modality.strip() or modality != modality.lower()
+                for modality in modalities
+            ):
+                raise ValueError(
+                    f"observed {label} modalities must be normalized lowercase values"
+                )
+        if self.input_modalities and self.image_input != (
+            "image" in self.input_modalities
+        ):
+            raise ValueError(
+                "image_input must agree with the observed input modalities"
+            )
         return self
 
     def unavailable_for(self, *, zdr: bool) -> bool:
@@ -364,23 +507,21 @@ class ModelSnapshot(StrictModel):
 
 
 class PrivacySettings(StrictModel):
-    """Simple per-run permission for bounded corrective-vision uploads."""
+    """Per-document permission for sending rendered image evidence."""
 
-    allow_bounded_crop_uploads: bool = False
+    vision_upload_scope: VisionUploadScope = "none"
 
-    @model_validator(mode="before")
-    @classmethod
-    def migrate_legacy_acknowledgement_fields(cls, value: object) -> object:
-        if not isinstance(value, Mapping):
-            return value
-        migrated = dict(value)
-        legacy_allow = migrated.pop("bounded_crop_upload_acknowledged", None)
-        migrated.pop("non_zdr_route_acknowledged", None)
-        migrated.pop("acknowledged_by", None)
-        migrated.pop("acknowledged_at", None)
-        if "allow_bounded_crop_uploads" not in migrated and legacy_allow is not None:
-            migrated["allow_bounded_crop_uploads"] = legacy_allow
-        return migrated
+    @property
+    def allows_crops(self) -> bool:
+        """Report whether bounded crop uploads are authorized."""
+
+        return self.vision_upload_scope in ("crops", "crops_and_full_pages")
+
+    @property
+    def allows_full_pages(self) -> bool:
+        """Report whether individual full rendered pages are authorized."""
+
+        return self.vision_upload_scope == "crops_and_full_pages"
 
 
 # --------------------------------------------------------------------------- #
@@ -389,14 +530,22 @@ class PrivacySettings(StrictModel):
 
 #: Every network-backed stage whose model a credential/route probe must cover.
 NetworkStage = Literal[
-    "translate", "revise", "fallback", "vision_correct", "vision_fallback"
+    "translate",
+    "revise",
+    "fallback",
+    "vision_correct",
+    "vision_fallback",
+    "repair_text",
+    "repair_text_fallback",
+    "repair_vision",
+    "repair_vision_fallback",
 ]
 
 
 class RunRequest(StrictModel):
     """One document, one page selection, and one complete run configuration."""
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     document_id: Sha256
     source_sha256: Sha256
     page_count: Annotated[int, Field(ge=1, le=MAX_BOOK_PAGES)]
@@ -409,6 +558,9 @@ class RunRequest(StrictModel):
     finalizer: FinalizerConfig = FinalizerConfig()
     model_snapshots: Annotated[tuple[ModelSnapshot, ...], Field(max_length=32)] = ()
     privacy: PrivacySettings = PrivacySettings()
+    vision_input_mode: RunVisionInputMode = "crops"
+    _legacy_request_sha256: str | None = PrivateAttr(default=None)
+    _migrated_v2_request_sha256: str | None = PrivateAttr(default=None)
     include_informational_queue_items: bool = False
     decision_relative_path: RelativeArtifactPath = DEFAULT_DECISION_RELATIVE_PATH
     glossary_relative_path: RelativeArtifactPath = DEFAULT_GLOSSARY_RELATIVE_PATH
@@ -456,11 +608,21 @@ class RunRequest(StrictModel):
             )
         if (
             self.workflow.vision_corrective is not None
-            and not self.privacy.allow_bounded_crop_uploads
+            and not self.privacy.allows_crops
         ):
             raise ValueError(
-                "bounded crop-vision correction requires the cropped API upload toggle"
+                "bounded crop-vision correction requires vision_upload_scope "
+                "'crops' or 'crops_and_full_pages'"
             )
+        repair = self.workflow.repair
+        if repair is not None and repair.enabled:
+            for stage, model in self._repair_vision_models().items():
+                snapshot = self.snapshot_for(model)
+                if snapshot is not None and snapshot.image_input is False:
+                    raise ValueError(
+                        f"{stage} selected {model}, whose observed image_input "
+                        "capability is false"
+                    )
         models = [snapshot.model for snapshot in self.model_snapshots]
         if len(models) != len(set(models)):
             raise ValueError("model snapshots must be unique per model id")
@@ -507,6 +669,23 @@ class RunRequest(StrictModel):
             fallback = self.workflow.vision_corrective.fallback_candidate
             if fallback is not None:
                 models["vision_fallback"] = fallback.model
+        repair = self.workflow.repair
+        if repair is not None and repair.enabled:
+            models["repair_text"] = repair.text_model
+            if repair.text_fallback_model is not None:
+                models["repair_text_fallback"] = repair.text_fallback_model
+            models["repair_vision"] = repair.vision_model
+            if repair.vision_fallback_model is not None:
+                models["repair_vision_fallback"] = repair.vision_fallback_model
+        return models
+
+    def _repair_vision_models(self) -> dict[NetworkStage, str]:
+        repair = self.workflow.repair
+        if repair is None or not repair.enabled:
+            return {}
+        models: dict[NetworkStage, str] = {"repair_vision": repair.vision_model}
+        if repair.vision_fallback_model is not None:
+            models["repair_vision_fallback"] = repair.vision_fallback_model
         return models
 
     def snapshot_for(self, model: str) -> ModelSnapshot | None:
@@ -545,9 +724,24 @@ class RunRequest(StrictModel):
                 blocked.append(("vision_correct", " or ".join(vision_models)))
         return tuple(blocked)
 
+    def unverified_image_models(self) -> tuple[str, ...]:
+        """Return selected repair-vision models whose image support is unknown."""
+
+        return tuple(
+            sorted(
+                {
+                    model
+                    for model in self._repair_vision_models().values()
+                    if (snapshot := self.snapshot_for(model)) is None
+                    or snapshot.image_input is None
+                }
+            )
+        )
+
     def unverified_models(self) -> tuple[str, ...]:
         """Return every selected model without verified capability metadata."""
 
+        image_unknown = set(self.unverified_image_models())
         return tuple(
             sorted(
                 {
@@ -555,22 +749,35 @@ class RunRequest(StrictModel):
                     for model in self.stage_models().values()
                     if (snapshot := self.snapshot_for(model)) is None
                     or not snapshot.capability_verified
+                    or model in image_unknown
                 }
             )
         )
 
     # -- identity and binding ---------------------------------------------- #
 
-    def request_sha256(self) -> str:
-        """Return the identity of the complete runnable configuration.
-
-        Observed model metadata is provenance, not configuration, so it is
-        excluded: recording a fresh pricing snapshot must not invalidate work.
-        """
+    def latest_request_sha256(self) -> str:
+        """Return the canonical identity written by the latest request version."""
 
         return _canonical_digest(
             self.model_dump(mode="json", exclude={"model_snapshots"})
         )
+
+    def request_sha256(self) -> str:
+        """Return the runnable identity, preserving an unchanged persisted v1 job.
+
+        Observed model metadata is provenance, not configuration. A v1 request
+        read from disk retains its old coordinator identity only while the
+        migrated object remains unchanged; edited or newly saved requests use v2.
+        """
+
+        latest = self.latest_request_sha256()
+        if (
+            self._legacy_request_sha256 is not None
+            and self._migrated_v2_request_sha256 == latest
+        ):
+            return self._legacy_request_sha256
+        return latest
 
     def validate_against_source(
         self, *, document_id: str, source_sha256: str, page_count: int
@@ -736,15 +943,18 @@ def parse_run_request(payload: bytes | str) -> RunRequest:
             f"a run request may not exceed {MAX_RUN_REQUEST_BYTES} bytes"
         )
     try:
-        document = json.loads(payload)
+        document = _migrate_run_request_document(
+            json.loads(payload, object_pairs_hook=dict)
+        )
     except json.JSONDecodeError as error:
         raise RunRequestError(
             f"a run request must be one JSON object: {error}"
         ) from None
     if isinstance(document, dict) and "prerequisite_pages" not in document:
         document["prerequisite_pages"] = _submitted_prerequisite_pages(document)
-        payload = json.dumps(document, ensure_ascii=False).encode("utf-8")
-    return RunRequest.model_validate_json(payload)
+    return RunRequest.model_validate_json(
+        json.dumps(document, ensure_ascii=False, allow_nan=False)
+    )
 
 
 def _submitted_prerequisite_pages(document: Mapping[str, object]) -> list[int]:
@@ -794,7 +1004,7 @@ def read_run_request(path: str | Path) -> RunRequest:
         raise RunRequestError(
             f"run request exceeds the {MAX_RUN_REQUEST_BYTES}-byte input limit: {path}"
         )
-    return RunRequest.model_validate_json(payload)
+    return _validate_run_request_payload(payload, preserve_v1_identity=True)
 
 
 def write_run_request(path: str | Path, request: RunRequest) -> bool:

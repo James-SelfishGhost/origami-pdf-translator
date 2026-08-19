@@ -40,8 +40,12 @@ from .full_book import (
     MAX_STAGE_WORKERS,
     BookStage,
     Cancellation,
+    ConsumedArtifactDependency,
     FullBookCancelled,
     FullBookRunSpec,
+    PageDependencyRequirement,
+    PageRequirement,
+    PageRole,
     StageConfiguration,
     StageOutcome,
     StageOutcomeStatus,
@@ -283,6 +287,181 @@ def book_review_dir(run_root: str | Path) -> Path:
 # --------------------------------------------------------------------------- #
 
 
+REPAIR_TEXT_PROMPT_VERSION = "origami-repair-text-v1"
+REPAIR_VISION_PROMPT_VERSION = "origami-repair-vision-v1"
+REPAIR_LAYOUT_PROMPT_VERSION = "origami-repair-layout-v1"
+REPAIR_POLICY_VERSION = "origami-repair-policy-v1"
+DEFAULT_REPAIR_VISION_MODEL = "openai/gpt-5.6-terra"
+MAX_REPAIR_TIMEOUT_SECONDS = 600.0
+MAX_REPAIR_CROPS_PER_REQUEST = 32
+MAX_REPAIR_CROP_PIXELS = 12_000_000
+MAX_REPAIR_CROP_BYTES = 8 * 1024 * 1024
+MAX_REPAIR_PAGE_IMAGE_PIXELS = 100_000_000
+MAX_REPAIR_PAGE_IMAGE_BYTES = 32 * 1024 * 1024
+RepairNetworkRole = Literal[
+    "repair_text",
+    "repair_text_fallback",
+    "repair_vision",
+    "repair_vision_fallback",
+]
+
+
+class RepairConfig(StrictModel):
+    """Opt-in, identity-bearing controls for later automatic repair stages.
+
+    This configuration selects routes and bounds only.  It does not authorize a
+    proposal to edit OCR, reviewed translations, layout decisions, audits, or
+    accepted output.
+    """
+
+    schema_version: Literal[1] = 1
+    policy_version: Literal["origami-repair-policy-v1"] = REPAIR_POLICY_VERSION
+    enabled: bool = False
+    proposal_mode: Literal["automatic", "require_human_approval"] = "automatic"
+
+    text_model: NonEmptyString = DEFAULT_OPENROUTER_MODEL
+    text_fallback_model: NonEmptyString | None = DEFAULT_CORRECTIVE_FALLBACK_MODEL
+    text_price_policy: ModelPricePolicy | None = None
+    text_fallback_price_policy: ModelPricePolicy | None = None
+    text_prompt_version: Literal["origami-repair-text-v1"] = REPAIR_TEXT_PROMPT_VERSION
+    layout_prompt_version: Literal["origami-repair-layout-v1"] = (
+        REPAIR_LAYOUT_PROMPT_VERSION
+    )
+    text_request_context_limit_tokens: Annotated[
+        int, Field(ge=1, le=MAX_MODEL_CONTEXT_TOKENS)
+    ] = MAX_MODEL_CONTEXT_TOKENS
+    text_max_output_tokens: Annotated[int, Field(ge=1, le=MAX_OUTPUT_TOKENS)] = (
+        DEFAULT_MAX_OUTPUT_TOKENS
+    )
+    text_timeout_seconds: Annotated[
+        float, Field(gt=0.0, le=MAX_REPAIR_TIMEOUT_SECONDS, allow_inf_nan=False)
+    ] = 120.0
+    text_reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG
+
+    vision_model: NonEmptyString = DEFAULT_REPAIR_VISION_MODEL
+    vision_fallback_model: NonEmptyString | None = None
+    vision_price_policy: ModelPricePolicy | None = None
+    vision_fallback_price_policy: ModelPricePolicy | None = None
+    vision_prompt_version: Literal["origami-repair-vision-v1"] = (
+        REPAIR_VISION_PROMPT_VERSION
+    )
+    vision_request_context_limit_tokens: Annotated[
+        int, Field(ge=1, le=MAX_MODEL_CONTEXT_TOKENS)
+    ] = MAX_MODEL_CONTEXT_TOKENS
+    vision_max_output_tokens: Annotated[int, Field(ge=1, le=4096)] = 4096
+    vision_timeout_seconds: Annotated[
+        float, Field(gt=0.0, le=MAX_REPAIR_TIMEOUT_SECONDS, allow_inf_nan=False)
+    ] = 120.0
+    vision_reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG
+    vision_input_mode: Literal["crops", "adaptive"] = "crops"
+    max_vision_crops_per_request: Annotated[
+        int, Field(ge=1, le=MAX_REPAIR_CROPS_PER_REQUEST)
+    ] = 8
+    max_crop_pixels: Annotated[int, Field(ge=1, le=MAX_REPAIR_CROP_PIXELS)] = (
+        MAX_REPAIR_CROP_PIXELS
+    )
+    max_crop_bytes: Annotated[int, Field(ge=1, le=MAX_REPAIR_CROP_BYTES)] = (
+        MAX_REPAIR_CROP_BYTES
+    )
+    max_page_image_pixels: Annotated[
+        int, Field(ge=1, le=MAX_REPAIR_PAGE_IMAGE_PIXELS)
+    ] = MAX_REPAIR_PAGE_IMAGE_PIXELS
+    max_page_image_bytes: Annotated[
+        int, Field(ge=1, le=MAX_REPAIR_PAGE_IMAGE_BYTES)
+    ] = MAX_REPAIR_PAGE_IMAGE_BYTES
+    full_page_gate_relative_path: NonEmptyString | None = None
+
+    max_attempts_per_finding: Annotated[int, Field(ge=1, le=8)] = 3
+    max_page_repair_cycles: Annotated[int, Field(ge=1, le=4)] = 2
+    max_api_concurrency: Annotated[int, Field(ge=1, le=MAX_API_CONCURRENCY)] = 1
+
+    @field_validator("full_page_gate_relative_path")
+    @classmethod
+    def gate_path_is_confined(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        relative = PurePosixPath(value)
+        if relative.is_absolute() or any(
+            part in {"", ".", ".."} for part in relative.parts
+        ):
+            raise ValueError(
+                "repair full-page gate path must be normalized and relative"
+            )
+        if relative.name != "gate.decision.json":
+            raise ValueError("repair full-page gate path must name gate.decision.json")
+        return relative.as_posix()
+
+    @model_validator(mode="after")
+    def routes_and_request_bounds_are_consistent(self) -> RepairConfig:
+        for name, primary, fallback, fallback_policy in (
+            (
+                "repair text",
+                self.text_model,
+                self.text_fallback_model,
+                self.text_fallback_price_policy,
+            ),
+            (
+                "repair vision",
+                self.vision_model,
+                self.vision_fallback_model,
+                self.vision_fallback_price_policy,
+            ),
+        ):
+            if fallback is None and fallback_policy is not None:
+                raise ValueError(
+                    f"{name} fallback price policy requires a fallback model"
+                )
+            if fallback == primary:
+                raise ValueError(f"{name} primary and fallback models must be distinct")
+        for name, output_tokens, context_limit, reasoning in (
+            (
+                "repair text",
+                self.text_max_output_tokens,
+                self.text_request_context_limit_tokens,
+                self.text_reasoning,
+            ),
+            (
+                "repair vision",
+                self.vision_max_output_tokens,
+                self.vision_request_context_limit_tokens,
+                self.vision_reasoning,
+            ),
+        ):
+            if output_tokens >= context_limit:
+                raise ValueError(
+                    f"{name} reserves {output_tokens} output tokens, which leaves no "
+                    f"input context inside its {context_limit}-token limit"
+                )
+            if reasoning.mode == "budget":
+                assert reasoning.max_tokens is not None
+                reserve = schema_response_reserve_tokens(1)
+                if reasoning.max_tokens + reserve > output_tokens:
+                    raise ValueError(
+                        f"a {reasoning.max_tokens}-token {name} reasoning budget "
+                        f"leaves no {reserve}-token schema-response reserve inside "
+                        f"{output_tokens} output tokens"
+                    )
+        return self
+
+    def model_for_role(self, role: RepairNetworkRole) -> str | None:
+        return {
+            "repair_text": self.text_model,
+            "repair_text_fallback": self.text_fallback_model,
+            "repair_vision": self.vision_model,
+            "repair_vision_fallback": self.vision_fallback_model,
+        }[role]
+
+    def price_policy_for_role(self, role: RepairNetworkRole) -> ModelPricePolicy | None:
+        """Return only the reviewed ceiling configured for this exact role."""
+
+        return {
+            "repair_text": self.text_price_policy,
+            "repair_text_fallback": self.text_fallback_price_policy,
+            "repair_vision": self.vision_price_policy,
+            "repair_vision_fallback": self.vision_fallback_price_policy,
+        }[role]
+
+
 class BookWorkflowConfig(StrictModel):
     """Every setting that can change what a full-book stage produces.
 
@@ -332,6 +511,9 @@ class BookWorkflowConfig(StrictModel):
     ) = None
     review_reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG
     vision_corrective: VisionCorrectiveConfig | None = None
+    repair: RepairConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     zdr: bool = True
     max_output_tokens: Annotated[int, Field(ge=1, le=MAX_OUTPUT_TOKENS)] = (
@@ -399,6 +581,21 @@ class BookWorkflowConfig(StrictModel):
         if self.translation_max_output_tokens is None:
             return self.max_output_tokens
         return self.translation_max_output_tokens
+
+    def resolve_repair_price_policy(self, role: RepairNetworkRole) -> ModelPricePolicy:
+        """Resolve accounting prices while preserving optional wire ceilings."""
+
+        repair = self.repair
+        if repair is None or not repair.enabled:
+            raise ValueError("repair pricing is unavailable while repair is disabled")
+        model = repair.model_for_role(role)
+        if model is None:
+            raise ValueError(f"{role} is not configured")
+        return resolve_model_price_policy(
+            model,
+            allow_unpriced_model=self.allow_unpriced_model,
+            price_policy=repair.price_policy_for_role(role),
+        )
 
     @property
     def effective_review_max_output_tokens(self) -> int:
@@ -744,6 +941,8 @@ def build_full_book_spec(
     glossary: GlossaryArtifact | None,
     stages: Sequence[BookStage] | None = None,
     execute_pages: Sequence[int] | None = None,
+    deliverable_pages: Sequence[int] | None = None,
+    prerequisite_pages: Sequence[int] = (),
     proof: ProofRunConfig | None = None,
     finalizer: FinalizerConfig | None = None,
     proof_config_sha256: str | None = None,
@@ -867,16 +1066,88 @@ def build_full_book_spec(
         )
         for stage in selected_stages
     )
+    if deliverable_pages is None:
+        deliverables = (
+            tuple(range(page_count)) if execute_pages is None else tuple(execute_pages)
+        )
+    else:
+        deliverables = tuple(deliverable_pages)
+    prerequisites = tuple(prerequisite_pages)
+    if execute_pages is not None and set(execute_pages) != {
+        *deliverables,
+        *prerequisites,
+    }:
+        raise ValueError(
+            "execute_pages must equal the explicit deliverable/prerequisite union"
+        )
+    if list(deliverables) != sorted(set(deliverables)) or any(
+        page < 0 or page >= page_count for page in deliverables
+    ):
+        raise ValueError("deliverable_pages must be unique, ascending, and in range")
+    if list(prerequisites) != sorted(set(prerequisites)) or any(
+        page < 0 or page >= page_count for page in prerequisites
+    ):
+        raise ValueError("prerequisite_pages must be unique, ascending, and in range")
+    if set(deliverables) & set(prerequisites):
+        raise ValueError("a page cannot be both deliverable and prerequisite")
+    if prerequisites and (
+        BookStage.TRANSLATE not in selected_stages
+        or BookStage.OCR not in selected_stages
+    ):
+        raise ValueError(
+            "context prerequisites require both OCR and translation stages"
+        )
+    context_stage = BookStage.OCR
+    requirements = tuple(
+        PageRequirement(
+            page_index=page_index,
+            role=(
+                PageRole.DELIVERABLE
+                if page_index in set(deliverables)
+                else PageRole.CONTEXT_PREREQUISITE
+            ),
+            terminal_stage=(
+                selected_stages[-1]
+                if page_index in set(deliverables)
+                else context_stage
+            ),
+            dependencies=(
+                (
+                    *(
+                        PageDependencyRequirement(
+                            prerequisite_page_index=prerequisite,
+                            consumer_stage=BookStage.TRANSLATE,
+                            required_stage=context_stage,
+                        )
+                        for prerequisite in prerequisites
+                    ),
+                    *(
+                        PageDependencyRequirement(
+                            prerequisite_page_index=prerequisite,
+                            consumer_stage=BookStage.REVISE,
+                            required_stage=context_stage,
+                        )
+                        for prerequisite in prerequisites
+                        if BookStage.REVISE in selected_stages
+                        and abs(prerequisite - page_index) == 1
+                    ),
+                )
+                if page_index in set(deliverables)
+                else ()
+            ),
+        )
+        for page_index in sorted({*deliverables, *prerequisites})
+    )
     return FullBookRunSpec(
         document_id=document_id,
         source_sha256=document_id,
         page_count=page_count,
         stages=selected_stages,
         stage_configs=stage_configs,
+        page_requirements=requirements,
         reference_pages=tuple(
             page for page in config.reference_pages if page < page_count
         ),
-        execute_pages=None if execute_pages is None else tuple(execute_pages),
         max_workers=config.max_page_workers,
         max_attempts=config.max_attempts,
     )
@@ -994,9 +1265,7 @@ class ReceiptTotals(StrictModel):
     #: Sum of the pre-dispatch estimates that were actually persisted.
     estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] = 0.0
     #: The most expensive single receipt, for a per-call comparison.
-    max_receipt_cost: (
-        Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None
-    ) = None
+    max_receipt_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
     #: Receipts whose spend the provider never reported.
     unpriced_receipts: Annotated[int, Field(ge=0)] = 0
     #: Receipts with no provider usage metadata at all.
@@ -1641,6 +1910,8 @@ class TranslatePacket(Protocol):
         fallback_model: str | None,
         fallback_price_policy: ModelPricePolicy | None,
         cancellation: Cancellation | None,
+        context_ocr_paths_by_page: Mapping[int, Sequence[Path]],
+        dependency_root: Path,
     ) -> TranslationPacketManifest: ...
 
 
@@ -1666,6 +1937,7 @@ class ReviewPacket(Protocol):
         allow_unpriced_model: bool,
         price_policy: ModelPricePolicy | None,
         cancellation: Cancellation | None,
+        dependency_root: Path,
     ) -> TranslationReviewPacketManifest: ...
 
 
@@ -1692,6 +1964,7 @@ class ReviewWithVision(Protocol):
         price_policy: ModelPricePolicy | None,
         vision_evidence_paths: Mapping[int, Path],
         cancellation: Cancellation | None,
+        dependency_root: Path,
     ) -> TranslationReviewPacketManifest: ...
 
 
@@ -1835,8 +2108,7 @@ def _retryable_error(error: BaseException) -> bool:
         return True
     if isinstance(error, TranslationHTTPError):
         return (
-            error.status_code in {408, 409, 425, 429}
-            or 500 <= error.status_code <= 599
+            error.status_code in {408, 409, 425, 429} or 500 <= error.status_code <= 599
         )
     return False
 
@@ -2160,6 +2432,65 @@ class BookStageWorker:
         if page.source_image_sha256 != image_sha256:
             raise BookWorkflowError("OCR page was produced from another source image")
 
+    def _translation_context(
+        self, targets: Sequence[int]
+    ) -> Mapping[int, tuple[Path, ...]]:
+        """Return exact per-consumer prerequisite artifacts for translation."""
+
+        return {
+            page_index: tuple(
+                self._paths(dependency.prerequisite_page_index).ocr_json
+                for dependency in self._spec.dependencies_for(
+                    page_index, BookStage.TRANSLATE
+                )
+            )
+            for page_index in targets
+        }
+
+    def _expected_dependencies(
+        self, page_index: int, stage: BookStage
+    ) -> tuple[ConsumedArtifactDependency, ...]:
+        requirements = self._spec.dependencies_for(page_index, stage)
+        paths: list[tuple[int, BookStage, Path]] = []
+        for requirement in requirements:
+            if requirement.required_stage is not BookStage.OCR:
+                raise BookWorkflowError(
+                    "the workflow has no artifact resolver for dependency stage "
+                    f"{requirement.required_stage.value}"
+                )
+            paths.append(
+                (
+                    requirement.prerequisite_page_index,
+                    requirement.required_stage,
+                    self._paths(requirement.prerequisite_page_index).ocr_json,
+                )
+            )
+        if (
+            stage is BookStage.REVISE
+            and not requirements
+            and not self._spec.prerequisite_pages
+        ):
+            paths = []
+            for path in self._review_context(self._review_targets()):
+                context_page = read_ocr_page(path).page_index
+                if abs(context_page - page_index) == 1:
+                    paths.append((context_page, BookStage.OCR, path))
+        dependencies: list[ConsumedArtifactDependency] = []
+        for prerequisite_page, required_stage, path in paths:
+            if not path.is_file():
+                raise BookWorkflowError(
+                    f"dependency artifact is missing for page {prerequisite_page + 1}"
+                )
+            dependencies.append(
+                ConsumedArtifactDependency(
+                    prerequisite_page_index=prerequisite_page,
+                    required_stage=required_stage,
+                    artifact_path=self._relative(path),
+                    artifact_sha256=sha256_file(path),
+                )
+            )
+        return tuple(dependencies)
+
     # -- translate ---------------------------------------------------------- #
 
     def _translate(self, task: StageTask) -> StageOutcome:
@@ -2180,47 +2511,51 @@ class BookStageWorker:
         return cached.outcome.outcome_for(task.page_index, BookStage.TRANSLATE)
 
     def _translation_targets(self) -> list[int]:
-        """Return every selected page whose OCR is on disk, in source order."""
+        """Return deliverable pages whose OCR is on disk, in source order."""
 
         targets: list[int] = []
-        for page_index in self._spec.selected_pages:
+        for page_index in self._spec.deliverable_pages:
             if self._paths(page_index).ocr_json.is_file():
                 targets.append(page_index)
         return targets
 
-    def _require_translation_prerequisites(self, targets: Sequence[int]) -> None:
-        """Refuse to translate the book before its terminology pages exist."""
+    def _require_translation_prerequisites(self) -> None:
+        """Require every declared context artifact before provider dispatch."""
 
-        references = set(self._spec.reference_pages)
-        if not references:
-            raise BookWorkflowError(
-                "a full-book translation requires reviewed reference pages"
-            )
-        pending = [page for page in targets if page not in references]
-        if not pending:
-            return
         missing = [
             page
-            for page in sorted(references)
-            if page not in set(targets)
-            and not self._paths(page).translation_json.is_file()
+            for page in self._spec.prerequisite_pages
+            if not self._paths(page).ocr_json.is_file()
         ]
         if missing:
             raise BookWorkflowError(
-                "reference pages "
+                "context prerequisite pages "
                 + ", ".join(str(page + 1) for page in missing)
-                + " must be translated before any other page"
+                + " must have canonical OCR before deliverable translation"
             )
+        if not self._spec.prerequisite_pages and self._spec.execute_pages is not None:
+            legacy_missing = [
+                page
+                for page in self._spec.reference_pages
+                if page not in set(self._spec.deliverable_pages)
+                and not self._paths(page).translation_json.is_file()
+            ]
+            if legacy_missing:
+                raise BookWorkflowError(
+                    "reference pages "
+                    + ", ".join(str(page + 1) for page in legacy_missing)
+                    + " must be translated before any other page"
+                )
 
     def _run_translation_batch(self) -> _BatchOutcome:
         targets = self._translation_targets()
         if not targets:
             return _BatchOutcome(
                 pages={},
-                detail="no selected page has a canonical OCR artifact to translate",
+                detail="no deliverable page has a canonical OCR artifact to translate",
                 retryable=False,
             )
-        self._require_translation_prerequisites(targets)
+        self._require_translation_prerequisites()
         output_dir = book_translation_dir(self._root)
         ocr_paths = [self._paths(page).ocr_json for page in targets]
         try:
@@ -2245,6 +2580,8 @@ class BookStageWorker:
                 fallback_model=self._config.fallback_model,
                 fallback_price_policy=self._config.fallback_price_policy,
                 cancellation=self._cancellation,
+                context_ocr_paths_by_page=self._translation_context(targets),
+                dependency_root=self._root,
             )
         except FullBookCancelled as stop:
             # The inner dispatcher stopped between requests. Every settled page
@@ -2291,6 +2628,14 @@ class BookStageWorker:
     ) -> list[tuple[BookBatchPage, _PageResult]]:
         settled: list[tuple[BookBatchPage, _PageResult]] = []
         for page in manifest.pages:
+            expected_dependencies = self._expected_dependencies(
+                page.page_index, BookStage.TRANSLATE
+            )
+            if page.consumed_dependencies != expected_dependencies:
+                raise BookWorkflowError(
+                    "translation manifest dependency evidence does not match the "
+                    f"planned context for page {page.page_index + 1}"
+                )
             path = output_dir / page.translation_path
             artifact = self._relative(path)
             settled.append(
@@ -2401,7 +2746,7 @@ class BookStageWorker:
 
     def _review_targets(self) -> list[int]:
         targets: list[int] = []
-        for page_index in self._spec.selected_pages:
+        for page_index in self._spec.deliverable_pages:
             paths = self._paths(page_index)
             if paths.ocr_json.is_file() and paths.translation_json.is_file():
                 targets.append(page_index)
@@ -2413,6 +2758,17 @@ class BookStageWorker:
         A reviewed page's identity depends on its immediate neighbours, so a
         partial run must still supply them. Context pages are never reviewed.
         """
+        declared = {
+            dependency.prerequisite_page_index
+            for page_index in targets
+            for dependency in self._spec.dependencies_for(page_index, BookStage.REVISE)
+        }
+        if self._spec.prerequisite_pages:
+            return [
+                self._paths(page).ocr_json
+                for page in sorted(declared)
+                if self._paths(page).ocr_json.is_file()
+            ]
 
         selected = set(targets)
         context: list[int] = []
@@ -2458,6 +2814,7 @@ class BookStageWorker:
                 allow_unpriced_model=self._config.allow_unpriced_model,
                 price_policy=self._config.review_price_policy,
                 cancellation=self._cancellation,
+                dependency_root=self._root,
             )
         except FullBookCancelled as stop:
             # Reviewed pages and cached chunks already persisted stay reusable,
@@ -2502,6 +2859,14 @@ class BookStageWorker:
     ) -> list[tuple[BookBatchPage, _PageResult]]:
         settled: list[tuple[BookBatchPage, _PageResult]] = []
         for page in manifest.pages:
+            expected_dependencies = self._expected_dependencies(
+                page.page_index, BookStage.REVISE
+            )
+            if page.consumed_dependencies != expected_dependencies:
+                raise BookWorkflowError(
+                    "review manifest dependency evidence does not match the "
+                    f"planned context for page {page.page_index + 1}"
+                )
             reviewed = output_dir / page.reviewed_translation_path
             artifact = self._relative(reviewed)
             settled.append(
@@ -2693,6 +3058,7 @@ class BookStageWorker:
                     price_policy=self._config.review_price_policy,
                     vision_evidence_paths=vision_evidence_paths,
                     cancellation=self._cancellation,
+                    dependency_root=self._root,
                 )
             except TranslationSchemaError as error:
                 if not error.model_response or task.attempt < task.spec.max_attempts:

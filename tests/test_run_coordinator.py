@@ -441,6 +441,33 @@ def test_late_settlement_never_overwrites_a_newer_generation_or_request(
     assert read_run_request(run_request_path(root)) == newer_request
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    (
+        ("pass", JobState.COMPLETE),
+        ("blocked", JobState.NEEDS_REVIEW),
+        ("failed", JobState.FAILED),
+    ),
+)
+def test_finalization_result_controls_coordinator_settlement(
+    status: str, expected: JobState
+) -> None:
+    payload: dict[str, object] = {
+        "status": status,
+        "stage_blockers": ["proof"] if status == "blocked" else [],
+        "blocking_findings": [],
+        "blocking_checks": [],
+        "error": "output write failed" if status == "failed" else None,
+    }
+
+    projected = run_coordinator._finalization_state_from_summary(
+        {"finalization_result": payload}
+    )
+
+    assert projected is not None
+    assert projected[0] is expected
+
+
 def test_cooperative_stop_settles_as_stopped_without_false_completion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

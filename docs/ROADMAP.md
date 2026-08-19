@@ -858,9 +858,10 @@ change the production-model or cross-platform claims.
 
 ## Milestone 6.8 — Automatic repair, full-page vision comparison, and final approval
 
-**Status: planned in `plan_final.md`; not implemented.**
+**Status (2026-08-18): engineering implementation complete; sample quality
+acceptance remains open.**
 
-This is the next Mac milestone. It has three visible goals:
+This Mac milestone has four visible goals:
 
 1. Compare full-page vision models on the same nine reviewed pages. The user has
    authorized single full-page images from the current sample, including on
@@ -896,6 +897,81 @@ repeating saved paid calls, runs the correct final PDF checker, and shows a work
 preview when blocked. Acceptance cannot hide meaning or layout failures. The
 only accept-time waiver is the existing exact Japanese-residue waiver already
 understood by the final PDF check. Accepted runs are frozen.
+
+### Engineering result — 2026-08-18
+
+The implementation now has strict versioned contracts for output scope and
+context prerequisites, per-document vision permission, repair configuration,
+proposal and receipt identity, convergent text/crop-vision/layout repair,
+repair-session coordination, whole/subset finalization, immutable acceptance,
+and post-acceptance export. The existing Workbench exposes canonical queue
+evidence, inert proposals, exact reruns, measured costs, finalization state, and
+pass-only acceptance. Accepted runs block every upstream mutation through the
+shared run lock.
+
+The nine-page full-page comparison ran on pages 1, 8, 9, 10, 13, 29, 74, 81,
+and 112. Its final config ID is
+`7525d63ce70474fb1c74db5afb36bd5827126ac54f292c87db5bd6ce3fc2ddcb`.
+`openai/gpt-5.6-terra` through the pinned OpenAI route completed 0/9 requests
+because OpenRouter returned no available endpoint. `google/gemini-3.7-flash`
+through Google AI Studio produced 6/9 strict observations, cost
+`$0.1849635`, and failed all three required hard cases. Its task-weighted CER
+was `0.5660079882`, polygon F1 was `0.3777089783`, and strict completion was
+`0.6666666667`. Both exact candidate identities therefore have saved
+`repair_evidence=fail` and `ocr_layout_adapter=fail` decisions. Full-page
+repair remains disabled; crop-only repair is the available vision path.
+
+All persisted full-page report attempts total `$0.31847625` in measured network
+cost; this includes the final run and an earlier strict-schema calibration run.
+One successful manual schema probe preceded receipt persistence, so its exact
+cost and generation ID are not recoverable with the non-management API key.
+That exception is recorded as `needs_review` under
+`benchmarks/vision-pages/terra-gemini-2026-08-18/diagnostics/` rather than being
+silently included in or omitted from the final report.
+
+An isolated pages-1–10 run now proves the quality boundary without modifying
+the existing accepted 114-page artifacts. Pages 74 and 81 are recorded as
+context-only OCR dependencies and are absent from the deliverable PDF. The
+repair session settled `complete/resolved` with zero provider calls because the
+current canonical queue had no P0/P1 blocker on those 12 scheduled pages. Page
+8's reviewed, searchable text already contains the exact `IN` label, so no
+model proposal was needed or fabricated.
+
+Strict subset finalization passes all blocking checks for scope
+`baecc2760485bc05951745e78c9b3e155b45dedb3e52cb0769ada26544c6b8a3`.
+The 10-page translated PDF SHA-256 is
+`c9058ee746792df92f4166855944e9b0afe16f3e8d22a6509df28ad0bce3bbb3`;
+the source-reference PDF SHA-256 is
+`73dcb7f6d77fb619c3a75e759e99ec57bac588d0c1d93165b3d1de67175868a6`;
+and the passing audit SHA-256 is
+`1bdc91f87a521a4218604c9e84a65fceb82a5d5cfd909bdd41cd2d165cb51d2d`.
+The Workbench puts **Open final PDF**, **Retry**, and **Looks good** directly
+below the run title. **Looks good** records the local OS account, accepts the
+exact hash-bound snapshot, and locks the run; it has no separate reviewer or
+comment form. Human acceptance remains deliberately pending because
+implementation cannot click that decision for the user.
+
+### Verification evidence — 2026-08-18
+
+- `ruff check` and `pyright` pass with zero diagnostics.
+- The repository suite passes: 988 tests.
+- A wheel built from the final tree was installed into a new Python 3.12
+  environment under `/tmp`; 137 core run-request, repair, coordinator,
+  acceptance, manifest, and Workbench tests passed while importing only that
+  installed wheel.
+- The installed CLI inspected the real 114-page sample and reproduced its
+  document SHA-256 and page geometry.
+- Chromium exercised the packaged Workbench against the real run at 1600×1000
+  and 1024×900. It had no horizontal overflow, labelled the current artifact
+  `finalized` rather than `accepted`, hid acceptance/download controls without a
+  current transaction, and exposed the stale review evidence as a named error
+  instead of enabling mutation.
+- The isolated pages-1–10 PDF contains 10 translated pages and 10 matching
+  source-reference pages. Strict extraction on page 8 includes `IN Hannya Mask
+  ▶p.102`; acceptance preflight snapshot
+  `deeb3aa4b9d909c64a124374da05cd57fa4b65f9e954db0d9b3e96e13682c967`
+  binds the exact PDF, queue, ledger, report, manifest, and audit hashes.
+- Linux x86_64/AMD execution remains a Milestone 7 hardware gate.
 
 ### Done when
 
@@ -998,11 +1074,12 @@ interaction on Fedora.
 
 ## Immediate next action
 
-Start Milestone 6.8 Slice 1 from `plan_final.md`: add the saved full-page
-permission and build the nine-page `benchmark-vision-pages` comparison. Record
-the exact truth, model/provider setup, image hashes, privacy setting, quality,
-latency, cost, and pass/fail decision. Do not enable full-page repair until that
-exact setup passes.
+Keep full-page repair disabled: neither exact candidate passed the saved
+nine-page gate. The pages-1–10 subset is finalized and available in the
+Workbench as an explicitly unaccepted final preview. The next action is the
+user's visual review and immutable acceptance decision for that exact snapshot;
+only that human act can create the acceptance transaction and unlock the
+accepted download/export controls.
 
 Keep the accepted M5 Pro run unchanged. The Fedora CPU and optional ROCm work in
 Milestone 7 remains open for the physical Linux computer after this Mac work.

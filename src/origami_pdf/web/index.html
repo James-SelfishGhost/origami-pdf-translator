@@ -62,6 +62,20 @@
           </div>
         </header>
 
+        <section id="final-decision-bar" class="final-decision-bar" aria-labelledby="final-decision-title" hidden>
+          <div class="final-decision-copy">
+            <p class="eyebrow">Final decision</p>
+            <h3 id="final-decision-title">Checking the final PDF…</h3>
+            <p id="final-decision-note">The final checks are loading.</p>
+          </div>
+          <div class="final-decision-actions">
+            <a id="final-preview-action" class="button button-secondary" href="#" target="_blank" rel="noopener" hidden>Open final PDF</a>
+            <button id="final-retry" class="button button-secondary" type="button">Retry</button>
+            <button id="looks-good" class="button button-primary" type="button" disabled>Looks good</button>
+          </div>
+          <p id="final-decision-status" class="form-status" role="status"></p>
+        </section>
+
         <section class="fold-rail-wrap" aria-labelledby="progress-title">
           <div class="rail-heading"><div><p class="eyebrow">Persisted execution</p><h3 id="progress-title">Stage rail</h3></div><p id="poll-status" class="utility-text" aria-live="polite">Waiting for state</p></div>
           <section id="run-attention" class="run-attention" data-state="pending" role="region" aria-labelledby="attention-title" aria-live="polite" aria-atomic="true">
@@ -130,6 +144,78 @@
           </div>
         </section>
 
+        <section id="review-workbench" class="review-workbench" aria-labelledby="review-workbench-title">
+          <header class="instrument-heading">
+            <div><p class="eyebrow">Repair review approval</p><h3 id="review-workbench-title">Evidence workbench</h3></div>
+            <div class="instrument-actions"><button id="refresh-review" class="button button-secondary" type="button">Refresh evidence</button><button id="start-repair" class="button button-primary" type="button">Repair current blockers</button></div>
+          </header>
+          <p id="review-workbench-note" class="field-note">Canonical queue evidence is loading. Browser state never closes a finding.</p>
+          <div class="review-layout">
+            <aside class="finding-queue" aria-labelledby="finding-queue-title">
+              <div class="section-heading compact"><h4 id="finding-queue-title">Finding queue</h4><span id="queue-digest" class="utility-text mono">No digest</span></div>
+              <fieldset class="queue-filters"><legend class="eyebrow">Finding filters</legend>
+                <label class="field"><span>Page</span><select id="queue-page-filter"><option value="">All</option></select></label>
+                <label class="field"><span>Priority</span><select id="queue-priority-filter"><option value="">P0–P2</option><option>P0</option><option>P1</option><option>P2</option></select></label>
+                <label class="field"><span>Category</span><select id="queue-category-filter"><option value="">All</option></select></label>
+                <label class="field"><span>Stage / status</span><select id="queue-status-filter"><option value="">All</option></select></label>
+                <label class="field"><span>Page role</span><select id="queue-role-filter"><option value="">All</option><option value="deliverable">Deliverable</option><option value="context_prerequisite">Context prerequisite</option></select></label>
+              </fieldset>
+              <div id="queue-empty" class="empty-state"><strong>No current finding</strong><span>Refresh after a queue is persisted, or adjust the filters.</span></div>
+              <ol id="finding-list" class="finding-list" aria-label="Canonical review findings"></ol>
+            </aside>
+
+            <section class="evidence-bench" aria-labelledby="selected-finding-title">
+              <header class="selected-finding-header"><div><p id="selected-finding-kicker" class="eyebrow">No selection</p><h4 id="selected-finding-title" tabindex="-1">Select a queue finding</h4></div><span id="selected-finding-status" class="status-mark" data-state="pending">Pending</span></header>
+              <ol class="evidence-trace" aria-label="Selected evidence trace"><li data-trace="finding"><b>Finding</b><span id="trace-finding">—</span></li><li data-trace="source"><b>Source polygon</b><span id="trace-source">—</span></li><li data-trace="proposal"><b>Proposal</b><span id="trace-proposal">—</span></li><li data-trace="audit"><b>Audit disposition</b><span id="trace-audit">—</span></li></ol>
+              <div class="inspection-grid">
+                <figure class="crop-inspector"><figcaption><strong>Selected source region</strong><span id="crop-caption" class="utility-text">Normalized geometry</span></figcaption><div id="selected-crop" class="crop-canvas"><p class="viewer-empty">Choose a region-bound finding.</p></div></figure>
+                <article class="evidence-sheet"><h4>Source and English</h4><dl class="evidence-facts"><div><dt>OCR text</dt><dd id="evidence-ocr">—</dd></div><div><dt>OCR alternatives</dt><dd id="evidence-alternatives">—</dd></div><div><dt>Glossary matches</dt><dd id="evidence-glossary">—</dd></div><div><dt>Current English</dt><dd id="evidence-english">—</dd></div><div><dt>Dependency</dt><dd id="evidence-dependency">—</dd></div><div><dt>Validation</dt><dd id="evidence-validation">—</dd></div></dl></article>
+              </div>
+              <details class="evidence-details" open><summary>Protected geometry, overlays, audit, and provenance</summary><div class="evidence-detail-grid"><pre id="geometry-evidence" class="evidence-code">No geometry selected.</pre><dl class="evidence-facts"><div><dt>Model / provider</dt><dd id="evidence-model">—</dd></div><div><dt>Prompt / reasoning</dt><dd id="evidence-prompt">—</dd></div><div><dt>ZDR / input mode</dt><dd id="evidence-privacy">—</dd></div><div><dt>Receipt / cost</dt><dd id="evidence-cost">—</dd></div><div><dt>Proof / audit / queue hashes</dt><dd id="evidence-hashes">—</dd></div></dl></div></details>
+
+              <div class="decision-columns">
+                <form id="translation-decision-form" class="decision-sheet">
+                  <div><p class="eyebrow">Canonical region decision</p><h4>Translation and disposition</h4></div>
+                  <label class="field"><span>Disposition</span><select name="disposition"><option value="revised">Revised English</option><option value="accepted">Accept current English</option><option value="false_positive">False positive</option><option value="needs_review">Keep blocked</option></select></label>
+                  <label class="field"><span>English</span><textarea name="english" rows="4"></textarea></label>
+                  <label class="field"><span>Reviewer</span><input name="reviewer" autocomplete="off"></label>
+                  <label class="field"><span>Reason</span><textarea name="reason" rows="3"></textarea></label>
+                  <button class="button button-primary" type="submit">Save strict region decision</button>
+                  <p id="translation-decision-status" class="form-status" role="status"></p>
+                </form>
+                <form id="layout-decision-form" class="decision-sheet">
+                  <div><p class="eyebrow">Normalized layout intent</p><h4>Placement and cleanup</h4></div>
+                  <label class="field"><span>Replacement box (left, top, right, bottom)</span><input name="replacement_box" class="mono"></label>
+                  <p id="pixel-box-readout" class="field-note mono">Pixels: select a region</p>
+                  <label class="field"><span>Cleanup exclusion boxes, one per line</span><textarea name="cleanup_exclusions" class="mono" rows="3"></textarea></label>
+                  <label class="field"><span>Marker cleanup boxes, one per line</span><textarea name="marker_cleanup" class="mono" rows="3"></textarea></label>
+                  <label class="field"><span>Marker reinclude (preserve) boxes, one per line</span><textarea name="marker_reinclude" class="mono" rows="3"></textarea></label>
+                  <label class="field"><span>Reviewer</span><input name="reviewer" autocomplete="off"></label>
+                  <label class="field"><span>Layout reason</span><textarea name="reason" rows="3"></textarea></label>
+                  <button class="button button-secondary" type="submit">Save strict layout decision</button>
+                  <p id="layout-decision-status" class="form-status" role="status"></p>
+                </form>
+              </div>
+              <div class="rerun-strip"><div><p class="eyebrow">Fresh canonical preview</p><h4>Rerun one page</h4><p id="rerun-hashes" class="field-note mono">No persisted rerun selected.</p></div><label class="field"><span>Server plan</span><select id="rerun-plan"></select></label><label class="field"><span>Reviewer</span><input id="rerun-reviewer" autocomplete="off"></label><label class="field"><span>Reason</span><input id="rerun-reason"></label><button id="fresh-preview" class="button button-primary" type="button">Run selected plan</button></div>
+
+              <section id="proposal-review" class="proposal-review" aria-labelledby="proposal-title">
+                <header><div><p class="eyebrow">Inert model proposal</p><h4 id="proposal-title">No proposal selected</h4></div><span id="proposal-state" class="status-mark" data-state="pending">Separate from current</span></header>
+                <p id="proposal-rationale">A model proposal appears here without changing canonical English or layout.</p>
+                <dl class="evidence-facts proposal-facts"><div><dt>Changed fields</dt><dd id="proposal-changes">—</dd></div><div><dt>Preserve token / geometry checks</dt><dd id="proposal-validation">—</dd></div><div><dt>Evidence hash</dt><dd id="proposal-evidence">—</dd></div><div><dt>Route / fallback / uncertainty</dt><dd id="proposal-route">—</dd></div><div><dt>Cost</dt><dd id="proposal-cost">—</dd></div></dl>
+                <label class="field"><span>Reviewer</span><input id="proposal-reviewer" autocomplete="off"></label><label class="field"><span>Feedback or approval reason</span><textarea id="proposal-feedback" rows="3"></textarea></label>
+                <div class="proposal-actions"><button id="approve-proposal" class="button button-primary" type="button">Approve whole proposal</button><button id="approve-piece" class="button button-secondary" type="button">Approve valid piece</button><button id="reject-proposal" class="button button-secondary" type="button">Reject with feedback</button><button id="escalate-proposal" class="text-button" type="button">Escalate to manual review</button></div><p id="proposal-action-status" class="form-status" role="status"></p>
+              </section>
+            </section>
+          </div>
+
+          <div class="governance-grid">
+            <section class="governance-sheet" aria-labelledby="vision-privacy-title"><p class="eyebrow">Document-scoped privacy</p><h4 id="vision-privacy-title">Vision evidence</h4><p id="vision-scope-summary">No request loaded.</p><dl class="evidence-facts"><div><dt>Actual request scope</dt><dd id="vision-actual-scope">No image request</dd></div><div><dt>Crop-first mode</dt><dd id="vision-input-mode">—</dd></div><div><dt>Full-page measured gate</dt><dd id="vision-gate">Unavailable until the exact measured candidate passes.</dd></div><div><dt>Prepared crops</dt><dd id="vision-crops">—</dd></div><div><dt>Upload receipt / cost</dt><dd id="vision-receipt">—</dd></div></dl></section>
+            <section class="governance-sheet" aria-labelledby="repair-progress-title"><p class="eyebrow">Live coordinator</p><h4 id="repair-progress-title">Initial → repair → finalize</h4><p id="coordinator-summary">No coordinator record.</p><dl class="evidence-facts"><div><dt>Page states / caps</dt><dd id="repair-page-states">—</dd></div><div><dt>Cooperative stop</dt><dd id="repair-stop-state">—</dd></div><div><dt>Queue digest</dt><dd id="repair-queue-digest">—</dd></div><div><dt>Measured / estimated cost</dt><dd id="repair-cost-summary">—</dd></div></dl></section>
+            <form id="acceptance-form" class="governance-sheet acceptance-sheet" hidden aria-hidden="true"><p class="eyebrow">Technical approval record</p><h4>Exact acceptance snapshot</h4><p id="acceptance-reason">Acceptance is unavailable until the strict current finalization passes.</p><pre id="approval-summary" class="evidence-code">No passing approval snapshot.</pre><fieldset id="acceptance-fields" disabled hidden><input name="reviewer" type="hidden"><input name="comment" type="hidden"><input name="acknowledge_immutable_transaction" type="checkbox" checked><button id="accept-run" type="submit" hidden disabled>Looks good</button></fieldset><p id="acceptance-status" class="form-status mono" role="status"></p></form>
+            <form id="accepted-export-form" class="governance-sheet" hidden><p class="eyebrow">Separate post-acceptance export</p><h4>Copy accepted PDF</h4><p class="field-note">Copies only the immutable transaction-bound PDF. Existing different bytes are never overwritten.</p><label class="field"><span>Explicit absolute destination path</span><input name="destination" class="mono"></label><label class="toggle-field"><span><strong>I acknowledge this external destination</strong></span><input name="acknowledge_external_destination" type="checkbox"></label><button class="button button-secondary" type="submit">Export accepted PDF</button><p id="accepted-export-status" class="form-status mono" role="status"></p></form>
+          </div>
+        </section>
+
         <section class="contact-sheet-section" aria-labelledby="contact-title">
           <div class="section-heading"><div><p class="eyebrow">Page contact sheet</p><h3 id="contact-title">Book pages</h3></div><p id="page-selection-note" class="utility-text"></p></div>
           <div id="contact-loading" class="loading-row" role="status">Reading page ledger…</div>
@@ -146,7 +232,7 @@
           <section class="settings-section" aria-labelledby="common-title">
             <div class="section-heading compact"><h3 id="common-title">Common</h3><span id="request-version" class="utility-text mono"></span></div>
             <label class="toggle-field"><span><strong>Require zero data retention (ZDR)</strong><small>On restricts requests to ZDR endpoints. Off allows regular provider routing.</small></span><input type="checkbox" data-path="workflow.zdr"></label>
-            <label class="toggle-field"><span><strong>Allow cropped API uploads</strong><small>Corrective vision may send only configured bounded crops to its configured endpoints.</small></span><input type="checkbox" data-path="privacy.allow_bounded_crop_uploads"></label>
+            <label class="field"><span>Vision uploads for this document</span><select id="vision-upload-scope" data-path="privacy.vision_upload_scope"><option value="none">No images</option><option value="crops">Crops only</option><option value="crops_and_full_pages">Crops + full pages</option></select><small>Never carries to another document. A permission does not override the measured full-page gate; PDFs and multipage payloads are never sent.</small></label>
             <div class="field-group"><h4>Models</h4>
               <label class="field"><span>Translation</span><input type="text" data-path="workflow.translation_model" list="model-options" spellcheck="false"></label><p class="model-note" data-model-note="translation" role="status"></p>
               <label class="field"><span>Semantic review</span><input type="text" data-path="workflow.review_model" list="model-options" spellcheck="false"></label><p class="model-note" data-model-note="review" role="status"></p>

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from enum import StrEnum
@@ -31,6 +31,11 @@ from typing import Annotated, Any, Literal
 from dotenv import load_dotenv
 from pydantic import Field, field_validator, model_validator
 
+from .book_repair_coordinator import (
+    RepairCoordinatorRecord,
+    read_repair_coordinator_record,
+    repair_coordinator_path,
+)
 from .book_service import (
     API_CREDENTIAL_ENV_VAR,
     BookServiceError,
@@ -286,6 +291,7 @@ class JobState(StrEnum):
 
     READY = "ready"
     RUNNING = "running"
+    REPAIRING = "repairing"
     STOPPING = "stopping"
     STOPPED = "stopped"
     BLOCKED_CREDENTIALS = "blocked_credentials"
@@ -303,7 +309,7 @@ BLOCKED_JOB_STATES = frozenset(
         JobState.BLOCKED_GLOSSARY,
     }
 )
-ACTIVE_JOB_STATES = frozenset({JobState.RUNNING, JobState.STOPPING})
+ACTIVE_JOB_STATES = frozenset({JobState.RUNNING, JobState.REPAIRING, JobState.STOPPING})
 #: The states that have not finished an invocation, so they record no finish.
 _UNFINISHED_JOB_STATES = ACTIVE_JOB_STATES | {JobState.READY}
 _SETTLED_JOB_STATES = frozenset(
@@ -487,7 +493,12 @@ def read_run_job(path: str | Path) -> RunJob:
     return RunJob.model_validate_json(payload)
 
 
-def initial_run_job(request: RunRequest, *, clock: Clock = utc_now) -> RunJob:
+def initial_run_job(
+    request: RunRequest,
+    *,
+    clock: Clock = utc_now,
+    latest_identity: bool = False,
+) -> RunJob:
     """Return the ready job one persisted request describes before it runs."""
 
     now = aware_timestamp(clock())
@@ -499,7 +510,11 @@ def initial_run_job(request: RunRequest, *, clock: Clock = utc_now) -> RunJob:
     return RunJob(
         document_id=request.document_id,
         state=JobState.READY,
-        request_sha256=request.request_sha256(),
+        request_sha256=(
+            request.latest_request_sha256()
+            if latest_identity
+            else request.request_sha256()
+        ),
         page_count=request.page_count,
         requested_pages=requested,
         prerequisite_pages=request.prerequisite_pages,
@@ -874,6 +889,9 @@ class RunProgressProjection(StrictModel):
     report_artifact: RelativePath | None = None
     progress_artifact: RelativePath | None = None
     retry_artifact: RelativePath | None = None
+    repair: RepairCoordinatorRecord | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def project_progress(
@@ -896,12 +914,17 @@ def project_progress(
     ledger = _read_optional_ledger(root / LEDGER_ARTIFACT_NAME)
     report = _read_optional_report(root / REPORT_ARTIFACT_NAME)
     request = _read_optional_request(root)
+    repair_path = repair_coordinator_path(root)
+    repair = (
+        read_repair_coordinator_record(repair_path) if repair_path.is_file() else None
+    )
     configured = _configured_stages(ledger, request)
     selected = job.selected_pages
     return RunProgressProjection(
         document_id=job.document_id,
         job=job,
         blocked=job.blocked,
+        repair=repair,
         active_provider_calls=tuple(active_provider_calls),
         stages=_stage_rails(ledger, job, configured=configured, selected=selected),
         document=_document_rails(root, job),
@@ -1440,7 +1463,9 @@ class RunCoordinator:
                             "settings cannot be saved while this run is "
                             f"{current.state.value}"
                         )
-                    ready = initial_run_job(request, clock=self._clock)
+                    ready = initial_run_job(
+                        request, clock=self._clock, latest_identity=True
+                    )
                     write_run_request(run_request_path(root), request)
                     write_run_job(run_job_path(root), ready)
             except RunMutationBusy as error:
@@ -1510,6 +1535,36 @@ class RunCoordinator:
                     "stopping after the work already submitted settles and persists"
                 ),
                 stop_requested=True,
+            )
+
+    def reconcile_finalization(
+        self, run_dir: str | Path, result: Mapping[str, object]
+    ) -> RunJob:
+        """Persist the same job disposition used after automatic finalization."""
+
+        root = resolve_run_dir(run_dir)
+        with _job_lock(root):
+            job = self._reconciled(root, self._require_job(root))
+            request_sha256 = result.get("request_sha256")
+            if request_sha256 != job.request_sha256:
+                raise JobStateConflict(
+                    "manual finalization belongs to another persisted run request"
+                )
+            disposition = _finalization_state_from_summary(
+                {"finalization_result": dict(result)}
+            )
+            if disposition is None:
+                raise JobStateConflict(
+                    "manual finalization returned no recognized disposition"
+                )
+            state, message = disposition
+            return self._persist(
+                root,
+                job,
+                state=state,
+                message=message,
+                cutoff=job.cutoff,
+                blocked=None,
             )
 
     def shutdown(self, *, timeout: float | None = None) -> None:
@@ -1653,7 +1708,20 @@ class RunCoordinator:
         summary: dict[str, Any] | None = None
         failure: str | None = None
         try:
-            summary = execute_book_run(root, request, cancellation=token)
+            repair = request.workflow.repair
+            if repair is not None and repair.enabled:
+                summary = execute_book_run(
+                    root,
+                    request,
+                    cancellation=token,
+                    phase_observer=lambda phase: self._observe_phase(root, job, phase),
+                )
+            else:
+                summary = execute_book_run(
+                    root,
+                    request,
+                    cancellation=token,
+                )
         except RunMutationBusy as error:
             failure = f"busy: {error}"
         except FullBookCancelled as error:  # pragma: no cover - defensive
@@ -1680,6 +1748,30 @@ class RunCoordinator:
                 live = self._live.get(root)
                 if live is not None and live.generation == job.generation:
                     del self._live[root]
+
+    def _observe_phase(
+        self,
+        root: Path,
+        job: RunJob,
+        phase: Literal["repairing"],
+    ) -> None:
+        """Persist the enabled-repair phase only after initial stages settle."""
+
+        with _job_lock(root):
+            current = self._read_job(root)
+            if current is None or (
+                current.generation != job.generation
+                or current.request_sha256 != job.request_sha256
+            ):
+                return
+            if phase == "repairing" and current.state is JobState.RUNNING:
+                self._persist(
+                    root,
+                    current,
+                    state=JobState.REPAIRING,
+                    message="initial stages settled; bounded repair is running",
+                    blocked=None,
+                )
 
     def _settle(
         self,
@@ -1732,6 +1824,17 @@ class RunCoordinator:
                 cutoff=cutoff,
                 blocked=blocked,
                 stop_requested=True,
+            )
+        finalization = _finalization_state_from_summary(summary)
+        if finalization is not None:
+            state, message = finalization
+            return self._persist(
+                root,
+                job,
+                state=state,
+                message=message,
+                cutoff=cutoff,
+                blocked=None,
             )
         if blocked is not None:
             return self._persist(
@@ -1941,6 +2044,39 @@ def _block_from_summary(summary: dict[str, Any] | None) -> JobBlock | None:
     )
 
 
+def _finalization_state_from_summary(
+    summary: dict[str, Any] | None,
+) -> tuple[JobState, str] | None:
+    """Project the authoritative typed finalization service disposition."""
+
+    if summary is None:
+        return None
+    payload = summary.get("finalization_result")
+    if not isinstance(payload, dict):
+        return None
+    status = payload.get("status")
+    if status == "pass":
+        return JobState.COMPLETE, "strict finalization passed"
+    if status == "blocked":
+        count = sum(
+            len(payload.get(field, ()))
+            for field in (
+                "stage_blockers",
+                "blocking_findings",
+                "blocking_checks",
+            )
+            if isinstance(payload.get(field, ()), (list, tuple))
+        )
+        return (
+            JobState.NEEDS_REVIEW,
+            f"strict finalization has {count} blocking outcome(s)",
+        )
+    if status == "failed":
+        detail = str(payload.get("error") or "strict finalization service failed")
+        return JobState.FAILED, detail
+    return None
+
+
 def _settled_state(report: FullBookRunReport | None) -> tuple[JobState, str]:
     if report is None:
         return (
@@ -1948,7 +2084,7 @@ def _settled_state(report: FullBookRunReport | None) -> tuple[JobState, str]:
             "the invocation wrote no run report, so nothing settled",
         )
     if report.status is RunProgressState.COMPLETE:
-        return JobState.COMPLETE, "every selected page settled as accepted"
+        return JobState.COMPLETE, "every selected page stage settled complete"
     if report.status is RunProgressState.NEEDS_REVIEW:
         return (
             JobState.NEEDS_REVIEW,

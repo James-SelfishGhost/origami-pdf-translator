@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 from collections import Counter
@@ -22,9 +23,11 @@ from origami_pdf.ocr import OCRPage, read_ocr_page
 from ..full_book import (
     BookStage,
     Cancellation,
+    ConsumedArtifactDependency,
     FullBookCancelled,
     provider_call_activity,
 )
+from ..progress import normalize_relative_path
 from .corrective_vision import semantic_review_vision_evidence
 from .glossary import GlossaryArtifact
 from .models import (
@@ -301,6 +304,7 @@ class PacketReviewPage(StrictModel):
     reviewed_translation_sha256: Sha256
     scorecard_path: Annotated[str, Field(min_length=1)]
     scorecard_sha256: Sha256
+    consumed_dependencies: tuple[ConsumedArtifactDependency, ...] = ()
     region_count: Annotated[int, Field(gt=0)]
     accepted: Annotated[int, Field(ge=0)]
     revised: Annotated[int, Field(ge=0)]
@@ -345,7 +349,7 @@ class _ReviewPageFailure(StrictModel):
 
 
 class TranslationReviewPacketManifest(StrictModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 2
     document_id: Sha256
     glossary_version: Annotated[str, Field(min_length=1)]
     model: Annotated[str, Field(min_length=1)]
@@ -438,6 +442,7 @@ def review_translation_packet(
     price_policy: ModelPricePolicy | None = None,
     vision_evidence_paths: Mapping[int, Path] | None = None,
     cancellation: Cancellation | None = None,
+    dependency_root: Path | None = None,
 ) -> TranslationReviewPacketManifest:
     """Review one translated packet into revisions, reviewed pages and scorecards.
 
@@ -521,8 +526,41 @@ def review_translation_packet(
         if halo.page_index in context_pages:
             raise ValueError("context OCR page indexes must be unique")
         context_pages[halo.page_index] = halo
+    context_path_by_index = {
+        page.page_index: Path(path) for page, path in zip(pages, targets, strict=True)
+    }
+    context_path_by_index.update(
+        {read_ocr_page(Path(path)).page_index: Path(path) for path in context_ocr_paths}
+    )
+    resolved_dependency_root = (
+        Path(dependency_root).expanduser().resolve()
+        if dependency_root is not None
+        else Path(
+            os.path.commonpath(
+                [
+                    str(Path(path).expanduser().resolve().parent)
+                    for path in [*targets, *context_ocr_paths]
+                ]
+            )
+        )
+    )
     for page in pages:
         context_pages[page.page_index] = page
+    dependencies_by_page = {
+        page.page_index: tuple(
+            ConsumedArtifactDependency(
+                prerequisite_page_index=neighbor,
+                required_stage=BookStage.OCR,
+                artifact_path=_relative_dependency_path(
+                    context_path_by_index[neighbor], resolved_dependency_root
+                ),
+                artifact_sha256=_sha256_path(context_path_by_index[neighbor]),
+            )
+            for neighbor in (page.page_index - 1, page.page_index + 1)
+            if neighbor in context_path_by_index
+        )
+        for page in pages
+    }
 
     effective_price_policy = resolve_model_price_policy(
         model,
@@ -564,6 +602,7 @@ def review_translation_packet(
             price_policy=effective_price_policy,
             reasoning=reasoning,
             request_context_limit_tokens=request_context_limit_tokens,
+            consumed_dependencies=dependencies_by_page[request.context.page_index],
             effective_glossary_bindings=[
                 (item.region_id, chunk.glossary)
                 for chunk in page_chunks
@@ -590,6 +629,7 @@ def review_translation_packet(
                 price_policy=effective_price_policy,
                 reasoning=reasoning,
                 request_context_limit_tokens=request_context_limit_tokens,
+                consumed_dependencies=dependencies_by_page[request.context.page_index],
             )
             for chunk_index, request in enumerate(page_chunks)
         ]
@@ -862,6 +902,7 @@ def review_translation_packet(
                 source_ocr_sha256=_sha256_path(targets[index]),
                 source_translation_sha256=_sha256_path(drafts[index]),
                 review_request_sha256=review.review_request_sha256,
+                consumed_dependencies=dependencies_by_page[page.page_index],
                 review_path=paths[index].review.name,
                 review_sha256=_sha256_path(paths[index].review),
                 revision_path=paths[index].revision.name,
@@ -1190,6 +1231,7 @@ def _review_request_sha256(
     reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
     request_context_limit_tokens: int | None = None,
     effective_glossary_bindings: Sequence[tuple[str, Sequence[GlossaryEntry]]] = (),
+    consumed_dependencies: Sequence[ConsumedArtifactDependency] = (),
 ) -> str:
     """Digest every input that can change the review, its routing, or its price.
 
@@ -1228,6 +1270,10 @@ def _review_request_sha256(
             "source_request_sha256": artifact.request_sha256,
         },
     }
+    if consumed_dependencies:
+        payload["consumed_dependencies"] = [
+            dependency.model_dump(mode="json") for dependency in consumed_dependencies
+        ]
     if effective_glossary_bindings:
         payload["effective_glossary_bindings"] = [
             {
@@ -1262,6 +1308,7 @@ def _review_chunk_request_sha256(
     price_policy: ModelPricePolicy,
     reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
     request_context_limit_tokens: int | None = None,
+    consumed_dependencies: Sequence[ConsumedArtifactDependency] = (),
 ) -> str:
     page_like_request_sha256 = _review_request_sha256(
         request,
@@ -1274,6 +1321,7 @@ def _review_chunk_request_sha256(
         price_policy=price_policy,
         reasoning=reasoning,
         request_context_limit_tokens=request_context_limit_tokens,
+        consumed_dependencies=consumed_dependencies,
     )
     canonical = json.dumps(
         {
@@ -1897,6 +1945,17 @@ def _effective_criterion(
             notes="The reviewer's exact correction was already present.",
         )
     return criterion
+
+
+def _relative_dependency_path(path: Path, root: Path | None) -> str:
+    if root is None:
+        raise ValueError("dependency_root is required")
+    resolved_root = Path(root).expanduser().resolve()
+    resolved = Path(path).expanduser().resolve()
+    try:
+        return normalize_relative_path(resolved.relative_to(resolved_root).as_posix())
+    except ValueError as error:
+        raise ValueError(f"context dependency escapes its run root: {path}") from error
 
 
 def _scorecard(

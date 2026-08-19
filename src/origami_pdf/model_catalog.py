@@ -67,6 +67,26 @@ def _optional_boolean(value: Mapping[str, Any], name: str) -> bool | None:
     return candidate
 
 
+def _observed_modalities(
+    architecture: Mapping[str, Any], name: str
+) -> tuple[str, ...] | None:
+    if name not in architecture or architecture[name] is None:
+        return None
+    raw = architecture[name]
+    if (
+        not isinstance(raw, list)
+        or len(raw) > 16
+        or any(
+            not isinstance(modality, str)
+            or not modality.strip()
+            or len(modality.strip()) > 64
+            for modality in raw
+        )
+    ):
+        raise ValueError(f"{name} is not a bounded string list")
+    return tuple(sorted({modality.strip().lower() for modality in raw}))
+
+
 def _reasoning_capability(record: Mapping[str, Any]) -> ModelReasoningCapability | None:
     parameters_value = record.get("supported_parameters", _MISSING)
     parameters: frozenset[str] | None
@@ -178,13 +198,36 @@ def normalize_openrouter_model(
         context_length = context_length or provider_context
         max_output_tokens = _optional_integer(top_provider, "max_completion_tokens")
         reasoning = _reasoning_capability(value)
-        if context_length is None and max_output_tokens is None and reasoning is None:
+        architecture_value = value.get("architecture", _MISSING)
+        input_modalities: tuple[str, ...] | None = None
+        output_modalities: tuple[str, ...] | None = None
+        if architecture_value is not _MISSING and architecture_value is not None:
+            if not isinstance(architecture_value, Mapping):
+                raise TypeError("architecture metadata is not an object")
+            input_modalities = _observed_modalities(
+                architecture_value, "input_modalities"
+            )
+            output_modalities = _observed_modalities(
+                architecture_value, "output_modalities"
+            )
+        if (
+            context_length is None
+            and max_output_tokens is None
+            and reasoning is None
+            and input_modalities is None
+            and output_modalities is None
+        ):
             return None
         return ModelSnapshot(
             model=model,
             context_length_tokens=context_length,
             max_output_tokens=max_output_tokens,
             reasoning=reasoning,
+            input_modalities=input_modalities or (),
+            output_modalities=output_modalities or (),
+            image_input=(
+                None if input_modalities is None else "image" in input_modalities
+            ),
             route_available=None,
             zdr_route_available=None,
             capability_verified=True,

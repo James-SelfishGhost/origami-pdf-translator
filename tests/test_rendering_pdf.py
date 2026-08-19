@@ -14,10 +14,12 @@ from reportlab.pdfgen import canvas
 from typer.testing import CliRunner
 
 import origami_pdf.cli as cli_module
+import origami_pdf.rendering.assembly as assembly_module
 import origami_pdf.rendering.audit as rendering_audit
 import origami_pdf.rendering.workflow as rendering_workflow
 from origami_pdf.rendering import (
     AssemblyError,
+    AssemblyWriteError,
     AuditCheck,
     AuditReport,
     AuditStatus,
@@ -511,6 +513,22 @@ def test_assembly_rejects_unsafe_metadata(
         )
 
 
+def test_assembly_classifies_output_write_failures_as_service_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page_pdf = tmp_path / "page.pdf"
+    document = canvas.Canvas(str(page_pdf), pagesize=(200, 100))
+    document.showPage()
+    document.save()
+
+    def refuse_replace(source: Path, destination: Path) -> None:
+        raise PermissionError("read-only output")
+
+    monkeypatch.setattr(assembly_module.os, "replace", refuse_replace)
+    with pytest.raises(AssemblyWriteError, match="cannot write assembled PDF"):
+        assemble_pdf([page_pdf], tmp_path / "unwritable.pdf")
+
+
 def test_japanese_unicode_residue_is_detected_in_generated_pdf(tmp_path: Path) -> None:
     output = tmp_path / "japanese.pdf"
     pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
@@ -542,7 +560,6 @@ def test_raster_japanese_residue_blocks_visible_text(
     assert result.status is AuditStatus.FAIL
     assert result.blocking is True
     assert "Japanese residue" in result.message
-
 
 
 def test_raster_japanese_residue_ignores_reviewed_false_positive(

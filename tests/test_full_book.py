@@ -14,12 +14,16 @@ from origami_pdf.full_book import (
     LEDGER_ARTIFACT_NAME,
     REPORT_ARTIFACT_NAME,
     BookStage,
+    ConsumedArtifactDependency,
     FullBookCancelled,
     FullBookError,
     FullBookLedger,
     FullBookRunReport,
     FullBookRunSpec,
+    PageDependencyRequirement,
     PageLedger,
+    PageRequirement,
+    PageRole,
     StageConfiguration,
     StageEntry,
     StageOutcome,
@@ -1938,3 +1942,189 @@ def test_report_refuses_to_describe_unsettled_work_as_settled(
     fields.update(overrides)
     with pytest.raises(ValidationError, match=match):
         FullBookRunReport(**fields)  # type: ignore[arg-type]
+
+
+def test_v1_run_spec_migrates_to_authoritative_v2_requirements() -> None:
+    stages = (BookStage.OCR, BookStage.TRANSLATE, BookStage.PROOF)
+    migrated = FullBookRunSpec.model_validate(
+        {
+            "schema_version": 1,
+            "document_id": DOCUMENT_ID,
+            "source_sha256": DOCUMENT_ID,
+            "page_count": 3,
+            "stages": stages,
+            "stage_configs": stage_configs(stages),
+            "reference_pages": (2,),
+            "execute_pages": (0, 2),
+        }
+    )
+
+    assert migrated.schema_version == 2
+    assert migrated.deliverable_pages == (0,)
+    assert migrated.prerequisite_pages == (2,)
+    assert migrated.requirement_for(2).terminal_stage is BookStage.OCR
+    assert migrated.requirement_for(0).dependencies == (
+        PageDependencyRequirement(
+            prerequisite_page_index=2,
+            consumer_stage=BookStage.TRANSLATE,
+            required_stage=BookStage.OCR,
+        ),
+    )
+    persisted = migrated.model_dump(mode="json")
+    assert persisted["schema_version"] == 2
+    assert "execute_pages" not in persisted
+
+
+def test_prerequisite_stops_at_last_context_stage_and_is_never_proofed(
+    tmp_path: Path,
+) -> None:
+    stages = (BookStage.OCR, BookStage.TRANSLATE, BookStage.PROOF)
+    spec = FullBookRunSpec(
+        document_id=DOCUMENT_ID,
+        source_sha256=DOCUMENT_ID,
+        page_count=2,
+        stages=stages,
+        stage_configs=stage_configs(stages),
+        page_requirements=(
+            PageRequirement(
+                page_index=0,
+                role=PageRole.DELIVERABLE,
+                terminal_stage=BookStage.PROOF,
+                dependencies=(
+                    PageDependencyRequirement(
+                        prerequisite_page_index=1,
+                        consumer_stage=BookStage.TRANSLATE,
+                        required_stage=BookStage.OCR,
+                    ),
+                ),
+            ),
+            PageRequirement(
+                page_index=1,
+                role=PageRole.CONTEXT_PREREQUISITE,
+                terminal_stage=BookStage.OCR,
+            ),
+        ),
+        reference_pages=(1,),
+    )
+    tasks: list[StageTask] = []
+
+    def worker(task: StageTask) -> StageOutcome:
+        tasks.append(task)
+        return StageOutcome(
+            status=StageOutcomeStatus.COMPLETE,
+            output_artifact=write_output(task),
+        )
+
+    report = run_full_book(spec, tmp_path, worker=worker, clock=lambda: NOW)
+
+    assert report.completed_pages == (0, 1)
+    assert [(task.page_index, task.stage) for task in tasks] == [
+        (1, BookStage.OCR),
+        (0, BookStage.OCR),
+        (0, BookStage.TRANSLATE),
+        (0, BookStage.PROOF),
+    ]
+    translation = next(task for task in tasks if task.stage is BookStage.TRANSLATE)
+    assert translation.consumed_dependencies == (
+        ConsumedArtifactDependency(
+            prerequisite_page_index=1,
+            required_stage=BookStage.OCR,
+            artifact_path="pages/page-0002/ocr.json",
+            artifact_sha256=translation.consumed_dependencies[0].artifact_sha256,
+        ),
+    )
+    stale_path = tmp_path / "pages/page-0002/proof.json"
+    stale_path.write_text('{"stale":"proof finding"}', encoding="utf-8")
+    ledger = read_ledger(tmp_path / LEDGER_ARTIFACT_NAME)
+    stale_proof = StageEntry(
+        stage=BookStage.PROOF,
+        state=StageState.NEEDS_REVIEW,
+        attempts=1,
+        updated_at=ledger.updated_at,
+        input_identity=OTHER_DIGEST,
+        config_identity=OTHER_DIGEST,
+        output_artifact=stale_path.relative_to(tmp_path).as_posix(),
+        output_sha256=hashlib.sha256(stale_path.read_bytes()).hexdigest(),
+        detail="stale prerequisite-only proof finding",
+    )
+    pages = list(ledger.pages)
+    prerequisite = pages[1]
+    pages[1] = PageLedger(
+        page_index=1,
+        stages=tuple(
+            stale_proof if entry.stage is BookStage.PROOF else entry
+            for entry in prerequisite.stages
+        ),
+    )
+    write_ledger(
+        tmp_path / LEDGER_ARTIFACT_NAME,
+        ledger.model_copy(update={"pages": tuple(pages)}),
+    )
+    unexpected: list[StageKey] = []
+    resumed = run_full_book(
+        spec,
+        tmp_path,
+        worker=recording_worker(unexpected),
+        clock=lambda: NOW,
+    )
+    assert unexpected == []
+    assert resumed.status is RunProgressState.COMPLETE
+    assert resumed.reviews == ()
+
+
+def test_changed_context_hash_invalidates_only_its_consumer(tmp_path: Path) -> None:
+    stages = (BookStage.OCR, BookStage.TRANSLATE, BookStage.PROOF)
+    spec = FullBookRunSpec(
+        document_id=DOCUMENT_ID,
+        source_sha256=DOCUMENT_ID,
+        page_count=3,
+        stages=stages,
+        stage_configs=stage_configs(stages),
+        page_requirements=(
+            PageRequirement(
+                page_index=0,
+                role=PageRole.DELIVERABLE,
+                terminal_stage=BookStage.PROOF,
+                dependencies=(
+                    PageDependencyRequirement(
+                        prerequisite_page_index=2,
+                        consumer_stage=BookStage.TRANSLATE,
+                        required_stage=BookStage.OCR,
+                    ),
+                ),
+            ),
+            PageRequirement(
+                page_index=1,
+                role=PageRole.DELIVERABLE,
+                terminal_stage=BookStage.PROOF,
+            ),
+            PageRequirement(
+                page_index=2,
+                role=PageRole.CONTEXT_PREREQUISITE,
+                terminal_stage=BookStage.OCR,
+            ),
+        ),
+        reference_pages=(2,),
+    )
+    run_full_book(
+        spec,
+        tmp_path,
+        worker=recording_worker([]),
+        clock=lambda: NOW,
+    )
+    prerequisite = tmp_path / "pages/page-0003/ocr.json"
+    prerequisite.write_text('{"changed":true}', encoding="utf-8")
+    rerun: list[StageKey] = []
+
+    run_full_book(
+        spec,
+        tmp_path,
+        worker=recording_worker(rerun, nonce="v2"),
+        clock=lambda: NOW,
+    )
+
+    assert rerun == [
+        (2, BookStage.OCR),
+        (0, BookStage.TRANSLATE),
+        (0, BookStage.PROOF),
+    ]

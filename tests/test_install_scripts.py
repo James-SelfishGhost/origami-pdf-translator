@@ -191,7 +191,7 @@ def test_fedora_installer_sets_up_locked_cpu_environment(tmp_path: Path) -> None
     fake_bin.mkdir()
     command_log = tmp_path / "commands.log"
     _write_fake_uname(fake_bin, system="Linux", machine="x86_64")
-    _write_executable(fake_bin / "sudo", "#!/usr/bin/env bash\nexec \"$@\"\n")
+    _write_executable(fake_bin / "sudo", '#!/usr/bin/env bash\nexec "$@"\n')
     _write_executable(
         fake_bin / "dnf",
         """#!/usr/bin/env bash
@@ -273,7 +273,7 @@ def test_managed_stdin_install_and_explicit_update_check(tmp_path: Path) -> None
     fake_bin.mkdir()
     command_log = tmp_path / "commands.log"
     _write_fake_uname(fake_bin, system="Linux", machine="x86_64")
-    _write_executable(fake_bin / "sudo", "#!/usr/bin/env bash\nexec \"$@\"\n")
+    _write_executable(fake_bin / "sudo", '#!/usr/bin/env bash\nexec "$@"\n')
     _write_executable(fake_bin / "dnf", "#!/usr/bin/env bash\nexit 0\n")
     _write_fake_uv(fake_bin)
     _write_executable(

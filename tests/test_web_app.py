@@ -4,6 +4,8 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
+import subprocess
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -547,6 +549,7 @@ def test_opening_a_run_preserves_its_existing_glossary_bytes(tmp_path: Path) -> 
     assert glossary_path.read_bytes() == existing_bytes
     assert read_glossary(glossary_path).glossary_version == "operator-reviewed-v7"
 
+
 def test_default_glossary_seeding_uses_the_run_mutation_boundary(
     tmp_path: Path,
 ) -> None:
@@ -607,7 +610,9 @@ def test_glossary_migration_failure_does_not_hide_other_runs(
         healthy_id,
     }
     blocked = next(run for run in state["runs"] if run["document_id"] == blocked_id)
-    assert any("default glossary could not be seeded" in item for item in blocked["warnings"])
+    assert any(
+        "default glossary could not be seeded" in item for item in blocked["warnings"]
+    )
     assert str(tmp_path) not in body.decode("utf-8")
 
 
@@ -903,7 +908,7 @@ def test_save_persists_selected_observations_and_drops_stale_snapshots(
     assert "manual/provider-model" in stored.unverified_models()
 
 
-def test_run_library_labels_audited_artifacts_accepted(tmp_path: Path) -> None:
+def test_run_library_does_not_label_audited_artifacts_accepted(tmp_path: Path) -> None:
     run_root = tmp_path / "runs"
     payload = build_pdf(1)
     coordinator = AcceptedCoordinator()
@@ -916,7 +921,7 @@ def test_run_library_labels_audited_artifacts_accepted(tmp_path: Path) -> None:
     assert status == 200
     assert len(state["runs"]) == 1
     assert state["runs"][0]["document_id"] == uploaded["run"]["document_id"]
-    assert state["runs"][0]["state"] == "accepted"
+    assert state["runs"][0]["state"] == "ready"
 
 
 def test_app_state_never_returns_the_api_secret(tmp_path: Path) -> None:
@@ -948,6 +953,8 @@ def test_request_round_trips_and_auto_includes_prerequisites(tmp_path: Path) -> 
         status, _, body = request(server, f"/api/runs/{document_id}/request")
         persisted = json.loads(body)["request"]
         edited = json.loads(json.dumps(persisted))
+        edited["schema_version"] = 1
+        edited.pop("vision_input_mode")
         edited["requested_pages"] = [73]
         edited.pop("prerequisite_pages", None)
         edited["workflow"]["zdr"] = False
@@ -984,7 +991,7 @@ def test_request_round_trips_and_auto_includes_prerequisites(tmp_path: Path) -> 
     assert saved["request"]["prerequisite_pages"]
     assert 73 not in saved["request"]["prerequisite_pages"]
     assert saved["request"]["workflow"]["zdr"] is False
-    assert saved["request"]["privacy"] == {"allow_bounded_crop_uploads": True}
+    assert saved["request"]["privacy"] == {"vision_upload_scope": "crops"}
 
     stored = read_run_request(run_request_path(run_root / document_id))
     assert stored.requested_pages == (73,)
@@ -1377,6 +1384,67 @@ def test_review_queue_route_never_exposes_the_run_root(
     assert str(tmp_path) not in response[2].decode("utf-8")
 
 
+def test_review_queue_route_preserves_semantically_identical_queue(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    class QueueStub(SimpleNamespace):
+        def model_dump(self, *, mode: str, exclude: set[str]) -> dict[str, object]:
+            assert mode == "json"
+            payload: dict[str, object] = {
+                "status": self.status,
+                "include_informational": self.include_informational,
+                "page_count": self.page_count,
+                "reviewed_pages": self.reviewed_pages,
+                "items": self.items,
+            }
+            return {key: value for key, value in payload.items() if key not in exclude}
+
+    run_root = tmp_path / "runs"
+    payload = build_pdf(1)
+    document_id = hashlib.sha256(payload).hexdigest()
+    base = {
+        "status": "clear",
+        "include_informational": False,
+        "page_count": 1,
+        "reviewed_pages": (),
+        "items": (),
+        "counts": SimpleNamespace(
+            by_priority=dict.fromkeys(ReviewPriority, 0),
+            by_category={},
+        ),
+        "ledger": SimpleNamespace(artifact="full_book.ledger.json"),
+        "report": None,
+        "document_id": document_id,
+    }
+    existing = QueueStub(**base, generated_at=datetime(2026, 8, 17, 12, 0, tzinfo=UTC))
+    rebuilt = QueueStub(**base, generated_at=datetime(2026, 8, 18, 12, 0, tzinfo=UTC))
+    monkeypatch.setattr(
+        web_app, "build_review_queue", lambda *_args, **_kwargs: rebuilt
+    )
+    monkeypatch.setattr(web_app, "read_review_queue", lambda _path: existing)
+    monkeypatch.setattr(
+        web_app,
+        "write_review_queue",
+        lambda *_args, **_kwargs: pytest.fail(
+            "generated_at-only changes must not rewrite the canonical queue"
+        ),
+    )
+
+    with running_server(run_root) as server:
+        upload(server, payload, "one.pdf")
+        queue_path = web_app.review_queue_path(run_root / document_id)
+        queue_path.parent.mkdir(parents=True, exist_ok=True)
+        queue_path.write_text("{}")
+        response = request(
+            server, f"/api/runs/{document_id}/review-queue", method="POST"
+        )
+
+    assert response[0] == 200
+    assert json.loads(response[2])["queue"]["generated_at"] == (
+        "2026-08-17T12:00:00+00:00"
+    )
+
+
 def test_review_editor_is_mounted_inside_each_run(tmp_path: Path) -> None:
     run_root = tmp_path / "runs"
     payload = build_pdf(1)
@@ -1457,12 +1525,14 @@ def test_workbench_serializes_request_saves_and_start(tmp_path: Path) -> None:
         script = request(server, "/app.js")[2].decode("utf-8")
 
     save_action = script[
-        script.index("async function saveRequest()") :
-        script.index("async function runAction(action)")
+        script.index("async function saveRequest()") : script.index(
+            "async function runAction(action)"
+        )
     ]
     start_action = script[
-        script.index("async function runAction(action)") :
-        script.index("async function buildReviewDraft()")
+        script.index("async function runAction(action)") : script.index(
+            "async function buildReviewDraft()"
+        )
     ]
 
     assert "if (!currentRunId() || state.actionBusy) return false;" in save_action
@@ -1485,25 +1555,31 @@ def test_workbench_applies_deepseek_profile_only_on_model_selection(
         script = request(server, "/app.js")[2].decode("utf-8")
 
     profile_map = script[
-        script.index("const projectModelProfiles = {") :
-        script.index("const pricePolicies = [")
+        script.index("const projectModelProfiles = {") : script.index(
+            "const pricePolicies = ["
+        )
     ]
     profile_application = script[
-        script.index("function applyProjectModelProfile(stage)") :
-        script.index("function defaultVerifiedReasoning(capability)")
+        script.index("function applyProjectModelProfile(stage)") : script.index(
+            "function defaultVerifiedReasoning(capability)"
+        )
     ]
     model_change = script[
-        script.index("$('request-form').addEventListener('change', (event) => {") :
-        script.index("$('limit-stage').addEventListener('change', () => {")
+        script.index(
+            "$('request-form').addEventListener('change', (event) => {"
+        ) : script.index("$('limit-stage').addEventListener('change', () => {")
     ]
     normal_render = script[
-        script.index("function renderRequest()") :
-        script.index("function markRequestDirty()")
+        script.index("function renderRequest()") : script.index(
+            "function markRequestDirty()"
+        )
     ]
 
     assert "'deepseek/deepseek-v4-flash-0731': {" in profile_map
     assert "maxOutputTokens: 8192" in profile_map
-    assert "reasoning: { mode: 'effort', effort: 'low', max_tokens: null }" in profile_map
+    assert (
+        "reasoning: { mode: 'effort', effort: 'low', max_tokens: null }" in profile_map
+    )
     assert "Project compatibility profile" in profile_map
     assert "provider-verified" not in profile_map.lower()
     assert "['translation', 'review']" in model_change
@@ -1680,3 +1756,257 @@ def test_serve_command_reports_its_loopback_workbench(
     assert created["run_root"] == tmp_path / "runs"
     assert created["closed"] is True
     assert opened == ["http://127.0.0.1:8123/"]
+
+
+def test_workbench_exposes_one_integrated_repair_review_approval_surface(
+    tmp_path: Path,
+) -> None:
+    with running_server(tmp_path / "runs") as server:
+        index = request(server, "/")[2]
+        styles = request(server, "/styles.css")[2]
+        script = request(server, "/app.js")[2]
+
+    assert b'id="review-workbench"' in index
+    assert b'id="finding-list"' in index
+    assert b'id="proposal-review"' in index
+    assert b'id="acceptance-form"' in index
+    assert b"No images" in index
+    assert b"Crops + full pages" in index
+    assert b".evidence-trace" in styles
+    assert b"@media (max-width: 34rem)" in styles
+    assert b"prefers-reduced-motion" in styles
+    assert b"decideProposal" in script
+    assert b"/repair/proposals/decision" in script
+    assert b"expected_queue_sha256" in script
+    assert b"never inferred" in script
+    assert b"expected_preflight" in script
+    assert b"acknowledge_immutable_transaction" in index
+    assert b"acceptedArtifact" not in script
+    assert b"font_size_pt" not in index
+    assert b"supplemental_cleanup_boxes: []" in script
+    assert b"item.image?.artifact" in script
+    assert b"allowed_actions" in script
+    assert b'id="accepted-export-form"' in index
+    assert b"exportAcceptedPdf" in script
+    assert b"/export" in script
+    assert b"cache hit" in script
+
+    assert b'id="final-decision-bar"' in index
+    assert b'id="looks-good"' in index
+    assert b">Looks good</button>" in index
+    assert b'id="final-retry"' in index
+    assert b">Retry</button>" in index
+    assert b"Open final PDF" in index
+    assert b"retryFinalDecision" in script
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_packaged_workbench_javascript_parses(tmp_path: Path) -> None:
+    with running_server(tmp_path / "runs") as server:
+        script = request(server, "/app.js")[2]
+    parsed = subprocess.run(
+        ["node", "--check", "-"],
+        input=script,
+        capture_output=True,
+        check=False,
+    )
+    assert parsed.returncode == 0, parsed.stderr.decode("utf-8", errors="replace")
+
+
+def test_repair_projection_is_read_only_and_decision_payload_is_strict(
+    tmp_path: Path,
+) -> None:
+    run_root = tmp_path / "runs"
+    with running_server(run_root) as server:
+        imported = upload(server, build_pdf(), "repair.pdf")
+        document_id = imported["run"]["document_id"]
+        projection = request(server, f"/api/runs/{document_id}/repair")
+        malformed = request(
+            server,
+            f"/api/runs/{document_id}/repair/proposals/decision",
+            method="POST",
+            body=b"{}",
+            headers={"Content-Type": "application/json"},
+        )
+
+    assert projection[0] == 200
+    assert json.loads(projection[2])["repair"]["configured"] is False
+    assert malformed[0] == 422
+
+
+def test_acceptance_request_requires_reviewed_hash_snapshot(
+    tmp_path: Path,
+) -> None:
+    run_root = tmp_path / "runs"
+    with running_server(run_root) as server:
+        imported = upload(server, build_pdf(), "approval.pdf")
+        document_id = imported["run"]["document_id"]
+        response = request(
+            server,
+            f"/api/runs/{document_id}/acceptance",
+            method="PUT",
+            body=json.dumps(
+                {
+                    "schema_version": 1,
+                    "reviewer": "reviewer",
+                    "comment": "reviewed",
+                    "selected_output_roles": [
+                        "translated_pdf",
+                        "source_reference_pdf",
+                    ],
+                    "acknowledge_immutable_transaction": True,
+                    "delivery_destination": None,
+                    "acknowledge_external_destination": False,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+    assert response[0] == 422
+
+
+def test_acceptance_button_uses_local_account_without_extra_form_fields(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_approve(run_dir: Path, **kwargs: Any) -> object:
+        captured["run_dir"] = run_dir
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(web_app, "approve_run", fake_approve)
+    monkeypatch.setattr(web_app.getpass, "getuser", lambda: "local-matthew")
+    monkeypatch.setattr(
+        web_app,
+        "acceptance_summary",
+        lambda _run_dir, _transaction: {
+            "transaction": "internal",
+            "transaction_id": "c" * 64,
+        },
+    )
+    sha = "a" * 64
+    preflight = {
+        "schema_version": 1,
+        "snapshot_sha256": sha,
+        "run_request_sha256": sha,
+        "queue_sha256": sha,
+        "finalization_result_sha256": sha,
+        "finalization_manifest_sha256": sha,
+        "translated_pdf_sha256": sha,
+        "source_reference_pdf_sha256": sha,
+        "translated_pdf": {
+            "artifact": "full-book/subset.translated.pdf",
+            "sha256": sha,
+        },
+        "source_reference_pdf": {
+            "artifact": "full-book/subset.source-reference.pdf",
+            "sha256": sha,
+        },
+        "audit_sha256": sha,
+        "report_sha256": sha,
+        "consumed_artifacts_sha256": sha,
+        "scope": "subset",
+        "scope_id": sha,
+        "ordered_deliverable_pages": [0],
+        "selected_output_roles": ["translated_pdf", "source_reference_pdf"],
+    }
+
+    with running_server(tmp_path / "runs") as server:
+        imported = upload(server, build_pdf(), "approval.pdf")
+        document_id = imported["run"]["document_id"]
+        response = request(
+            server,
+            f"/api/runs/{document_id}/acceptance",
+            method="PUT",
+            body=json.dumps(
+                {
+                    "schema_version": 1,
+                    "selected_output_roles": [
+                        "translated_pdf",
+                        "source_reference_pdf",
+                    ],
+                    "expected_preflight": preflight,
+                    "acknowledge_immutable_transaction": True,
+                    "delivery_destination": None,
+                    "acknowledge_external_destination": False,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    assert response[0] == 200
+    assert captured["reviewer"] == "local-matthew"
+    assert captured["comment"] == "Looks good."
+
+
+def test_manual_finalize_refuses_a_live_job_before_calling_finalizer(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    class ActiveCoordinator(FakeCoordinator):
+        def job(self, run_dir: Path) -> Any:
+            del run_dir
+            return SimpleNamespace(state=JobState.RUNNING)
+
+    called = False
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("finalizer must not run")
+
+    monkeypatch.setattr(web_app, "finalize_whole_book_run", forbidden)
+    coordinator = ActiveCoordinator()
+    with running_server(tmp_path / "runs", coordinator=coordinator) as server:
+        imported = upload(server, build_pdf(), "active.pdf")
+        document_id = imported["run"]["document_id"]
+        response = request(
+            server,
+            f"/api/runs/{document_id}/finalize",
+            method="POST",
+            body=b'{"schema_version":1}',
+            headers={"Content-Type": "application/json"},
+        )
+    assert response[0] == 409
+    assert called is False
+
+
+def test_external_export_route_requires_exact_accepted_pins(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class ExportResult(BaseModel):
+        transaction_id: str
+        exported_sha256: str
+
+    def fake_export(run_dir: Path, **kwargs: Any) -> ExportResult:
+        captured["run_dir"] = run_dir
+        captured.update(kwargs)
+        return ExportResult(
+            transaction_id="a" * 64,
+            exported_sha256="b" * 64,
+        )
+
+    monkeypatch.setattr(web_app, "export_accepted_pdf", fake_export)
+    with running_server(tmp_path / "runs") as server:
+        imported = upload(server, build_pdf(), "accepted.pdf")
+        document_id = imported["run"]["document_id"]
+        response = request(
+            server,
+            f"/api/runs/{document_id}/export",
+            method="POST",
+            body=json.dumps(
+                {
+                    "schema_version": 1,
+                    "transaction_id": "a" * 64,
+                    "translated_pdf_sha256": "b" * 64,
+                    "destination": str(tmp_path / "delivery.pdf"),
+                    "acknowledge_external_destination": True,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+    assert response[0] == 200
+    assert captured["expected_transaction_id"] == "a" * 64
+    assert captured["expected_pdf_sha256"] == "b" * 64
+    assert captured["acknowledge_external_destination"] is True

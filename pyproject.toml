@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "origami-pdf"
-version = "0.1.5"
+version = "0.1.6"
 description = "A local-first, inspectable pipeline for translating scanned Japanese origami PDFs"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

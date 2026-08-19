@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from origami_pdf.book_repair import RepairProposalDecisionRequest
 from origami_pdf.book_workflow import (
     BookVisionCorrectiveStageArtifact,
     book_page_paths,
@@ -78,6 +79,7 @@ from origami_pdf.review_rerun import (
     ReviewRerunAction,
     ReviewRerunActionRecord,
     ReviewRerunArtifact,
+    ReviewRerunPinnedArtifact,
     ReviewRerunRecord,
     ReviewRerunState,
     TextReviewConfig,
@@ -1385,3 +1387,32 @@ def test_page_rerun_projection_reads_the_last_strict_persisted_record(
     assert projected["artifact"]["path"] == record_path.relative_to(root).as_posix()
     assert projected["artifact"]["sha256"] == sha256_file(record_path)
     assert projected["record"] == record.model_dump(mode="json")
+
+
+def test_interactive_repair_decision_requires_nonempty_feedback_and_exact_scope() -> (
+    None
+):
+    binding = ReviewRerunPinnedArtifact(
+        artifact="full-book/repair/session.json",
+        sha256="a" * 64,
+    )
+    with pytest.raises(ValidationError):
+        RepairProposalDecisionRequest(
+            proposal=binding,
+            session=binding,
+            disposition="reject",
+            reviewer="reviewer",
+            feedback="",
+            requested_at=datetime.now(UTC),
+        )
+    with pytest.raises(ValidationError):
+        RepairProposalDecisionRequest(
+            proposal=binding,
+            session=binding,
+            disposition="reject",
+            approval_scope="independent_piece",
+            approved_piece="translation_revision",
+            reviewer="reviewer",
+            feedback="preserve the IN marker",
+            requested_at=datetime.now(UTC),
+        )

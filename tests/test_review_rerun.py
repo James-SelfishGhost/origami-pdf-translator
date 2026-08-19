@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import io
 import json
 import threading
 from datetime import UTC, datetime, timedelta
@@ -10,7 +11,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pypdf import PdfWriter
 
+from origami_pdf.book_workflow import BookWorkflowConfig, book_page_paths
 from origami_pdf.dashboard import create_run_server
 from origami_pdf.full_book import (
     LEDGER_ARTIFACT_NAME,
@@ -20,6 +23,7 @@ from origami_pdf.full_book import (
     PageLedger,
     StageConfiguration,
     StageEntry,
+    StageOutcomeStatus,
     StageState,
     page_input_identity,
     read_ledger,
@@ -44,21 +48,29 @@ from origami_pdf.review_queue import (
     write_review_queue,
 )
 from origami_pdf.review_rerun import (
+    REPAIR_ACTION_SEQUENCES,
     ReviewRerunAction,
     ReviewRerunBusy,
     ReviewRerunConflict,
+    ReviewRerunPinnedArtifact,
     ReviewRerunRecord,
+    ReviewRerunRequest,
     ReviewRerunState,
     ReviewRerunUnavailable,
     ReviewRerunValidationError,
+    ReviewRerunVisionExecution,
+    ReviewRerunVisionObservation,
     TextReviewConfig,
     page_rerun_inputs,
     read_review_rerun_record,
+    read_review_rerun_request,
     review_rerun_record_path,
     review_rerun_staging_dir,
     run_page_rerun,
 )
 from origami_pdf.run import sha256_file
+from origami_pdf.run_request import PrivacySettings, RunRequest, run_request_path
+from origami_pdf.translation.corrective_vision import VisionCorrectiveConfig
 from origami_pdf.translation.glossary import GlossaryArtifact
 from origami_pdf.translation.models import (
     TranslationBatchResult,
@@ -75,11 +87,23 @@ from origami_pdf.translation.scorecard import (
     TranslationCriterion,
     TranslationScorecard,
 )
+from origami_pdf.translation.vision import VisionCandidate
 from origami_pdf.translation.workflow import TranslationArtifact
 
-SOURCE_BYTES = b"%PDF-1.7 immutable origami source"
-DOCUMENT_ID = hashlib.sha256(SOURCE_BYTES).hexdigest()
 PAGE_COUNT = 2
+
+
+def _source_pdf_bytes() -> bytes:
+    output = io.BytesIO()
+    writer = PdfWriter()
+    for _ in range(PAGE_COUNT):
+        writer.add_blank_page(width=612, height=792)
+    writer.write(output)
+    return output.getvalue()
+
+
+SOURCE_BYTES = _source_pdf_bytes()
+DOCUMENT_ID = hashlib.sha256(SOURCE_BYTES).hexdigest()
 STARTED_AT = datetime(2026, 8, 15, 9, 0, tzinfo=UTC)
 NOW = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
 LATER = NOW + timedelta(hours=1)
@@ -510,6 +534,193 @@ def rerun_request(
     }
     body.update(overrides)
     return body
+
+
+def enable_vision_run(root: Path) -> None:
+    stages = (
+        BookStage.RENDER,
+        BookStage.OCR,
+        BookStage.TRANSLATE,
+        BookStage.REVISE,
+        BookStage.VISION_CORRECT,
+        BookStage.PROOF,
+    )
+    ledger = read_ledger(root / LEDGER_ARTIFACT_NAME)
+    pages = tuple(
+        PageLedger(
+            page_index=page.page_index,
+            stages=tuple(
+                StageEntry(
+                    stage=BookStage.VISION_CORRECT,
+                    state=StageState.PENDING,
+                    attempts=0,
+                    updated_at=NOW,
+                )
+                if stage is BookStage.VISION_CORRECT
+                else next(entry for entry in page.stages if entry.stage is stage)
+                for stage in stages
+            ),
+        )
+        for page in ledger.pages
+    )
+    write_ledger(
+        root / LEDGER_ARTIFACT_NAME,
+        FullBookLedger(
+            spec=_spec(stages),
+            started_at=STARTED_AT,
+            updated_at=NOW,
+            pages=pages,
+        ),
+    )
+    config = VisionCorrectiveConfig(
+        candidate=VisionCandidate(
+            model="fixture/vision",
+            provider="fixture",
+            endpoint_tag="fixture:vision",
+            pricing_snapshot_utc="2026-08-18T00:00:00Z",
+            input_usd_per_million_tokens=0.1,
+            output_usd_per_million_tokens=0.2,
+            internal_reasoning_usd_per_million_tokens=0.2,
+            image_token_model="gemini3_fixed",
+        ),
+        zdr=True,
+    )
+    atomic_write_json(
+        run_request_path(root),
+        RunRequest(
+            document_id=DOCUMENT_ID,
+            source_sha256=DOCUMENT_ID,
+            page_count=PAGE_COUNT,
+            workflow=BookWorkflowConfig(
+                reference_pages=(0,),
+                vision_corrective=config,
+            ),
+            privacy=PrivacySettings(vision_upload_scope="crops"),
+        ),
+    )
+    for page_index in range(PAGE_COUNT):
+        review_path = book_page_paths(root, page_index).review_json
+        if not review_path.is_file():
+            atomic_write_json(
+                review_path,
+                {"page_index": page_index, "status": "fixture-reviewed"},
+            )
+    write_review_queue(
+        review_queue_path(root), build_review_queue(root, clock=_at(NOW))
+    )
+
+
+def repair_rerun_request(
+    root: Path,
+    page_index: int,
+    actions: tuple[ReviewRerunAction, ...],
+) -> dict[str, Any]:
+    session_path = root / "full-book" / "repair" / "session.json"
+    proposal_path = (
+        root
+        / "full-book"
+        / "repair"
+        / "proposals"
+        / f"p{page_index + 1:04d}.proposal.json"
+    )
+    atomic_write_json(session_path, {"schema_version": 1, "state": "running"})
+    atomic_write_json(
+        proposal_path,
+        {"schema_version": 1, "page_index": page_index, "state": "applied"},
+    )
+    session = ReviewRerunPinnedArtifact(
+        artifact=session_path.relative_to(root).as_posix(),
+        sha256=sha256_file(session_path),
+    )
+    proposal = ReviewRerunPinnedArtifact(
+        artifact=proposal_path.relative_to(root).as_posix(),
+        sha256=sha256_file(proposal_path),
+    )
+    return {
+        "schema_version": 2,
+        "initiator": "repair_session",
+        "repair_session": session.model_dump(mode="json"),
+        "proposal": proposal.model_dump(mode="json"),
+        "page_index": page_index,
+        "reviewer": "repair-session",
+        "reason": "Apply one strict repair proposal.",
+        "requested_at": NOW.isoformat(),
+        "actions": [action.value for action in actions],
+        "expected_queue_sha256": sha256_file(review_queue_path(root)),
+        "expected_ledger_sha256": sha256_file(root / LEDGER_ARTIFACT_NAME),
+        "expected_inputs": [
+            entry.model_dump(mode="json")
+            for entry in page_rerun_inputs(
+                root,
+                page_index,
+                actions,
+                initiator="repair_session",
+            )
+        ],
+    }
+
+
+def fake_fresh_vision():
+    def correct(
+        ocr_json: Path,
+        source_image: Path,
+        reviewed_translation_json: Path,
+        scorecard_json: Path,
+        output_dir: Path,
+        **kwargs: Any,
+    ) -> ReviewRerunVisionExecution:
+        run_root = output_dir.parents[2]
+        assert kwargs["config"].candidate.model == "fixture/vision"
+        assert all(
+            path.is_file()
+            for path in (
+                ocr_json,
+                source_image,
+                reviewed_translation_json,
+                scorecard_json,
+            )
+        )
+        crop = output_dir / "crops" / "p0001-r0001.png"
+        crop.parent.mkdir(parents=True, exist_ok=True)
+        crop.write_bytes(b"fresh exact crop")
+        observation = output_dir / "observations" / "p0001-r0001.json"
+        atomic_write_json(
+            observation,
+            {"page_index": 0, "finding": "mountain fold confirmed"},
+        )
+        report = output_dir / "vision-corrective.report.json"
+        atomic_write_json(
+            report,
+            {
+                "page_index": 0,
+                "input_sha256": sha256_file(crop),
+                "observation_sha256": sha256_file(observation),
+            },
+        )
+        input_binding = ReviewRerunPinnedArtifact(
+            artifact=crop.relative_to(run_root).as_posix(),
+            sha256=sha256_file(crop),
+        )
+        output_binding = ReviewRerunPinnedArtifact(
+            artifact=observation.relative_to(run_root).as_posix(),
+            sha256=sha256_file(observation),
+        )
+        return ReviewRerunVisionExecution(
+            status=StageOutcomeStatus.COMPLETE,
+            output_artifact=ReviewRerunPinnedArtifact(
+                artifact=report.relative_to(run_root).as_posix(),
+                sha256=sha256_file(report),
+            ),
+            observations=(
+                ReviewRerunVisionObservation(
+                    kind="crop",
+                    input=input_binding,
+                    output=output_binding,
+                ),
+            ),
+        )
+
+    return correct
 
 
 def entry_for(root: Path, page_index: int, stage: BookStage) -> StageEntry:
@@ -1130,7 +1341,7 @@ def test_the_rerun_record_survives_restart(tmp_path: Path) -> None:
     reloaded = read_review_rerun_record(path)
     assert isinstance(reloaded, ReviewRerunRecord)
     assert reloaded.model_dump(mode="json") == result["record"]
-    assert reloaded.schema_version == 1
+    assert reloaded.schema_version == 2
     assert reloaded.reviewer == REVIEWER
     assert reloaded.requested_at == NOW
     assert reloaded.state is ReviewRerunState.NEEDS_REVIEW
@@ -1139,56 +1350,261 @@ def test_the_rerun_record_survives_restart(tmp_path: Path) -> None:
     assert result["path"] == "full-book/rerun/p0001.rerun.json"
 
 
-def test_a_vision_corrective_run_is_explicitly_unsupported(tmp_path: Path) -> None:
+def test_v1_request_and_record_read_as_equivalent_human_v2(tmp_path: Path) -> None:
     root = build_run(tmp_path)
-    stages = (
-        BookStage.RENDER,
-        BookStage.OCR,
-        BookStage.TRANSLATE,
-        BookStage.REVISE,
-        BookStage.VISION_CORRECT,
-        BookStage.PROOF,
+    request_path = tmp_path / "legacy.request.json"
+    atomic_write_json(
+        request_path,
+        rerun_request(root, 0, (ReviewRerunAction.APPLY_REVISION,)),
     )
-    ledger = read_ledger(root / LEDGER_ARTIFACT_NAME)
-    corrective = StageEntry(
-        stage=BookStage.VISION_CORRECT,
-        state=StageState.PENDING,
-        attempts=0,
-        updated_at=NOW,
-    )
-    # Insert the opt-in stage as pending exactly where the pipeline orders it.
-    pages = tuple(
-        PageLedger(
-            page_index=page.page_index,
-            stages=tuple(
-                corrective
-                if stage is BookStage.VISION_CORRECT
-                else next(entry for entry in page.stages if entry.stage is stage)
-                for stage in stages
-            ),
-        )
-        for page in ledger.pages
-    )
-    write_ledger(
-        root / LEDGER_ARTIFACT_NAME,
-        FullBookLedger(
-            spec=_spec(stages), started_at=STARTED_AT, updated_at=NOW, pages=pages
-        ),
-    )
-    write_review_queue(
-        review_queue_path(root), build_review_queue(root, clock=_at(NOW))
-    )
-    before = digests(root)
 
-    with pytest.raises(ReviewRerunValidationError, match="crop-vision"):
+    migrated_request = read_review_rerun_request(request_path)
+
+    assert migrated_request.schema_version == 2
+    assert migrated_request.initiator == "human"
+    assert migrated_request.repair_session is None
+    assert migrated_request.actions == (ReviewRerunAction.APPLY_REVISION,)
+
+    result = run_page_rerun(
+        root,
+        0,
+        rerun_request(root, 0, (ReviewRerunAction.APPLY_REVISION,)),
+        clock=_at(LATER),
+    )
+    legacy_record = dict(result["record"])
+    legacy_record["schema_version"] = 1
+    for field in ("initiator", "repair_session", "proposal", "invalidations"):
+        legacy_record.pop(field)
+    legacy_record["actions"] = [
+        {
+            key: value
+            for key, value in action.items()
+            if key not in {"invalidations", "vision_observations"}
+        }
+        for action in legacy_record["actions"]
+    ]
+    record_path = tmp_path / "legacy.rerun.json"
+    atomic_write_json(record_path, legacy_record)
+
+    migrated_record = read_review_rerun_record(record_path)
+
+    assert migrated_record.schema_version == 2
+    assert migrated_record.initiator == "human"
+    assert migrated_record.rerun_id == result["record"]["rerun_id"]
+    assert migrated_record.requested_actions == (ReviewRerunAction.APPLY_REVISION,)
+
+
+def test_v2_repair_sequences_round_trip_and_reject_human_provenance(
+    tmp_path: Path,
+) -> None:
+    root = build_run(tmp_path)
+    for actions in REPAIR_ACTION_SEQUENCES:
+        parsed = ReviewRerunRequest.model_validate_json(
+            json.dumps(repair_rerun_request(root, 0, actions))
+        )
+        assert parsed.schema_version == 2
+        assert parsed.initiator == "repair_session"
+        assert parsed.actions == actions
+        assert (
+            ReviewRerunRequest.model_validate_json(parsed.model_dump_json()) == parsed
+        )
+
+    repair = repair_rerun_request(
+        root,
+        0,
+        (ReviewRerunAction.APPLY_BOOK_DECISION, ReviewRerunAction.PROOF),
+    )
+    repair["initiator"] = "human"
+    with pytest.raises(ValueError, match="cannot claim repair provenance"):
+        ReviewRerunRequest.model_validate_json(json.dumps(repair))
+    repair["initiator"] = "repair_session"
+    repair.pop("proposal")
+    with pytest.raises(ValueError, match="require exact session and proposal"):
+        ReviewRerunRequest.model_validate_json(json.dumps(repair))
+
+
+def test_repair_text_sequence_runs_in_exact_order(tmp_path: Path) -> None:
+    root = build_run(tmp_path, text_review_config=True)
+    actions = (
+        ReviewRerunAction.APPLY_REVISION,
+        ReviewRerunAction.REVIEW,
+        ReviewRerunAction.PROOF,
+    )
+
+    result = run_page_rerun(
+        root,
+        0,
+        repair_rerun_request(root, 0, actions),
+        review_packet=fake_review_packet(),
+        correct_vision=forbidden("vision"),
+        render_proof=fake_render_proof(AuditStatus.PASS),
+        clock=_at(LATER),
+    )
+
+    assert result["record"]["state"] == "complete"
+    assert [item["action"] for item in result["record"]["actions"]] == [
+        action.value for action in actions
+    ]
+
+
+def test_repair_layout_sequence_applies_decision_then_proofs(tmp_path: Path) -> None:
+    root = build_run(tmp_path)
+    actions = (
+        ReviewRerunAction.APPLY_BOOK_DECISION,
+        ReviewRerunAction.PROOF,
+    )
+
+    result = run_page_rerun(
+        root,
+        0,
+        repair_rerun_request(root, 0, actions),
+        render_proof=fake_render_proof(AuditStatus.PASS),
+        clock=_at(LATER),
+    )
+
+    assert result["record"]["state"] == "complete"
+    assert [item["action"] for item in result["record"]["actions"]] == [
+        "apply_book_decision",
+        "proof",
+    ]
+
+
+@pytest.mark.parametrize("apply_revision", [False, True])
+def test_fresh_vision_evidence_runs_one_page_and_is_consumed_by_review(
+    tmp_path: Path,
+    apply_revision: bool,
+) -> None:
+    root = build_run(tmp_path, text_review_config=True)
+    enable_vision_run(root)
+    actions = (
+        ReviewRerunAction.VISION_CORRECT,
+        ReviewRerunAction.REVIEW,
+        *((ReviewRerunAction.APPLY_REVISION,) if apply_revision else ()),
+        ReviewRerunAction.PROOF,
+    )
+    request = repair_rerun_request(root, 0, actions)
+    review = fake_review_packet()
+    seen_evidence: list[dict[int, Path]] = []
+
+    def review_with_fresh_evidence(*args: Any, **kwargs: Any):
+        seen_evidence.append(kwargs["vision_evidence_paths"])
+        return review(*args, **kwargs)
+
+    result = run_page_rerun(
+        root,
+        0,
+        request,
+        correct_vision=fake_fresh_vision(),
+        review_packet=review_with_fresh_evidence,
+        render_proof=fake_render_proof(AuditStatus.PASS),
+        clock=_at(LATER),
+    )
+
+    assert result["record"]["schema_version"] == 2
+    assert result["record"]["initiator"] == "repair_session"
+    assert [action["action"] for action in result["record"]["actions"]] == [
+        action.value for action in actions
+    ]
+    assert result["record"]["actions"][0]["vision_observations"][0]["kind"] == "crop"
+    assert seen_evidence == [
+        {0: book_page_paths(root, 0).vision_corrective_report_json}
+    ]
+    assert entry_for(root, 0, BookStage.PROOF).state is StageState.COMPLETE
+
+
+@pytest.mark.parametrize("changed", ["upstream", "vision"])
+def test_changed_upstream_or_vision_digest_is_rejected(
+    tmp_path: Path, changed: str
+) -> None:
+    root = build_run(tmp_path, text_review_config=True)
+    enable_vision_run(root)
+    actions = (
+        ReviewRerunAction.VISION_CORRECT,
+        ReviewRerunAction.REVIEW,
+        ReviewRerunAction.PROOF,
+    )
+    request = repair_rerun_request(root, 0, actions)
+    paths = book_page_paths(root, 0)
+    if changed == "upstream":
+        paths.reviewed_translation_json.write_bytes(b"changed upstream English")
+    else:
+        atomic_write_json(paths.vision_corrective_report_json, {"changed": True})
+
+    with pytest.raises(ReviewRerunConflict):
         run_page_rerun(
             root,
             0,
-            rerun_request(root, 0, (ReviewRerunAction.APPLY_REVISION,)),
+            request,
+            correct_vision=forbidden("vision"),
             clock=_at(LATER),
         )
 
-    assert digests(root) == before
+    assert not review_rerun_record_path(root, 0).exists()
+
+
+def test_changed_fresh_observation_persists_failure_without_review_writes(
+    tmp_path: Path,
+) -> None:
+    root = build_run(tmp_path, text_review_config=True)
+    enable_vision_run(root)
+    actions = (
+        ReviewRerunAction.VISION_CORRECT,
+        ReviewRerunAction.REVIEW,
+        ReviewRerunAction.PROOF,
+    )
+    request = repair_rerun_request(root, 0, actions)
+    reviewed_before = sha256_file(_page_paths(root, 0)["reviewed"])
+    fresh = fake_fresh_vision()
+
+    def changed_observation(*args: Any, **kwargs: Any):
+        execution = fresh(*args, **kwargs)
+        run_root = Path(args[4]).parents[2]
+        binding = execution.observations[0].output
+        run_root.joinpath(binding.artifact).write_bytes(b"changed after observation")
+        return execution
+
+    result = run_page_rerun(
+        root,
+        0,
+        request,
+        correct_vision=changed_observation,
+        review_packet=forbidden("semantic review"),
+        render_proof=forbidden("proof"),
+        clock=_at(LATER),
+    )
+
+    assert result["record"]["state"] == "failed"
+    assert result["record"]["actions"][0]["state"] == "failed"
+    assert "ReviewRerunConflict" in result["record"]["actions"][0]["detail"]
+    assert sha256_file(_page_paths(root, 0)["reviewed"]) == reviewed_before
+    assert (
+        read_review_rerun_record(review_rerun_record_path(root, 0)).state
+        is ReviewRerunState.FAILED
+    )
+
+
+def test_superseded_proof_is_explicitly_invalidated_before_reuse(
+    tmp_path: Path,
+) -> None:
+    root = build_run(tmp_path, proof_state=StageState.COMPLETE)
+    old_proof = book_page_paths(root, 0).proof_pdf
+    old_sha = sha256_file(old_proof)
+
+    result = run_page_rerun(
+        root,
+        0,
+        rerun_request(root, 0, (ReviewRerunAction.APPLY_REVISION,)),
+        clock=_at(LATER),
+    )
+
+    invalidations = result["record"]["invalidations"]
+    assert any(
+        item["artifact"]["artifact"].endswith("/proof.pdf")
+        and item["artifact"]["sha256"] == old_sha
+        for item in invalidations
+    )
+    assert not old_proof.exists()
+    assert entry_for(root, 0, BookStage.PROOF).state is StageState.PENDING
 
 
 @pytest.mark.parametrize(

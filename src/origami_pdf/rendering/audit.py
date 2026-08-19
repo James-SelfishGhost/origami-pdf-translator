@@ -688,7 +688,6 @@ def _box_box_overlap_area(first: NormalizedBox, second: NormalizedBox) -> float:
     return width * height
 
 
-
 def _overlaps_reviewed_false_positive(
     polygon: object,
     reviewed_regions: Sequence[SourcePolygon],

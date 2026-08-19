@@ -12,6 +12,10 @@ class AssemblyError(ValueError):
     pass
 
 
+class AssemblyWriteError(AssemblyError):
+    """Raised when valid assembly work cannot be persisted or reread."""
+
+
 def _looks_like_path(value: str) -> bool:
     candidate = value.strip()
     if candidate.startswith(("/", "\\", "./", "../", "~/", "file:")):
@@ -106,7 +110,7 @@ def assemble_pdf(
             temporary_path.unlink(missing_ok=True)
         if isinstance(error, AssemblyError):
             raise
-        raise AssemblyError(
+        raise AssemblyWriteError(
             f"cannot write assembled PDF {output_path}: {error}"
         ) from error
     finally:

@@ -3,9 +3,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import math
+import os
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
@@ -20,9 +21,11 @@ from origami_pdf.ocr import OCRPage, OCRRegion, read_ocr_page
 from ..full_book import (
     BookStage,
     Cancellation,
+    ConsumedArtifactDependency,
     FullBookCancelled,
     provider_call_activity,
 )
+from ..progress import normalize_relative_path
 from .cache import translation_cache_key
 from .glossary import GlossaryApplicabilityOverride, GlossaryArtifact
 from .models import (
@@ -268,6 +271,7 @@ class PacketTranslationPage(StrictModel):
     request_sha256: Sha256
     translation_path: Annotated[str, Field(min_length=1)]
     translation_sha256: Sha256
+    consumed_dependencies: tuple[ConsumedArtifactDependency, ...] = ()
     estimated_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
     actual_cost: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None
     cache_hit: bool
@@ -300,7 +304,7 @@ class _PacketPageFailure(StrictModel):
 
 
 class TranslationPacketManifest(StrictModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 2
     document_id: Sha256
     glossary_version: Annotated[str, Field(min_length=1)]
     model: Annotated[str, Field(min_length=1)]
@@ -834,6 +838,9 @@ def translate_ocr_packet(
     fallback_model: str | None = None,
     fallback_price_policy: ModelPricePolicy | None = None,
     cancellation: Cancellation | None = None,
+    context_ocr_paths: Sequence[Path] = (),
+    context_ocr_paths_by_page: Mapping[int, Sequence[Path]] | None = None,
+    dependency_root: Path | None = None,
 ) -> TranslationPacketManifest:
     """Translate an ordered OCR packet with resumable region chunks.
 
@@ -856,7 +863,6 @@ def translate_ocr_packet(
             f"{MAX_API_CONCURRENCY}"
         )
     _validate_max_regions_per_request(max_regions_per_request)
-
     paths = [Path(path) for path in ocr_paths]
     pages = [read_ocr_page(path) for path in paths]
     document_ids = {page.document_id for page in pages}
@@ -870,6 +876,77 @@ def translate_ocr_packet(
         raise ValueError("packet OCR page indexes must be unique")
     if page_indexes != sorted(page_indexes):
         raise ValueError("packet OCR pages must be supplied in document order")
+    if context_ocr_paths and context_ocr_paths_by_page is not None:
+        raise ValueError("supply either global or per-page context OCR paths, not both")
+    if context_ocr_paths_by_page is None:
+        context_paths_by_page = {
+            page_index: tuple(Path(path) for path in context_ocr_paths)
+            for page_index in page_indexes
+        }
+    else:
+        unknown_consumers = sorted(set(context_ocr_paths_by_page) - set(page_indexes))
+        if unknown_consumers:
+            raise ValueError(
+                f"context OCR paths name unknown target pages: {unknown_consumers}"
+            )
+        context_paths_by_page = {
+            page_index: tuple(
+                Path(path) for path in context_ocr_paths_by_page.get(page_index, ())
+            )
+            for page_index in page_indexes
+        }
+    all_context_paths = tuple(
+        dict.fromkeys(
+            path
+            for page_index in page_indexes
+            for path in context_paths_by_page[page_index]
+        )
+    )
+    context_page_by_path = {path: read_ocr_page(path) for path in all_context_paths}
+    if any(
+        context_page.document_id != document_id
+        for context_page in context_page_by_path.values()
+    ):
+        raise ValueError("context OCR pages must belong to the packet document")
+    resolved_dependency_root = (
+        Path(dependency_root).expanduser().resolve()
+        if dependency_root is not None
+        else Path(
+            os.path.commonpath(
+                [
+                    str(path.expanduser().resolve().parent)
+                    for path in [*paths, *all_context_paths]
+                ]
+            )
+        )
+    )
+    dependencies_by_page: dict[int, tuple[ConsumedArtifactDependency, ...]] = {}
+    reference_text_by_page: dict[int, list[str]] = {}
+    for page_index in page_indexes:
+        context_pairs = sorted(
+            (
+                (context_page_by_path[path], path)
+                for path in context_paths_by_page[page_index]
+            ),
+            key=lambda item: item[0].page_index,
+        )
+        context_indexes = [context_page.page_index for context_page, _ in context_pairs]
+        if len(context_indexes) != len(set(context_indexes)):
+            raise ValueError("context OCR page indexes must be unique per consumer")
+        if set(context_indexes) & set(page_indexes):
+            raise ValueError("context OCR pages must not be translation targets")
+        dependencies_by_page[page_index] = tuple(
+            ConsumedArtifactDependency(
+                prerequisite_page_index=context_page.page_index,
+                required_stage=BookStage.OCR,
+                artifact_path=_relative_dependency_path(path, resolved_dependency_root),
+                artifact_sha256=_sha256_path(path),
+            )
+            for context_page, path in context_pairs
+        )
+        reference_text_by_page[page_index] = _reference_context_text(
+            [context_page for context_page, _ in context_pairs]
+        )
     effective_price_policy = resolve_model_price_policy(
         model,
         allow_unpriced_model=allow_unpriced_model,
@@ -885,11 +962,14 @@ def translate_ocr_packet(
         build_translation_request(
             page,
             glossary=glossary.accepted_entries,
-            preceding_text=(
-                _neighbor_text(pages[index - 1])
-                if index > 0 and pages[index - 1].page_index == page.page_index - 1
-                else []
-            ),
+            preceding_text=[
+                *reference_text_by_page[page.page_index],
+                *(
+                    _neighbor_text(pages[index - 1])
+                    if index > 0 and pages[index - 1].page_index == page.page_index - 1
+                    else []
+                ),
+            ],
             following_text=(
                 _neighbor_text(pages[index + 1])
                 if index + 1 < len(pages)
@@ -927,6 +1007,7 @@ def translate_ocr_packet(
             reasoning=reasoning,
             request_context_limit_tokens=request_context_limit_tokens,
             glossary_applicability=glossary.overrides_for_page(page.page_index),
+            consumed_dependencies=dependencies_by_page[page.page_index],
         )
         for page, request, page_chunks in zip(
             pages, requests, chunk_requests, strict=True
@@ -1283,6 +1364,7 @@ def translate_ocr_packet(
                 request_sha256=request_hashes[index],
                 translation_path=translation_path.name,
                 translation_sha256=_sha256_path(translation_path),
+                consumed_dependencies=dependencies_by_page[page.page_index],
                 estimated_cost=estimates[index],
                 actual_cost=actual_costs[index],
                 cache_hit=page_cache_hits[index],
@@ -1321,6 +1403,7 @@ def _request_sha256(
     reasoning: ReasoningConfig = DEFAULT_REASONING_CONFIG,
     request_context_limit_tokens: int | None = None,
     glossary_applicability: Sequence[GlossaryApplicabilityOverride] = (),
+    consumed_dependencies: Sequence[ConsumedArtifactDependency] = (),
 ) -> str:
     privacy_settings = _request_privacy_settings(
         zdr=zdr,
@@ -1343,6 +1426,14 @@ def _request_sha256(
             }
             applicability_settings.append(applicability_setting)
         privacy_settings["glossary_applicability"] = applicability_settings
+    if consumed_dependencies:
+        privacy_settings["consumed_dependencies"] = cast(
+            list[JsonValue],
+            [
+                dependency.model_dump(mode="json")
+                for dependency in consumed_dependencies
+            ],
+        )
     return translation_cache_key(
         request,
         model=model,
@@ -1950,6 +2041,46 @@ def _translation_artifact(
         chunk_evidence=list(chunk_evidence or []),
         result=result,
     )
+
+
+def _relative_dependency_path(path: Path, root: Path | None) -> str:
+    if root is None:
+        raise ValueError("dependency_root is required")
+    resolved_root = Path(root).expanduser().resolve()
+    resolved = Path(path).expanduser().resolve()
+    try:
+        return normalize_relative_path(resolved.relative_to(resolved_root).as_posix())
+    except ValueError as error:
+        raise ValueError(f"context dependency escapes its run root: {path}") from error
+
+
+def _reference_context_text(pages: Sequence[OCRPage]) -> list[str]:
+    """Return one bounded, source-labelled reference context sequence."""
+
+    candidates: list[str] = []
+    for page in sorted(pages, key=lambda item: item.page_index):
+        candidates.append(f"[Reference source page {page.page_index + 1}]")
+        candidates.extend(_neighbor_text(page))
+    bounded: list[str] = []
+    used_bytes = 0
+    for text in candidates[:_MAX_NEIGHBOR_TEXT_ITEMS]:
+        encoded = text.encode("utf-8")
+        remaining = _MAX_NEIGHBOR_TEXT_UTF8_BYTES - used_bytes
+        if remaining <= 0:
+            break
+        if len(encoded) > remaining:
+            encoded = encoded[:remaining]
+            while encoded:
+                try:
+                    text = encoded.decode("utf-8")
+                    break
+                except UnicodeDecodeError as error:
+                    encoded = encoded[: error.start]
+            if not encoded:
+                break
+        bounded.append(text)
+        used_bytes += len(encoded)
+    return bounded
 
 
 def _neighbor_text(page: OCRPage) -> list[str]:

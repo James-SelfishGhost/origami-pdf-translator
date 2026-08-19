@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, Protocol, cast
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BeforeValidator, Field, field_validator, model_validator
 
 from .manifest import NonEmptyString, Sha256, StrictModel, atomic_write_json
 from .progress import (
@@ -188,19 +188,157 @@ class StageConfiguration(StrictModel):
     config_sha256: Sha256
 
 
-class FullBookRunSpec(StrictModel):
-    """Document-complete description of one full-book run."""
+class PageRole(StrEnum):
+    """Why one source page is scheduled."""
 
-    schema_version: Literal[1] = 1
+    DELIVERABLE = "deliverable"
+    CONTEXT_PREREQUISITE = "context_prerequisite"
+
+
+class PageDependencyRequirement(StrictModel):
+    """One planned cross-page artifact consumption."""
+
+    prerequisite_page_index: Annotated[int, Field(ge=0)]
+    consumer_stage: BookStage
+    required_stage: BookStage
+
+
+class ConsumedArtifactDependency(StrictModel):
+    """One exact prerequisite artifact consumed by a page-stage request."""
+
+    prerequisite_page_index: Annotated[int, Field(ge=0)]
+    required_stage: BookStage
+    artifact_path: RelativePath
+    artifact_sha256: Sha256
+
+    @field_validator("artifact_path")
+    @classmethod
+    def artifact_is_relative(cls, value: str) -> str:
+        return normalize_relative_path(value)
+
+
+class PageRequirement(StrictModel):
+    """The authoritative terminal stage and dependencies for one scheduled page."""
+
+    page_index: Annotated[int, Field(ge=0)]
+    role: PageRole
+    terminal_stage: BookStage
+    dependencies: Annotated[
+        tuple[PageDependencyRequirement, ...], BeforeValidator(tuple)
+    ] = ()
+
+    @model_validator(mode="after")
+    def dependency_order_is_canonical(self) -> PageRequirement:
+        keys = [
+            (
+                _STAGE_POSITION[item.consumer_stage],
+                item.prerequisite_page_index,
+                _STAGE_POSITION[item.required_stage],
+            )
+            for item in self.dependencies
+        ]
+        if keys != sorted(set(keys)):
+            raise ValueError(
+                "page dependencies must be unique and in consumer-stage/page order"
+            )
+        if self.role is PageRole.CONTEXT_PREREQUISITE and self.dependencies:
+            raise ValueError("context-prerequisite pages cannot consume prerequisites")
+        return self
+
+
+class FullBookRunSpec(StrictModel):
+    """Versioned, page-authoritative description of one book or subset run."""
+
+    schema_version: Literal[2] = 2
     document_id: Sha256
     source_sha256: Sha256
     page_count: Annotated[int, Field(ge=1, le=MAX_BOOK_PAGES)]
-    stages: Annotated[tuple[BookStage, ...], Field(min_length=1)]
-    stage_configs: Annotated[tuple[StageConfiguration, ...], Field(min_length=1)]
-    reference_pages: tuple[int, ...] = ()
-    execute_pages: tuple[int, ...] | None = None
+    stages: Annotated[
+        tuple[BookStage, ...], BeforeValidator(tuple), Field(min_length=1)
+    ]
+    stage_configs: Annotated[
+        tuple[StageConfiguration, ...], BeforeValidator(tuple), Field(min_length=1)
+    ]
+    page_requirements: Annotated[
+        tuple[PageRequirement, ...], BeforeValidator(tuple), Field(min_length=1)
+    ]
+    reference_pages: Annotated[tuple[int, ...], BeforeValidator(tuple)] = ()
     max_workers: Annotated[int, Field(ge=1, le=MAX_STAGE_WORKERS)] = 1
     max_attempts: Annotated[int, Field(ge=1, le=MAX_STAGE_ATTEMPTS)] = 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_v1_spec(cls, value: object) -> object:
+        """Read a v1 flat selection as an explicit v2 requirement map."""
+
+        if not isinstance(value, Mapping):
+            return value
+        payload = dict(value)
+        version = payload.get("schema_version")
+        if version == 2 or "page_requirements" in payload:
+            # Keep JSON-mode validation intact. Returning a rebuilt Python dict
+            # here makes strict nested tuple fields reject their JSON arrays.
+            return value
+        if version not in {None, 1}:
+            return payload
+        stages = tuple(BookStage(stage) for stage in payload.get("stages", ()))
+        page_count = payload.get("page_count")
+        if not isinstance(page_count, int) or not stages:
+            return payload
+        references = tuple(payload.get("reference_pages", ()))
+        legacy_execute = payload.pop("execute_pages", None)
+        selected = (
+            tuple(range(page_count))
+            if legacy_execute is None
+            else tuple(legacy_execute)
+        )
+        if legacy_execute is not None:
+            if not selected:
+                raise ValueError("execute_pages must select at least one page")
+            _require_page_subset(selected, page_count, "execute_pages")
+        prerequisite_pages = (
+            tuple(page for page in selected if page in set(references))
+            if legacy_execute is not None
+            and BookStage.TRANSLATE in stages
+            and BookStage.OCR in stages
+            and any(page not in set(references) for page in selected)
+            else ()
+        )
+        context_stage = _legacy_context_stage(stages)
+        requirements = []
+        for page_index in selected:
+            role = (
+                PageRole.CONTEXT_PREREQUISITE
+                if page_index in prerequisite_pages
+                else PageRole.DELIVERABLE
+            )
+            dependencies = (
+                tuple(
+                    PageDependencyRequirement(
+                        prerequisite_page_index=prerequisite,
+                        consumer_stage=BookStage.TRANSLATE,
+                        required_stage=context_stage,
+                    )
+                    for prerequisite in prerequisite_pages
+                )
+                if role is PageRole.DELIVERABLE
+                else ()
+            )
+            requirements.append(
+                PageRequirement(
+                    page_index=page_index,
+                    role=role,
+                    terminal_stage=(
+                        context_stage
+                        if role is PageRole.CONTEXT_PREREQUISITE
+                        else stages[-1]
+                    ),
+                    dependencies=dependencies,
+                )
+            )
+        payload["schema_version"] = 2
+        payload["page_requirements"] = tuple(requirements)
+        return payload
 
     @model_validator(mode="after")
     def selections_are_strict(self) -> FullBookRunSpec:
@@ -208,10 +346,87 @@ class FullBookRunSpec(StrictModel):
         if list(self.stages) != ordered:
             raise ValueError("stages must be unique and in canonical pipeline order")
         _require_page_subset(self.reference_pages, self.page_count, "reference_pages")
-        if self.execute_pages is not None:
-            if not self.execute_pages:
-                raise ValueError("execute_pages must select at least one page")
-            _require_page_subset(self.execute_pages, self.page_count, "execute_pages")
+        indexes = [item.page_index for item in self.page_requirements]
+        if indexes != sorted(set(indexes)):
+            raise ValueError(
+                "page_requirements must be unique and in source document order"
+            )
+        if any(page >= self.page_count for page in indexes):
+            raise ValueError("page_requirements must stay inside the document")
+        by_page = {item.page_index: item for item in self.page_requirements}
+        prerequisites = {
+            page
+            for page, item in by_page.items()
+            if item.role is PageRole.CONTEXT_PREREQUISITE
+        }
+        consumed: set[int] = set()
+        for item in self.page_requirements:
+            if item.terminal_stage not in self.stages:
+                raise ValueError("every terminal_stage must be configured")
+            if (
+                item.role is PageRole.DELIVERABLE
+                and item.terminal_stage is not self.stages[-1]
+            ):
+                raise ValueError(
+                    "deliverable pages must require the final configured stage"
+                )
+            if (
+                item.role is PageRole.CONTEXT_PREREQUISITE
+                and item.terminal_stage is BookStage.PROOF
+            ):
+                raise ValueError("context-prerequisite pages cannot require proof")
+            for dependency in item.dependencies:
+                if dependency.consumer_stage not in self.stages:
+                    raise ValueError("dependency consumer_stage must be configured")
+                if dependency.required_stage not in self.stages:
+                    raise ValueError("dependency required_stage must be configured")
+                prerequisite = by_page.get(dependency.prerequisite_page_index)
+                if prerequisite is None or (
+                    prerequisite.role is not PageRole.CONTEXT_PREREQUISITE
+                ):
+                    raise ValueError(
+                        "dependencies must name a scheduled context-prerequisite page"
+                    )
+                if (
+                    _STAGE_POSITION[dependency.consumer_stage]
+                    > _STAGE_POSITION[item.terminal_stage]
+                ):
+                    raise ValueError(
+                        "dependency consumer_stage exceeds the deliverable requirement"
+                    )
+                if (
+                    _STAGE_POSITION[dependency.required_stage]
+                    > _STAGE_POSITION[prerequisite.terminal_stage]
+                ):
+                    raise ValueError(
+                        "dependency required_stage exceeds the prerequisite requirement"
+                    )
+                if (
+                    _STAGE_POSITION[dependency.required_stage]
+                    >= _STAGE_POSITION[dependency.consumer_stage]
+                ):
+                    raise ValueError(
+                        "a dependency must be produced before its consumer stage"
+                    )
+                consumed.add(dependency.prerequisite_page_index)
+        if consumed != prerequisites:
+            raise ValueError(
+                "every context-prerequisite page must be consumed by a deliverable"
+            )
+        for page_index in prerequisites:
+            required = max(
+                (
+                    dependency.required_stage
+                    for item in self.page_requirements
+                    for dependency in item.dependencies
+                    if dependency.prerequisite_page_index == page_index
+                ),
+                key=_STAGE_POSITION.__getitem__,
+            )
+            if by_page[page_index].terminal_stage is not required:
+                raise ValueError(
+                    "a prerequisite terminal_stage must equal its last needed stage"
+                )
         return self
 
     @model_validator(mode="after")
@@ -229,11 +444,50 @@ class FullBookRunSpec(StrictModel):
 
     @property
     def selected_pages(self) -> tuple[int, ...]:
-        """Return the pages this run may execute, defaulting to the whole book."""
+        return tuple(item.page_index for item in self.page_requirements)
 
-        if self.execute_pages is None:
-            return tuple(range(self.page_count))
-        return self.execute_pages
+    @property
+    def deliverable_pages(self) -> tuple[int, ...]:
+        return tuple(
+            item.page_index
+            for item in self.page_requirements
+            if item.role is PageRole.DELIVERABLE
+        )
+
+    @property
+    def prerequisite_pages(self) -> tuple[int, ...]:
+        return tuple(
+            item.page_index
+            for item in self.page_requirements
+            if item.role is PageRole.CONTEXT_PREREQUISITE
+        )
+
+    @property
+    def execute_pages(self) -> tuple[int, ...] | None:
+        """Compatibility projection for callers that only need flat selection."""
+
+        if self.deliverable_pages == tuple(range(self.page_count)):
+            return None
+        return self.selected_pages
+
+    def requirement_for(self, page_index: int) -> PageRequirement:
+        for requirement in self.page_requirements:
+            if requirement.page_index == page_index:
+                return requirement
+        raise ValueError(f"page is not scheduled by this run: {page_index}")
+
+    def required_stages(self, page_index: int) -> tuple[BookStage, ...]:
+        terminal = self.requirement_for(page_index).terminal_stage
+        return self.stages[: self.stages.index(terminal) + 1]
+
+    def dependencies_for(
+        self, page_index: int, stage: BookStage
+    ) -> tuple[PageDependencyRequirement, ...]:
+        return tuple(
+            dependency
+            for dependency in self.requirement_for(page_index).dependencies
+            if dependency.consumer_stage is stage
+        )
 
     def stage_configuration(self, stage: BookStage) -> StageConfiguration:
         """Return the configuration bound to exactly one configured stage."""
@@ -256,6 +510,7 @@ class StageEntry(StrictModel):
     output_artifact: RelativePath | None = None
     output_sha256: Sha256 | None = None
     detail: NonEmptyString | None = None
+    consumed_dependencies: tuple[ConsumedArtifactDependency, ...] = ()
     retryable: bool = False
 
     @field_validator("updated_at")
@@ -278,6 +533,20 @@ class StageEntry(StrictModel):
             raise ValueError("an attempted stage requires input and config identities")
         if not attempted and any(identity is not None for identity in identities):
             raise ValueError("a pending stage cannot record identities")
+        if not attempted and self.consumed_dependencies:
+            raise ValueError("a pending stage cannot record consumed dependencies")
+        dependency_keys = [
+            (
+                dependency.prerequisite_page_index,
+                _STAGE_POSITION[dependency.required_stage],
+                dependency.artifact_path,
+            )
+            for dependency in self.consumed_dependencies
+        ]
+        if dependency_keys != sorted(set(dependency_keys)):
+            raise ValueError(
+                "consumed dependencies must be unique and in page/stage/path order"
+            )
         if (self.state in _OUTPUT_STATES) != (self.output_artifact is not None):
             raise ValueError("only a finished stage may record an output artifact")
         if (self.output_artifact is None) != (self.output_sha256 is None):
@@ -314,7 +583,7 @@ class PageLedger(StrictModel):
 class FullBookLedger(StrictModel):
     """Persisted stage ledger covering every page of one document."""
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 2
     spec: FullBookRunSpec
     started_at: datetime
     updated_at: datetime
@@ -461,6 +730,7 @@ class StageTask:
     input_identity: str
     config_identity: str
     input_artifact: str | None
+    consumed_dependencies: tuple[ConsumedArtifactDependency, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -528,14 +798,18 @@ def stage_config_identity(spec: FullBookRunSpec, stage: BookStage) -> str:
     )
 
 
-def dispatch_batches(spec: FullBookRunSpec) -> tuple[tuple[int, ...], ...]:
-    """Return the reference batch that settles before the remaining pages.
+def dispatch_batches(
+    spec: FullBookRunSpec, stage: BookStage | None = None
+) -> tuple[tuple[int, ...], ...]:
+    """Return eligible reference and remaining batches for one required stage."""
 
-    Each configured stage dispatches these batches in turn, so reference pages
-    stay a prerequisite barrier inside every stage rather than only once.
-    """
-
-    selected = spec.selected_pages
+    selected = (
+        spec.selected_pages
+        if stage is None
+        else tuple(
+            page for page in spec.selected_pages if stage in spec.required_stages(page)
+        )
+    )
     selection = set(selected)
     references = tuple(page for page in spec.reference_pages if page in selection)
     dispatched = set(references)
@@ -662,6 +936,7 @@ def stage_output_is_reusable(
     *,
     input_identity: str,
     config_identity: str,
+    consumed_dependencies: Sequence[ConsumedArtifactDependency] | None = None,
 ) -> bool:
     """Report whether one finished stage's persisted output can be reused as is."""
 
@@ -670,6 +945,10 @@ def stage_output_is_reusable(
     if (entry.input_identity, entry.config_identity) != (
         input_identity,
         config_identity,
+    ):
+        return False
+    if consumed_dependencies is not None and entry.consumed_dependencies != tuple(
+        consumed_dependencies
     ):
         return False
     artifact, digest = entry.verified_output
@@ -735,12 +1014,12 @@ def run_full_book(
     root.mkdir(parents=True, exist_ok=True)
     dispatched = dispatched_stage_prefix(spec, stages)
     state = _RunState(load_ledger(spec, root, clock=clock), root, clock=clock)
-    batches = dispatch_batches(spec)
     stopped = _stop_requested(cancellation)
     with ThreadPoolExecutor(
         max_workers=spec.max_workers, thread_name_prefix="full-book"
     ) as pool:
         for stage in dispatched:
+            batches = dispatch_batches(spec, stage)
             # Reference pages are a prerequisite barrier within every stage:
             # each selected reference page settles this stage before any
             # remaining page starts it.
@@ -972,6 +1251,7 @@ class StageInput:
 
     identity: str
     artifact: str | None
+    consumed_dependencies: tuple[ConsumedArtifactDependency, ...] = ()
 
 
 StageEntryLookup = Callable[[int, BookStage], StageEntry]
@@ -1009,6 +1289,36 @@ def stage_input(
             return None
         artifact, digest = entry.verified_output
         resolved = StageInput(identity=digest, artifact=artifact)
+    dependencies: list[ConsumedArtifactDependency] = []
+    for requirement in spec.dependencies_for(page_index, stage):
+        entry = entry_of(
+            requirement.prerequisite_page_index, requirement.required_stage
+        )
+        if entry.state is not StageState.COMPLETE:
+            return None
+        artifact, digest = entry.verified_output
+        dependencies.append(
+            ConsumedArtifactDependency(
+                prerequisite_page_index=requirement.prerequisite_page_index,
+                required_stage=requirement.required_stage,
+                artifact_path=artifact,
+                artifact_sha256=digest,
+            )
+        )
+    consumed = tuple(dependencies)
+    if consumed:
+        resolved = StageInput(
+            identity=_canonical_digest(
+                {
+                    "consumed_dependencies": [
+                        dependency.model_dump(mode="json") for dependency in consumed
+                    ],
+                    "upstream_identity": resolved.identity,
+                }
+            ),
+            artifact=resolved.artifact,
+            consumed_dependencies=consumed,
+        )
     return resolved
 
 
@@ -1053,6 +1363,7 @@ def _run_page_stage(
         state.root,
         input_identity=resolved.identity,
         config_identity=config_identity,
+        consumed_dependencies=resolved.consumed_dependencies,
     ):
         state.count_reuse()
     else:
@@ -1066,6 +1377,7 @@ def _run_page_stage(
                 input_identity=resolved.identity,
                 config_identity=config_identity,
                 input_artifact=resolved.artifact,
+                consumed_dependencies=resolved.consumed_dependencies,
                 cancellation=cancellation,
             )
         except FullBookCancelled:
@@ -1100,12 +1412,17 @@ def _run_page_stage(
             output_artifact=artifact,
         )
         return
-    if stage is spec.stages[-1]:
+    if stage is spec.requirement_for(page_index).terminal_stage:
         artifact, _ = entry.verified_output
         state.mark_page_finished(
             page_index,
             PageProgressState.COMPLETE,
-            f"page {label} accepted",
+            (
+                f"page {label} context ready"
+                if spec.requirement_for(page_index).role
+                is PageRole.CONTEXT_PREREQUISITE
+                else f"page {label} accepted"
+            ),
             output_artifact=artifact,
         )
 
@@ -1119,6 +1436,7 @@ def _attempt_stage(
     input_identity: str,
     config_identity: str,
     input_artifact: str | None,
+    consumed_dependencies: tuple[ConsumedArtifactDependency, ...] = (),
     cancellation: Cancellation | None = None,
 ) -> StageEntry:
     """Attempt one stage until it finishes or exhausts its bounded attempts."""
@@ -1147,6 +1465,7 @@ def _attempt_stage(
                 updated_at=now,
                 input_identity=input_identity,
                 config_identity=config_identity,
+                consumed_dependencies=consumed_dependencies,
             ),
         )
         try:
@@ -1161,6 +1480,7 @@ def _attempt_stage(
                     input_identity=input_identity,
                     config_identity=config_identity,
                     input_artifact=input_artifact,
+                    consumed_dependencies=consumed_dependencies,
                 ),
             )
         except FullBookCancelled:
@@ -1178,6 +1498,7 @@ def _attempt_stage(
                 state.root,
                 input_identity=input_identity,
                 config_identity=config_identity,
+                consumed_dependencies=consumed_dependencies,
                 updated_at=now,
             ),
         )
@@ -1196,6 +1517,7 @@ def finished_stage_entry(
     input_identity: str,
     config_identity: str,
     updated_at: datetime,
+    consumed_dependencies: tuple[ConsumedArtifactDependency, ...] = (),
 ) -> StageEntry:
     """Return the settled ledger entry one worker outcome proves on disk."""
 
@@ -1205,6 +1527,7 @@ def finished_stage_entry(
         "updated_at": updated_at,
         "input_identity": input_identity,
         "config_identity": config_identity,
+        "consumed_dependencies": consumed_dependencies,
     }
     if outcome.status is StageOutcomeStatus.FAILED:
         return StageEntry(
@@ -1295,6 +1618,7 @@ def _recovered(entry: StageEntry, now: datetime) -> StageEntry:
             updated_at=now,
             input_identity=entry.input_identity,
             config_identity=entry.config_identity,
+            consumed_dependencies=entry.consumed_dependencies,
             detail=entry.detail,
             retryable=True,
         )
@@ -1447,7 +1771,12 @@ def _legacy_empty_vision_sources_are_clear(
         return False
 
 
-def page_is_unsettled(page: PageLedger, *, vision_completed: bool) -> bool:
+def page_is_unsettled(
+    page: PageLedger,
+    *,
+    vision_completed: bool,
+    required_stages: Sequence[BookStage] | None = None,
+) -> bool:
     """Report whether one page still owes work that nothing has settled.
 
     A page is unsettled only while its first unaccepted stage is pending or
@@ -1456,7 +1785,10 @@ def page_is_unsettled(page: PageLedger, *, vision_completed: bool) -> bool:
     not by interrupted or undispatched work.
     """
 
+    required = None if required_stages is None else set(required_stages)
     for entry in page.stages:
+        if required is not None and entry.stage not in required:
+            continue
         if entry.state is StageState.COMPLETE:
             continue
         if (
@@ -1485,12 +1817,16 @@ def _build_report(
     incomplete: list[int] = []
     for page_index in selected:
         page = ledger.pages[page_index]
+        required_stages = spec.required_stages(page_index)
+        required_entries = tuple(
+            entry for entry in page.stages if entry.stage in required_stages
+        )
         vision_completed = any(
             entry.stage is BookStage.VISION_CORRECT
             and entry.state is StageState.COMPLETE
-            for entry in page.stages
+            for entry in required_entries
         )
-        for entry in page.stages:
+        for entry in required_entries:
             if entry.state is StageState.FAILED:
                 failures.append(
                     StageFailure(
@@ -1512,7 +1848,11 @@ def _build_report(
                         detail=_required_detail(page_index, entry),
                     )
                 )
-        if page_is_unsettled(page, vision_completed=vision_completed):
+        if page_is_unsettled(
+            page,
+            vision_completed=vision_completed,
+            required_stages=required_stages,
+        ):
             incomplete.append(page_index)
         elif all(
             entry.state is StageState.COMPLETE
@@ -1521,7 +1861,7 @@ def _build_report(
                 and entry.state is StageState.NEEDS_REVIEW
                 and vision_completed
             )
-            for entry in page.stages
+            for entry in required_entries
         ):
             completed.append(page_index)
     if incomplete:
@@ -1614,6 +1954,14 @@ def _migrate_vision_correct(
         updated_at=now,
         pages=tuple(pages),
     )
+
+
+def _legacy_context_stage(stages: Sequence[BookStage]) -> BookStage:
+    """Return the v1 reference artifact stage used by v2 context dependencies."""
+
+    if BookStage.OCR in stages:
+        return BookStage.OCR
+    return stages[0]
 
 
 def _require_page_subset(pages: Sequence[int], page_count: int, field: str) -> None:

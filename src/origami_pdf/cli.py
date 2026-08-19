@@ -10,6 +10,11 @@ from typing import Annotated, Any, Literal
 
 import typer
 
+from .book_acceptance import (
+    AcceptanceRefused,
+    acceptance_summary,
+    approve_run,
+)
 from .book_service import BookServiceError, execute_book_run, review_queue_summary
 from .book_setup import baseline_book_decision
 from .book_workflow import (
@@ -72,6 +77,7 @@ from .run_request import (
     PrivacySettings,
     RunRequestError,
     default_run_request,
+    read_run_request,
 )
 from .translation import (
     DEFAULT_CORRECTIVE_FALLBACK_MODEL,
@@ -82,6 +88,8 @@ from .translation import (
     DEFAULT_REVIEW_PROMPT_VERSION,
     DEFAULT_VISION_MAX_OUTPUT_TOKENS,
     MAX_API_CONCURRENCY,
+    PAGE_VISION_BENCHMARK_PAGE_INDEXES,
+    PAGE_VISION_REPORT_NAME,
     PINNED_MODEL_PRICING,
     TRANSLATION_PACKET_MANIFEST_NAME,
     VISION_BENCHMARK_REPORT_NAME,
@@ -92,6 +100,7 @@ from .translation import (
     VisionCorrectiveConfig,
     apply_translation_revisions,
     benchmark_vision_crops,
+    benchmark_vision_pages,
     default_glossary,
     read_glossary,
     translate_ocr_packet,
@@ -1062,6 +1071,158 @@ def benchmark_vision_crops_command(
         raise _command_error(error, "OCR_JSON") from error
 
 
+def _parse_page_vision_images(specifications: list[str]) -> dict[int, Path]:
+    expected = {index + 1 for index in PAGE_VISION_BENCHMARK_PAGE_INDEXES}
+    parsed: dict[int, Path] = {}
+    for specification in specifications:
+        page_text, separator, path_text = specification.partition("=")
+        if not separator or not page_text or not path_text:
+            raise ValueError("each --page-image must be PAGE=PATH")
+        try:
+            page = int(page_text)
+        except ValueError:
+            raise ValueError("--page-image PAGE must be an integer") from None
+        if page not in expected:
+            raise ValueError(
+                "--page-image PAGE must be one of 1, 8, 9, 10, 13, 29, 74, 81, or 112"
+            )
+        if page in parsed:
+            raise ValueError(f"duplicate --page-image for page {page}")
+        image = Path(path_text).expanduser()
+        if not image.is_file():
+            raise ValueError(f"--page-image does not exist or is not a file: {image}")
+        parsed[page] = image
+    if set(parsed) != expected:
+        missing = sorted(expected - set(parsed))
+        raise ValueError(
+            f"--page-image must cover the exact nine-page packet; missing {missing}"
+        )
+    return {page - 1: parsed[page] for page in sorted(parsed)}
+
+
+@app.command("benchmark-vision-pages")
+def benchmark_vision_pages_command(
+    request_json: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    truth_manifest: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
+    ],
+    page_image_specs: Annotated[
+        list[str],
+        typer.Option(
+            "--page-image",
+            help=(
+                "Rendered source page as PAGE=PATH; repeat for exactly "
+                "1,8,9,10,13,29,74,81,112."
+            ),
+        ),
+    ],
+    candidate_specs: Annotated[
+        list[str],
+        typer.Option(
+            "--candidate",
+            help=(
+                "Repeat the same exact candidate syntax used by "
+                "benchmark-vision-crops; at least primary and fallback are required."
+            ),
+        ),
+    ],
+    output_dir: Annotated[Path, typer.Option("--output-dir")],
+    dpi: Annotated[int, typer.Option("--dpi", min=72, max=1200)] = 300,
+    timeout: Annotated[
+        float,
+        typer.Option(
+            "--timeout", help="Required OpenRouter request timeout in seconds."
+        ),
+    ] = 120.0,
+    max_output_tokens: Annotated[
+        int,
+        typer.Option(
+            "--max-output-tokens",
+            help="Explicit completion-token ceiling used for every candidate.",
+        ),
+    ] = DEFAULT_VISION_MAX_OUTPUT_TOKENS,
+    zdr: Annotated[
+        bool,
+        typer.Option(
+            "--zdr/--no-zdr",
+            help="On restricts requests to ZDR endpoints; off permits the configured route.",
+        ),
+    ] = True,
+    allow_external_output: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-output",
+            help="Acknowledge writing generated page benchmark evidence outside the run.",
+        ),
+    ] = False,
+) -> None:
+    """Compare exact routes on the fixed nine full pages; select no winner."""
+
+    try:
+        request = read_run_request(request_json)
+        if not allow_external_output and not _output_is_inside_document_run(
+            request_json, request.document_id, output_dir
+        ):
+            raise ValueError(
+                "--output-dir must be inside the request's content-addressed run; "
+                "pass --allow-external-output to acknowledge an external destination"
+            )
+        candidates = _parse_vision_candidates(candidate_specs)
+        corrective = request.workflow.vision_corrective
+        required_candidates = (
+            ()
+            if corrective is None
+            else tuple(
+                item
+                for item in (
+                    corrective.candidate,
+                    corrective.fallback_candidate,
+                )
+                if item is not None
+            )
+        )
+        report = benchmark_vision_pages(
+            _parse_page_vision_images(page_image_specs),
+            truth_manifest,
+            candidates,
+            output_dir,
+            document_id=request.document_id,
+            vision_upload_scope=request.privacy.vision_upload_scope,
+            dpi=dpi,
+            zdr=zdr,
+            max_output_tokens=max_output_tokens,
+            timeout=timeout,
+            required_candidates=required_candidates,
+        )
+        report_path = (
+            output_dir / f"{dpi}dpi" / report.config_id / PAGE_VISION_REPORT_NAME
+        )
+        _echo_json(
+            {
+                "config_id": report.config_id,
+                "candidates": len(report.candidates),
+                "pages": len(report.page_indexes),
+                "successes": sum(item.status == "success" for item in report.attempts),
+                "failures": sum(item.status == "failure" for item in report.attempts),
+                "cache_hits": report.cache_hits,
+                "network_requests": report.network_requests,
+                "estimated_network_cost": report.estimated_network_cost,
+                "actual_network_cost": report.actual_network_cost,
+                "vision_input_mode": "full_page_benchmark",
+                "report": str(report_path),
+            }
+        )
+    except TranslationError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _command_error(error, "REQUEST_JSON") from error
+
+
 @app.command("apply-revisions")
 def apply_revisions_command(
     translation_json: Annotated[
@@ -1763,8 +1924,8 @@ def run_book_command(
             max_page_workers=max_page_workers,
             max_attempts=max_attempts,
         )
-        # The upload permission is the complete operator control for bounded
-        # corrective-vision crops.
+        # The run-book command can authorize only the existing bounded crop path.
+        # Full-page uploads remain exclusive to benchmark-vision-pages.
         request = default_run_request(
             document_id=context.document_id,
             page_count=page_count,
@@ -1775,7 +1936,9 @@ def run_book_command(
             ),
             workflow=book_config,
             privacy=PrivacySettings(
-                allow_bounded_crop_uploads=vision_corrective is not None,
+                vision_upload_scope=(
+                    "crops" if vision_corrective is not None else "none"
+                ),
             ),
             include_informational_queue_items=include_informational,
             decision_relative_path=_run_relative_artifact(
@@ -1809,6 +1972,64 @@ def run_book_command(
     if blockers:
         typer.echo(f"Error: {'; '.join(blockers)}", err=True)
         raise typer.Exit(code=1)
+
+
+@app.command("approve-run")
+def approve_run_command(
+    run_dir: RunDirectoryArgument,
+    reviewer: Annotated[
+        str,
+        typer.Option("--reviewer", help="Person making the final acceptance decision."),
+    ],
+    comment: Annotated[
+        str,
+        typer.Option("--comment", help="Nonempty final review comment."),
+    ],
+    delivery_destination: Annotated[
+        Path | None,
+        typer.Option(
+            "--delivery-destination",
+            help="Optional delivery destination to record; this command copies nothing.",
+        ),
+    ] = None,
+    acknowledge_external_destination: Annotated[
+        bool,
+        typer.Option(
+            "--acknowledge-external-destination",
+            help="Acknowledge a recorded destination outside the run directory.",
+        ),
+    ] = False,
+) -> None:
+    """Accept only the exact current strict passing finalization."""
+
+    try:
+        transaction = approve_run(
+            run_dir,
+            reviewer=reviewer,
+            comment=comment,
+            delivery_destination=delivery_destination,
+            acknowledge_external_destination=acknowledge_external_destination,
+        )
+    except AcceptanceRefused as error:
+        _echo_json(
+            {
+                "status": "refused",
+                "code": error.code.value,
+                "detail": error.detail,
+            }
+        )
+        raise typer.Exit(code=1) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        _echo_json(
+            {
+                "status": "refused",
+                "code": "acceptance_service_error",
+                "detail": str(error),
+            }
+        )
+        raise typer.Exit(code=1) from error
+
+    _echo_json(acceptance_summary(run_dir, transaction))
 
 
 @app.command("review-book")

@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 
-from . import review_rerun
+from . import book_repair, review_rerun
 from .book_workflow import BookVisionCorrectiveStageArtifact, book_page_paths
 from .full_book import LEDGER_ARTIFACT_NAME
 from .manifest import atomic_write_json
@@ -40,11 +40,13 @@ from .review_queue import (
     write_review_queue,
 )
 from .run import sha256_file
+from .run_request import read_run_request, run_request_path
 from .translation.corrective_vision import (
     VisionCorrectiveQueue,
     VisionCorrectiveReport,
 )
 from .translation.glossary import GlossaryArtifact
+from .translation.page_vision import read_vision_page_gate_decision
 from .translation.review import TranslationReviewArtifact
 from .translation.revisions import TranslationRevisionFile
 from .translation.scorecard import TranslationScorecard, audit_translation_scorecard
@@ -1978,6 +1980,288 @@ def build_review_state(
                 ),
             },
         },
+    }
+
+
+def build_repair_review_state(
+    run_dir: str | Path, page_index: int | None = None
+) -> dict[str, object]:
+    """Project persisted repair history without granting browser state authority."""
+
+    root = _run_root(run_dir)
+    current_request = read_run_request(run_request_path(root))
+    repair_config = current_request.workflow.repair
+    vision_gate: dict[str, object] = {
+        "status": "unavailable",
+        "reason": "No full-page gate is configured for current repair.",
+        "artifact": None,
+        "results": [],
+    }
+    if repair_config is not None and repair_config.full_page_gate_relative_path:
+        gate_path = root / PurePosixPath(repair_config.full_page_gate_relative_path)
+        descriptor = _artifact_descriptor(root, gate_path)
+        try:
+            gate = read_vision_page_gate_decision(gate_path)
+        except (OSError, ValueError, ValidationError) as error:
+            vision_gate = {
+                "status": "unavailable",
+                "reason": f"Configured full-page gate is unavailable or stale: {error}",
+                "artifact": descriptor,
+                "results": [],
+            }
+        else:
+            vision_gate = {
+                "status": "available",
+                "reason": None,
+                "artifact": descriptor,
+                "results": [result.model_dump(mode="json") for result in gate.results],
+            }
+    session_path = book_repair.repair_session_path(root)
+    if not session_path.is_file():
+        return {
+            "schema_version": 1,
+            "configured": bool(repair_config is not None and repair_config.enabled),
+            "session": None,
+            "vision_gate": vision_gate,
+            "pages": [],
+            "selected_page": None,
+        }
+    session = book_repair.read_repair_session(root)
+    session_descriptor = _artifact_descriptor(root, session_path)
+
+    def allowed_actions(
+        page: book_repair.RepairPageRecord,
+        proposal: book_repair.RepairProposal | None,
+        decision: book_repair.RepairProposalDecision | None,
+        *,
+        validated: bool,
+    ) -> tuple[list[str], str | None]:
+        if (
+            proposal is None
+            or decision is not None
+            or page.terminal_reason != "awaiting_human_approval"
+        ):
+            return [], None
+        actions = ["reject", "escalate"]
+        piece = next(
+            (
+                name
+                for name in (
+                    "translation_revision",
+                    "layout_revision",
+                    "false_positive",
+                )
+                if getattr(proposal, name) is not None
+            ),
+            None,
+        )
+        if validated and piece is not None:
+            actions.extend(["approve_proposal", "approve_piece"])
+        return actions, piece
+
+    pages: list[dict[str, object]] = []
+    for binding in session.pages:
+        page = book_repair.read_repair_page(root, binding.page_index)
+        record_path = book_repair.repair_page_path(root, binding.page_index)
+        if (
+            binding.record.artifact != record_path.relative_to(root).as_posix()
+            or binding.record.sha256 != sha256_file(record_path)
+            or page.identity.document_id != session.document_id
+            or page.identity.run_request_sha256 != session.run_request_sha256
+            or page.identity.repair_config_sha256 != session.repair_config_sha256
+            or page.identity.page_index != binding.page_index
+        ):
+            raise ReviewEditorValidationError(
+                "repair page record is stale or does not match its session binding"
+            )
+        attempts: list[dict[str, object]] = []
+        for cycle in page.cycles:
+            for attempt in cycle.attempts:
+                proposal = None
+                decision = None
+                proposal_descriptor = None
+                receipt: object
+                if attempt.proposal is not None:
+                    proposal_path = root / PurePosixPath(attempt.proposal.artifact)
+                    proposal_descriptor = _artifact_descriptor(root, proposal_path)
+                    proposal = book_repair.read_repair_proposal(
+                        root,
+                        binding.page_index,
+                        attempt.cycle_number,
+                        attempt.attempt_number,
+                    )
+                    decision = book_repair.read_latest_repair_proposal_decision(
+                        root, attempt.proposal.sha256
+                    )
+                    receipt = book_repair.read_repair_success_receipt(
+                        root, attempt.request_sha256
+                    )
+                else:
+                    receipt = book_repair.read_repair_failure_receipt(
+                        root, attempt.request_sha256
+                    )
+                attempts.append(
+                    {
+                        "finding_id": attempt.finding_id,
+                        "cycle_number": attempt.cycle_number,
+                        "attempt_number": attempt.attempt_number,
+                        "role": attempt.role,
+                        "request_sha256": attempt.request_sha256,
+                        "cache_hit": attempt.cache_hit,
+                        "reconciled_reuse": attempt.reconciled_reuse,
+                        "persisted_reusable": True,
+                        "validation": attempt.validation.model_dump(mode="json"),
+                        "started_at": attempt.started_at.isoformat(),
+                        "settled_at": attempt.settled_at.isoformat(),
+                        "call": attempt.call.model_dump(mode="json"),
+                        "proposal_artifact": proposal_descriptor,
+                        "proposal": (
+                            None
+                            if proposal is None
+                            else proposal.model_dump(mode="json")
+                        ),
+                        "decision": (
+                            None
+                            if decision is None
+                            else decision.model_dump(mode="json")
+                        ),
+                        "allowed_actions": allowed_actions(
+                            page,
+                            proposal,
+                            decision,
+                            validated=attempt.validation.outcome == "passed",
+                        )[0],
+                        "allowed_piece": allowed_actions(
+                            page,
+                            proposal,
+                            decision,
+                            validated=attempt.validation.outcome == "passed",
+                        )[1],
+                        "receipt": receipt.model_dump(mode="json"),
+                    }
+                )
+        recorded_requests = {attempt["request_sha256"] for attempt in attempts}
+        calls_dir = book_repair.repair_call_path(root, "0" * 64).parent
+        if calls_dir.is_dir():
+            for call_path in sorted(calls_dir.iterdir()):
+                if call_path.is_symlink() or not call_path.name.endswith(
+                    ".response.json"
+                ):
+                    continue
+                request_sha256 = call_path.name.removesuffix(".response.json")
+                if request_sha256 in recorded_requests:
+                    continue
+                receipt = book_repair.read_repair_success_receipt(root, request_sha256)
+                request = receipt.provenance.request
+                if (
+                    request.page_index != binding.page_index
+                    or request.run_request_sha256 != session.run_request_sha256
+                    or receipt.proposal is None
+                ):
+                    continue
+                proposal_path = root / PurePosixPath(receipt.proposal.artifact)
+                proposal = book_repair.read_repair_proposal(
+                    root,
+                    binding.page_index,
+                    request.cycle_number,
+                    request.attempt_number,
+                )
+                decision = book_repair.read_latest_repair_proposal_decision(
+                    root, receipt.proposal.sha256
+                )
+                attempts.append(
+                    {
+                        "finding_id": request.finding_id,
+                        "cycle_number": request.cycle_number,
+                        "attempt_number": request.attempt_number,
+                        "role": request.role,
+                        "validation": {
+                            "outcome": "passed",
+                            "policy_version": proposal.validation.policy_version,
+                            "errors": [],
+                        },
+                        "request_sha256": request.request_sha256,
+                        "cache_hit": None,
+                        "reconciled_reuse": False,
+                        "persisted_reusable": True,
+                        "started_at": receipt.provenance.started_at.isoformat(),
+                        "settled_at": receipt.provenance.settled_at.isoformat(),
+                        "call": _artifact_descriptor(root, call_path),
+                        "proposal_artifact": _artifact_descriptor(root, proposal_path),
+                        "proposal": proposal.model_dump(mode="json"),
+                        "decision": (
+                            None
+                            if decision is None
+                            else decision.model_dump(mode="json")
+                        ),
+                        "allowed_actions": allowed_actions(
+                            page, proposal, decision, validated=True
+                        )[0],
+                        "allowed_piece": allowed_actions(
+                            page, proposal, decision, validated=True
+                        )[1],
+                        "receipt": receipt.model_dump(mode="json"),
+                    }
+                )
+        pages.append(
+            {
+                "page_index": binding.page_index,
+                "page_number": binding.page_index + 1,
+                "page_role": page.identity.page_role,
+                "state": page.state,
+                "terminal_reason": page.terminal_reason,
+                "findings": [
+                    finding.model_dump(mode="json") for finding in page.findings
+                ],
+                "cycles": [cycle.model_dump(mode="json") for cycle in page.cycles],
+                "attempts": attempts,
+                "canonical_artifacts_changed": list(page.canonical_artifacts_changed),
+                "record": _artifact_descriptor(
+                    root, book_repair.repair_page_path(root, binding.page_index)
+                ),
+            }
+        )
+    selected = (
+        next((page for page in pages if page["page_index"] == page_index), None)
+        if page_index is not None
+        else next(
+            (
+                page
+                for page in pages
+                if page["state"] in {"pending", "running", "needs_review", "failed"}
+            ),
+            pages[0] if pages else None,
+        )
+    )
+    if page_index is not None and selected is None:
+        raise IndexError("repair page is outside the persisted repair session")
+    return {
+        "schema_version": 1,
+        "configured": True,
+        "session": session.model_dump(mode="json"),
+        "session_artifact": session_descriptor,
+        "vision_gate": vision_gate,
+        "pages": pages,
+        "selected_page": selected,
+    }
+
+
+def decide_repair_proposal(
+    run_dir: str | Path, envelope: Mapping[str, object]
+) -> dict[str, object]:
+    """Validate one strict human proposal decision and project its persisted proof."""
+
+    root = _run_root(run_dir)
+    request = book_repair.RepairProposalDecisionRequest.model_validate(envelope)
+    decision, execution = book_repair.decide_repair_proposal(root, request)
+    decision_path = book_repair.repair_proposal_decision_path(
+        root, request.proposal.sha256, decision.decision_sha256
+    )
+    return {
+        "ok": True,
+        "decision": decision.model_dump(mode="json"),
+        "decision_artifact": _artifact_descriptor(root, decision_path),
+        "rerun": (None if execution is None else execution.model_dump(mode="json")),
     }
 
 
